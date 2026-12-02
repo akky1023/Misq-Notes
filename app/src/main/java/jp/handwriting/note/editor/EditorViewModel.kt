@@ -411,7 +411,7 @@ class EditorViewModel : ViewModel() {
                 conflictScan?.join()
                 if (mutableWorkspace.value.current != null) {
                     val generation = enqueueSave(force = true)
-                    check(generation == null || saves!!.await(generation)) { AppMessages.text(R.string.wait_note) }
+                    check(generation == null || saves!!.flush(generation)) { AppMessages.text(R.string.wait_note) }
                 }
                 workMessage(R.string.loading_note)
                 val title = AppMessages.text(R.string.conflict_copy_title, conflict.title)
@@ -442,7 +442,7 @@ class EditorViewModel : ViewModel() {
                 if (mutableWorkspace.value.current != null) {
                     val revision = edits.revision
                     val generation = enqueueSave(force = true)
-                    check(generation == null || saves!!.await(generation)) { AppMessages.text(R.string.wait_note) }
+                    check(generation == null || saves!!.flush(generation)) { AppMessages.text(R.string.wait_note) }
                     check(!mutableUi.value.busy && edits.revision == revision) { AppMessages.text(R.string.wait_note) }
                 }
                 val provisional = withContext(Dispatchers.IO) {
@@ -548,7 +548,7 @@ class EditorViewModel : ViewModel() {
         viewModelScope.launch {
             try {
                 librarySaves?.let { check(it.await(it.state.value.latest) || uri == null) { AppMessages.text(R.string.wait_library) } }
-                saves?.let { check(it.await(it.state.value.latest) || uri == null) { AppMessages.text(R.string.wait_note) } }
+                saves?.let { check(it.flush() || uri == null) { AppMessages.text(R.string.wait_note) } }
                 paletteSaves?.let { check(it.await(it.state.value.latest) || uri == null) { AppMessages.text(R.string.wait_palette) } }
                 preferenceSaves?.let { check(it.await(it.state.value.latest) || uri == null) { AppMessages.text(R.string.wait_pen) } }
                 if (uri != null && !storage.blockedByRemoteChange) check(storage.awaitSync()) { AppMessages.text(R.string.wait_note) }
@@ -562,7 +562,7 @@ class EditorViewModel : ViewModel() {
                         queue.retry(); check(queue.await(queue.state.value.latest)) { AppMessages.text(R.string.retry_library) }
                     } }
                     saves?.let { queue -> if (queue.state.value.error != null) {
-                        queue.retry(); check(queue.await(queue.state.value.latest)) { AppMessages.text(R.string.retry_note) }
+                        queue.retry(); check(queue.flush()) { AppMessages.text(R.string.retry_note) }
                     } }
                     paletteSaves?.let { queue -> if (queue.state.value.error != null) {
                         queue.retry(); check(queue.await(queue.state.value.latest)) { AppMessages.text(R.string.retry_palette) }
@@ -818,7 +818,7 @@ class EditorViewModel : ViewModel() {
         updateViewportOverlay(); onCanvasChange?.invoke()
         val generation = enqueueSave(force = true)
         withContext(NonCancellable) {
-            check(generation != null && checkNotNull(saves).await(generation)) { AppMessages.text(R.string.import_save_failed) }
+            check(generation != null && checkNotNull(saves).flush(generation)) { AppMessages.text(R.string.import_save_failed) }
         }
     }
 
