@@ -3,6 +3,8 @@ package jp.handwriting.note.storage
 import java.io.IOException
 import java.io.InputStream
 import java.util.UUID
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /** Stable logical hashes, unique physical uploads. Incomplete files are never overwritten. */
 internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, private val remote: PackedFiles) {
@@ -11,21 +13,79 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
     private var sealCandidates = emptyMap<String, List<String>>()
     private val commits = mutableMapOf<String, MutableMap<String, MutableList<String>>>()
     @Volatile private var acknowledged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    private val snapshotDepth = ThreadLocal<Int>()
+    private val syncLock = ReentrantLock()
+    private var completedSnapshot = false
+    @Volatile private var inventoryRevision = 0L
+    private val snapshot = ThreadLocal<Snapshot>()
     init { store.fetch = ::openLogical }
 
-    /** One synchronous sync pass reuses its checked inventory; later passes see new writers. */
-    fun <T> withInventorySnapshot(block: () -> T): T {
-        val depth = snapshotDepth.get() ?: 0
-        if (depth == 0) refresh()
-        snapshotDepth.set(depth + 1)
-        try { return block() }
-        finally {
-            if (depth == 0) snapshotDepth.remove() else snapshotDepth.set(depth)
+    private class Snapshot(val publication: PublicationProbe? = null)
+    private class InventoryRefreshRequired : IOException()
+    private inner class PublicationProbe(private val expectedRevision: Long) {
+        private val checked = mutableSetOf<String>()
+        private var probes = 0
+
+        fun requireListed(name: String) {
+            requireCurrentRevision()
+            if (name in checked) return
+            if (probes++ >= MAX_PUBLICATION_PROBES || !remote.isStillListed(name)) throw InventoryRefreshRequired()
+            checked.add(name)
+        }
+
+        fun requireCurrentRevision() {
+            if (inventoryRevision != expectedRevision) throw InventoryRefreshRequired()
+        }
+
+        fun rememberWritten(name: String) { checked.add(name) }
+    }
+
+    private fun <T> usingSnapshot(value: Snapshot, block: () -> T): T {
+        check(snapshot.get() == null)
+        completedSnapshot = false
+        snapshot.set(value)
+        try {
+            return block().also { completedSnapshot = true }
+        } finally {
+            snapshot.remove()
         }
     }
+
+    /** One synchronous sync pass reuses its checked inventory; later passes see new writers. */
+    fun <T> withInventorySnapshot(block: () -> T): T = syncLock.withLock {
+        if (snapshot.get() != null) return block()
+        completedSnapshot = false
+        refresh()
+        usingSnapshot(Snapshot(), block)
+    }
+
+    /** Publish against known document IDs when their presence can be confirmed cheaply. */
+    fun publishAll(roots: List<ImmutableNoteStore.Root>) = syncLock.withLock {
+        val fastPublication = if (completedSnapshot && snapshot.get() == null) synchronized(this) {
+            if (sealed.size in 1..MAX_PUBLICATION_PROBES / 2) PublicationProbe(inventoryRevision) to sealed.values.toList() else null
+        } else null
+        if (fastPublication != null) {
+            val (probe, checkedBodies) = fastPublication
+            try {
+                usingSnapshot(Snapshot(probe)) {
+                    // The acknowledged closure boundary skips traversal of these dependencies.
+                    checkedBodies.forEach { body ->
+                        probe.requireListed(body)
+                        probe.requireListed(sealName(body))
+                    }
+                    roots.forEach { publish(it) }
+                    probe.requireCurrentRevision()
+                }
+                return
+            } catch (_: InventoryRefreshRequired) {
+                // Published objects are immutable, so the same roots can safely be retried.
+            }
+        }
+        withInventorySnapshot { roots.forEach { publish(it) } }
+    }
+
     @Synchronized private fun rememberCommit(name: String) {
         if (inventory.add(name)) indexCommit(name)
+        snapshot.get()?.publication?.rememberWritten(name)
     }
     private fun indexCommit(name: String) {
         val noteId = name.substring(7, 43)
@@ -41,12 +101,17 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
     @Synchronized private fun rememberObject(id: String, name: String, seal: String) {
         inventory.add(name); inventory.add(seal)
         sealed[id] = name
+        snapshot.get()?.publication?.let { probe ->
+            probe.rememberWritten(name)
+            probe.rememberWritten(seal)
+        }
     }
     @Synchronized private fun refresh() {
-        if ((snapshotDepth.get() ?: 0) > 0) return
+        if (snapshot.get() != null) return
         val next = remote.names()
         if (inventory == next) return
-        val lostSeal = sealed.entries.removeAll { (_, name) -> name !in next || "seal-${name.removePrefix("object-")}" !in next }
+        inventoryRevision++
+        val lostSeal = sealed.entries.removeAll { (_, name) -> name !in next || sealName(name) !in next }
         if (lostSeal) acknowledged = java.util.concurrent.ConcurrentHashMap.newKeySet()
         inventory = java.util.concurrent.ConcurrentHashMap.newKeySet<String>().apply { addAll(next) }
         commits.clear()
@@ -62,11 +127,19 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
     }
     /** Validate a seal when its object is needed by a published or received revision. */
     @Synchronized private fun sealedBody(id: String): String? {
-        sealed[id]?.let { return it }
+        val probe = snapshot.get()?.publication
+        sealed[id]?.let { body ->
+            probe?.requireListed(body)
+            probe?.requireListed(sealName(body))
+            return body
+        }
         val expected = id.removePrefix("o-").toByteArray(Charsets.US_ASCII)
         for (seal in sealCandidates[id].orEmpty()) {
             val body = "object-${seal.removePrefix("seal-")}"
-            if (body in inventory && runCatching { remote.read(seal).contentEquals(expected) }.getOrDefault(false)) {
+            if (body !in inventory) continue
+            probe?.requireListed(body)
+            probe?.requireListed(seal)
+            if (runCatching { remote.read(seal).contentEquals(expected) }.getOrDefault(false)) {
                 sealed[id] = body
                 return body
             }
@@ -74,14 +147,20 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         return null
     }
     private fun openLogical(id: String): InputStream {
-        val body = sealedBody(id) ?: if ((snapshotDepth.get() ?: 0) == 0) {
-            refresh()
-            sealedBody(id)
-        } else null
+        val body = sealedBody(id) ?: when {
+            snapshot.get() == null -> {
+                refresh()
+                sealedBody(id)
+            }
+            snapshot.get()?.publication != null -> throw InventoryRefreshRequired()
+            else -> null
+        }
         return remote.openRead(body ?: throw IOException("Uncommitted or missing external object: $id"))
     }
-    fun publish(root: ImmutableNoteStore.Root, checkpoint: () -> Unit = {}) {
+    fun publish(root: ImmutableNoteStore.Root, checkpoint: () -> Unit = {}) = syncLock.withLock {
         refresh()
+        val probe = snapshot.get()?.publication
+        probe?.requireCurrentRevision()
         // A refresh clears this boundary if any previously checked dependency disappears.
         val boundary = acknowledged
         val closure = store.closure(root, boundary)
@@ -99,7 +178,12 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         }
         val hash = root.id.removePrefix("o-")
         val bytes = store.objectBytes(root.id)
-        if (commitCopies(root.info.id, hash).none { runCatching { remote.read(it).contentEquals(bytes) }.getOrDefault(false) }) {
+        probe?.requireCurrentRevision()
+        val alreadyPublished = commitCopies(root.info.id, hash).any { name ->
+            probe?.requireListed(name)
+            runCatching { remote.read(name).contentEquals(bytes) }.getOrDefault(false)
+        }
+        if (!alreadyPublished) {
             val name = "commit-${root.info.id}-$hash-${UUID.randomUUID()}"
             remote.write(name, bytes); check(remote.read(name).contentEquals(bytes)) { "External commit verification failed" }
             rememberCommit(name)
@@ -152,6 +236,9 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         return roots.values.filter { it.id !in ancestors }.onEach { verifyIncoming(it, noteId) }
     }
     companion object {
+        // Random SAF lookups are preferable to listing large folders only for small closures.
+        private const val MAX_PUBLICATION_PROBES = 64
+        private fun sealName(body: String) = "seal-${body.removePrefix("object-")}"
         private val SEAL = Regex("seal-[a-f0-9]{64}-[a-f0-9-]{36}")
         private val COMMIT = Regex("commit-[a-f0-9-]{36}-[a-f0-9]{64}-[a-f0-9-]{36}")
     }

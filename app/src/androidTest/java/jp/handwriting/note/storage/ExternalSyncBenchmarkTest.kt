@@ -17,6 +17,7 @@ class ExternalSyncBenchmarkTest {
         val count = (args.getString("backgroundObjects") ?: "75000").toInt().also { require(it in 0..150000) }
         val seconds = (args.getString("durationSeconds") ?: "0").toLong().also { require(it in 0..86400) }
         val idleSeconds = (args.getString("idleSeconds") ?: "0").toLong().also { require(it in 0..3600) }
+        val publicationMode = (args.getString("publicationMode") ?: "full").also { require(it in setOf("full", "direct")) }
         val rounds = (args.getString("inventoryRounds") ?: if (seconds > 0) "10000" else "6")
             .toInt().also { require(it in 1..10000) }
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -30,7 +31,13 @@ class ExternalSyncBenchmarkTest {
         try {
             val tree = android.provider.DocumentsContract.buildTreeDocumentUri(
                 "net.neomenia.misqnotes.probe.tests.working-set", name)
-            val packed = PackedDocumentFiles(context.contentResolver, tree, "misq-v3")
+            val files = PackedDocumentFiles(context.contentResolver, tree, "misq-v3", uniqueSiblingNames = true)
+            var listings = 0
+            var lookups = 0
+            val packed = object : PackedFiles by files {
+                override fun names(): Set<String> = files.names().also { listings++ }
+                override fun isStillListed(name: String): Boolean = files.isStillListed(name).also { lookups++ }
+            }
             val store = ImmutableNoteStore(local)
             val transport = ImmutableNoteTransport(store, packed)
             var root = store.create(NoteInfo(UUID.randomUUID().toString(), "Small note, large remote history", 0, 0))
@@ -40,11 +47,17 @@ class ExternalSyncBenchmarkTest {
                 val start = SystemClock.elapsedRealtime()
                 val cpu = Process.getElapsedCpuTime()
                 val before = Runtime.getRuntime().let { it.totalMemory() - it.freeMemory() }
+                val previousListings = listings
+                val previousLookups = lookups
                 root = store.saveThumbnail(root, byteArrayOf(pass.toByte()))
-                transport.withInventorySnapshot { transport.publish(root) }
+                if (publicationMode == "direct") transport.publishAll(listOf(root))
+                else transport.withInventorySnapshot { transport.publish(root) }
+                if (publicationMode == "direct" && pass in 1..5) {
+                    check(listings == previousListings && lookups > previousLookups) { "Expected warm SAF lookups" }
+                }
                 val after = Runtime.getRuntime().let { it.totalMemory() - it.freeMemory() }
                 instrumentation.sendStatus(0, Bundle().apply { putString("stream",
-                    "\nINVENTORY pass=$pass backgroundFiles=${count * 2} elapsedMs=${SystemClock.elapsedRealtime() - start} cpuMs=${Process.getElapsedCpuTime() - cpu} javaBefore=$before javaAfter=$after max=${Runtime.getRuntime().maxMemory()}\n") })
+                    "\nINVENTORY mode=$publicationMode pass=$pass backgroundFiles=${count * 2} listings=${listings - previousListings} lookups=${lookups - previousLookups} elapsedMs=${SystemClock.elapsedRealtime() - start} cpuMs=${Process.getElapsedCpuTime() - cpu} javaBefore=$before javaAfter=$after max=${Runtime.getRuntime().maxMemory()}\n") })
                 if (idleSeconds > 0) SystemClock.sleep(minOf(idleSeconds * 1000,
                     if (seconds > 0) (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0) else Long.MAX_VALUE))
             }

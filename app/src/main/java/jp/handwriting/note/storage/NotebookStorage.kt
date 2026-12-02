@@ -184,11 +184,14 @@ internal class NotebookStorage(private val context: Context, private val directo
             roots = store.allRoots(); captured = version
         }
         val tree = uri ?: return
-        val remote = PackedDocumentFiles(context.contentResolver, tree, "misq-v3")
-        val transport = format3Transport ?: ImmutableNoteTransport(store, remote).also { format3Transport = it }
-        transport.withInventorySnapshot {
+        val transport = synchronized(this) {
+            format3Transport ?: ImmutableNoteTransport(store, PackedDocumentFiles(context.contentResolver, tree, "misq-v3"))
+                .also { format3Transport = it }
+        }
+        if (!incoming) transport.publishAll(roots)
+        else transport.withInventorySnapshot {
             roots.forEach { transport.publish(it) }
-            if (incoming && active == null) {
+            if (active == null) {
                 val localHeads = roots.associateBy { it.info.id }
                 val noteIds = transport.noteIds()
                 val received = noteIds.associateWith(transport::heads)

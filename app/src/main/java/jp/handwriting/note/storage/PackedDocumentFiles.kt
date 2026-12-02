@@ -3,16 +3,24 @@ package jp.handwriting.note.storage
 import android.content.ContentResolver
 import android.database.Cursor
 import android.net.Uri
+import android.os.OperationCanceledException
 import android.provider.DocumentsContract
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.Collections
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 
 /** SAF object transport confined to the explicitly selected subdirectory. */
-internal class PackedDocumentFiles(private val resolver: ContentResolver, tree: Uri, private val directoryName: String) : PackedFiles {
+internal class PackedDocumentFiles(
+    private val resolver: ContentResolver,
+    tree: Uri,
+    private val directoryName: String,
+    // A known ID only proves this name is unambiguous on a file-system-backed provider.
+    private val uniqueSiblingNames: Boolean = tree.authority == "com.android.externalstorage.documents",
+) : PackedFiles {
     private val root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-    private var folder: Uri? = null
+    @Volatile private var folder: Uri? = null
     private data class Document(val name: String, val id: String)
     private class Inventory(val listed: Map<String, Document> = emptyMap()) {
         // Keep the listing immutable so previously returned name sets stay usable after writes.
@@ -33,10 +41,10 @@ internal class PackedDocumentFiles(private val resolver: ContentResolver, tree: 
     }
 
     @Volatile private var known = Inventory()
+    private val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME)
 
     private inline fun <T> queryChildren(parent: Uri, read: (Cursor) -> T): T {
         val uri = DocumentsContract.buildChildDocumentsUriUsingTree(parent, DocumentsContract.getDocumentId(parent))
-        val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME)
         return checkNotNull(resolver.query(uri, columns, null, null, null)).use(read)
     }
 
@@ -56,6 +64,26 @@ internal class PackedDocumentFiles(private val resolver: ContentResolver, tree: 
         known = Inventory(listed)
         return Collections.unmodifiableSet(listed.keys)
     }
+
+    override fun isStillListed(name: String): Boolean {
+        if (!uniqueSiblingNames) return false
+        val parent = folder ?: return false
+        val document = known[name] ?: return false
+        val uri = DocumentsContract.buildDocumentUriUsingTree(root, document.id)
+        return try {
+            val matchesName = resolver.query(uri, columns, null, null, null)?.use { cursor ->
+                !cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING) &&
+                    cursor.moveToFirst() && cursor.getString(0) == document.id && cursor.getString(1) == name
+            } == true
+            if (!matchesName) return false
+            val path = DocumentsContract.findDocumentPath(resolver, uri)?.path ?: return false
+            path.lastOrNull() == document.id && path.getOrNull(path.lastIndex - 1) == DocumentsContract.getDocumentId(parent)
+        } catch (error: Exception) {
+            if (error is CancellationException || error is OperationCanceledException) throw error
+            false
+        }
+    }
+
     private fun locate(create: Boolean): Uri? {
         var parent = root
         for (name in directoryName.split('/')) {

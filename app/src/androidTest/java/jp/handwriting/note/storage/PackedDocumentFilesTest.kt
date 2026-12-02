@@ -1,13 +1,68 @@
 package jp.handwriting.note.storage
 
+import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.util.UUID
 import org.junit.Assert.*
+import org.junit.Assume.assumeNotNull
 import org.junit.Test
 
 class PackedDocumentFilesTest {
+    @Test fun externalStorageProviderSupportsKnownDocumentLookup() {
+        val treeArgument = InstrumentationRegistry.getArguments().getString("externalStorageTree")
+        assumeNotNull(treeArgument)
+        val tree = Uri.parse(checkNotNull(treeArgument))
+        require(tree.authority == "com.android.externalstorage.documents" && DocumentsContract.isTreeUri(tree))
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        val resolver = context.contentResolver
+        check(resolver.persistedUriPermissions.any { it.uri == tree && it.isReadPermission && it.isWritePermission })
+        val folderName = "misq-lookup-probe-${UUID.randomUUID()}"
+        val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        val folder = checkNotNull(DocumentsContract.createDocument(resolver, parent, DocumentsContract.Document.MIME_TYPE_DIR, folderName))
+        try {
+            val packed = PackedDocumentFiles(resolver, tree, folderName)
+            val name = "lookup-日本語"
+            packed.write(name, byteArrayOf(1))
+            assertEquals(setOf(name), packed.names())
+            assertTrue(packed.isStillListed(name))
+            val second = PackedDocumentFiles(resolver, tree, folderName)
+            assertEquals(setOf(name), second.names())
+            second.delete(name)
+            assertFalse(packed.isStillListed(name))
+        } finally { check(DocumentsContract.deleteDocument(resolver, folder)) }
+    }
+
+    @Test fun knownDocumentLookupRejectsMovedAndDeletedFiles() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        val id = UUID.randomUUID().toString()
+        val directory = File(context.cacheDir, "working-set-provider/$id")
+        val folder = File(directory, "misq-v3")
+        check(folder.mkdirs())
+        val tree = DocumentsContract.buildTreeDocumentUri("net.neomenia.misqnotes.probe.tests.working-set", id)
+        val packed = PackedDocumentFiles(context.contentResolver, tree, "misq-v3", uniqueSiblingNames = true)
+        try {
+            val original = File(folder, "moved 日本語%")
+            val deleted = File(folder, "deleted")
+            original.writeBytes(byteArrayOf(1))
+            deleted.writeBytes(byteArrayOf(2))
+            assertFalse(packed.isStillListed(original.name))
+            assertEquals(setOf(original.name, deleted.name), packed.names())
+            assertTrue(packed.isStillListed(original.name))
+            assertTrue(packed.isStillListed(deleted.name))
+
+            val nested = File(folder, "nested").also { check(it.mkdir()) }
+            check(original.renameTo(File(nested, original.name)))
+            check(deleted.delete())
+            assertFalse(packed.isStillListed(original.name))
+            assertFalse(packed.isStillListed(deleted.name))
+            assertEquals(setOf("nested"), packed.names())
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun listedNamesStayStableAcrossWritesAndDeletions() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         check(context.packageName == "net.neomenia.misqnotes.probe")

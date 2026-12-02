@@ -48,7 +48,24 @@ class WorkingSetDocumentsProvider : DocumentsProvider() {
     }
     private fun cursor(projection: Array<out String>?) = MatrixCursor(projection ?: arrayOf(Document.COLUMN_DOCUMENT_ID,
         Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_FLAGS))
-    override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor = cursor(projection).also { row(it, file(documentId)) }
+    override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
+        val document = file(documentId)
+        if (!document.exists()) throw FileNotFoundException(documentId)
+        return cursor(projection).also { row(it, document) }
+    }
+    override fun findDocumentPath(parentDocumentId: String?, childDocumentId: String): DocumentsContract.Path {
+        val parent = parentDocumentId?.let(::file) ?: root
+        val child = file(childDocumentId)
+        if (!child.exists() || !child.toPath().startsWith(parent.toPath())) throw FileNotFoundException(childDocumentId)
+        val path = mutableListOf<String>()
+        var current = child
+        while (true) {
+            path.add(current.relativeTo(root).invariantSeparatorsPath.ifEmpty { "." })
+            if (current == parent) break
+            current = checkNotNull(current.parentFile)
+        }
+        return DocumentsContract.Path(if (parentDocumentId == null) "test" else null, path.asReversed())
+    }
     override fun queryChildDocuments(parentDocumentId: String, projection: Array<out String>?, sortOrder: String?): Cursor {
         val parent = file(parentDocumentId)
         val config = File(parent, ".virtual-object-count")

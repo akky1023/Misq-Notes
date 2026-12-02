@@ -9,6 +9,8 @@ internal class ArchiveConflictException : IOException(AppMessages.text(R.string.
 /** Physical, immutable objects in a dedicated directory. Other files are never removed. */
 internal interface PackedFiles {
     fun names(): Set<String>
+    /** A positive result confirms this known name is still a direct child of this directory. */
+    fun isStillListed(name: String): Boolean = false
     fun read(name: String): ByteArray
     fun openRead(name: String): InputStream = ByteArrayInputStream(read(name))
     fun writeStream(name: String, input: InputStream) = write(name, input.readBytes())

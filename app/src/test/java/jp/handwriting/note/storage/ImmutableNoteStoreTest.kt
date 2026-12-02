@@ -3,6 +3,8 @@ package jp.handwriting.note.storage
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
@@ -84,8 +86,16 @@ class ImmutableNoteStoreTest {
     private class Memory : PackedFiles {
         val data = linkedMapOf<String, ByteArray>(); var writes = 0; var failAt = Int.MAX_VALUE
         var inventories = 0
+        var supportLookups = true
+        var beforeLookup: (() -> Unit)? = null
+        val lookups = mutableListOf<String>()
         val reads = mutableListOf<String>()
         override fun names() = data.keys.toSet().also { inventories++ }
+        override fun isStillListed(name: String): Boolean {
+            beforeLookup?.invoke()
+            lookups += name
+            return supportLookups && name in data
+        }
         override fun read(name: String) = data.getValue(name).copyOf().also { reads += name }
         override fun write(name: String, bytes: ByteArray) {
             check(name !in data)
@@ -95,6 +105,110 @@ class ImmutableNoteStoreTest {
         }
         override fun delete(name: String) { error("Physical deletion must remain disabled") }
     }
+
+    @Test fun warmPublicationProbesSharedDependenciesAndRepairsMissingObjects() {
+        val store = ImmutableNoteStore(temp.newFolder())
+        val root = store.create(NoteInfo(UUID.randomUUID().toString(), "Small note", 0, 0))
+        val remote = Memory()
+        val transport = ImmutableNoteTransport(store, remote)
+        transport.publishAll(listOf(root))
+        assertEquals(1, remote.inventories)
+        assertTrue(remote.lookups.isEmpty())
+
+        val next = store.saveThumbnail(root, byteArrayOf(1))
+        transport.publishAll(listOf(next))
+        assertEquals(1, remote.inventories)
+        val originalRootBody = remote.data.keys.single { it.startsWith("object-${root.id.removePrefix("o-")}-") }
+        val originalSeal = originalRootBody.replaceFirst("object-", "seal-")
+        assertTrue(originalRootBody in remote.lookups)
+        assertTrue(originalSeal in remote.lookups)
+
+        remote.data.remove(originalRootBody)
+        val latest = store.saveThumbnail(next, byteArrayOf(2))
+        transport.publishAll(listOf(latest))
+        assertEquals(2, remote.inventories)
+        val repairedRootBody = remote.data.keys.single { it.startsWith("object-${root.id.removePrefix("o-")}-") }
+        assertNotEquals(originalRootBody, repairedRootBody)
+        transport.verifyRemote(latest)
+        assertEquals(3, remote.inventories)
+    }
+
+    @Test fun unavailableLookupsAndInterruptedPublicationUseFreshInventory() {
+        val store = ImmutableNoteStore(temp.newFolder())
+        val root = store.create(NoteInfo(UUID.randomUUID().toString(), "Small note", 0, 0))
+        val remote = Memory()
+        val transport = ImmutableNoteTransport(store, remote)
+        transport.publishAll(listOf(root))
+        remote.supportLookups = false
+        transport.publishAll(listOf(root))
+        assertEquals(2, remote.inventories)
+
+        remote.supportLookups = true
+        remote.failAt = remote.writes + 1
+        val next = store.saveThumbnail(root, byteArrayOf(1))
+        assertThrows(IOException::class.java) { transport.publishAll(listOf(next)) }
+        assertEquals(2, remote.inventories)
+        transport.publishAll(listOf(next))
+        assertEquals(3, remote.inventories)
+
+        val restarted = ImmutableNoteTransport(ImmutableNoteStore(store.directory), remote)
+        restarted.publishAll(listOf(next))
+        assertEquals(4, remote.inventories)
+        assertEquals(next.id, restarted.heads(root.info.id).single().id)
+    }
+
+    @Test fun freshReceiveDiscoversAnotherWritersCommitAfterWarmPublication() {
+        val store = ImmutableNoteStore(temp.newFolder())
+        val root = store.create(NoteInfo(UUID.randomUUID().toString(), "Local note", 0, 0))
+        val remote = Memory()
+        val transport = ImmutableNoteTransport(store, remote)
+        transport.publishAll(listOf(root))
+
+        val other = ImmutableNoteStore(temp.newFolder())
+        val external = other.create(NoteInfo(UUID.randomUUID().toString(), "External note", 0, 0))
+        ImmutableNoteTransport(other, remote).publish(external)
+        val listings = remote.inventories
+        transport.publishAll(listOf(root))
+        assertEquals(listings, remote.inventories)
+        assertEquals(setOf(root.info.id, external.info.id), transport.withInventorySnapshot { transport.noteIds() })
+        assertEquals(listings + 1, remote.inventories)
+    }
+
+    @Test fun concurrentRemoteFetchRefreshesThePublicationInventoryBeforeContinuing() {
+        val store = ImmutableNoteStore(temp.newFolder())
+        val root = store.create(NoteInfo(UUID.randomUUID().toString(), "Local note", 0, 0))
+        val remote = Memory()
+        val transport = ImmutableNoteTransport(store, remote)
+        transport.publishAll(listOf(root))
+
+        val other = ImmutableNoteStore(temp.newFolder())
+        val external = other.create(NoteInfo(UUID.randomUUID().toString(), "External note", 0, 0))
+        ImmutableNoteTransport(other, remote).publish(external)
+        val initialListings = remote.inventories
+        val reader = Executors.newSingleThreadExecutor()
+        try {
+            remote.beforeLookup = {
+                remote.beforeLookup = null
+                reader.submit<String> { store.openObject(external.id).use(ContentHash::digest) }.get(10, TimeUnit.SECONDS)
+            }
+            transport.publishAll(listOf(store.saveThumbnail(root, byteArrayOf(1))))
+            assertEquals(initialListings + 2, remote.inventories)
+            assertEquals(external.id, store.root(external.id).id)
+        } finally { reader.shutdownNow() }
+    }
+
+    @Test fun largePublicationClosureFallsBackBeforeOpeningIndividualDocuments() {
+        val store = ImmutableNoteStore(temp.newFolder())
+        var root = store.create(NoteInfo(UUID.randomUUID().toString(), "Note history", 0, 0))
+        repeat(40) { root = store.saveThumbnail(root, byteArrayOf(it.toByte())) }
+        val remote = Memory()
+        val transport = ImmutableNoteTransport(store, remote)
+        transport.publishAll(listOf(root))
+        transport.publishAll(listOf(root))
+        assertEquals(2, remote.inventories)
+        assertTrue(remote.lookups.isEmpty())
+    }
+
     @Test fun syncValidatesReferencedSealsAndSkipsUnrelatedObjects() {
         val store = ImmutableNoteStore(temp.newFolder())
         val current = store.importNote(source())
