@@ -216,24 +216,70 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
     }
     fun heads(noteId: String): List<ImmutableNoteStore.Root> {
         refresh()
-        // Torn advertisements were never committed. Valid advertisements with missing
-        // dependencies cause an error, preserving the previously installed healthy state.
-        val roots = linkedMapOf<String, ImmutableNoteStore.Root>()
-        for ((hash, names) in commitsFor(noteId)) {
-            val bytes = names.firstNotNullOfOrNull { name ->
-                runCatching { remote.read(name).takeIf { ContentHash.digest(it) == hash } }.getOrNull()
-            } ?: continue
-            val id = "o-$hash"
-            bytes.inputStream().use { store.importObject(id, it) }
-            roots[id] = store.root(id)
+        val candidates = commitsFor(noteId).mapKeys { (hash, _) -> "o-$hash" }
+        val parents = mutableMapOf<String, List<String>?>()
+        fun localParents(id: String): List<String>? {
+            if (id in parents) return parents[id]
+            val root = try { store.localRoot(id) } catch (_: Exception) { null }
+            return root?.parents.also { parents[id] = it }
         }
-        val ancestors = mutableSetOf<String>(); val pending = java.util.ArrayDeque<String>()
-        roots.values.forEach { it.parents.forEach(pending::add) }
-        while (pending.isNotEmpty()) {
-            val id = pending.removeFirst()
-            if (ancestors.add(id)) (roots[id] ?: store.root(id)).parents.forEach(pending::add)
+
+        // Discover remote revisions absent from the local graph before ordering candidates.
+        val checked = mutableMapOf<String, ImmutableNoteStore.Root?>()
+        for ((id, names) in candidates) {
+            if (localParents(id) != null) continue
+            val root = readCommit(id, names)
+            checked[id] = root
+            parents[id] = root?.parents
         }
-        return roots.values.filter { it.id !in ancestors }.onEach { verifyIncoming(it, noteId) }
+
+        val ancestors = mutableSetOf<String>()
+        val found = mutableListOf<ImmutableNoteStore.Root>()
+        val pending = java.util.ArrayDeque<String>()
+        for (id in newestFirst(candidates.keys, ::localParents)) {
+            if (id in ancestors) continue
+            // An advertisement must match its hash before it can hide any ancestors.
+            val root = (if (id in checked) checked[id] else readCommit(id, candidates.getValue(id))) ?: continue
+            found.add(root)
+            root.parents.forEach(pending::add)
+            while (pending.isNotEmpty()) {
+                val ancestor = pending.removeFirst()
+                if (ancestors.add(ancestor)) {
+                    val links = localParents(ancestor) ?: store.root(ancestor).parents.also { parents[ancestor] = it }
+                    links.forEach(pending::add)
+                }
+            }
+        }
+        // Missing dependencies of a valid head still fail the receive pass.
+        return found.filter { it.id !in ancestors }.onEach { verifyIncoming(it, noteId) }
+    }
+
+    private fun newestFirst(candidates: Set<String>, parents: (String) -> List<String>?): List<String> {
+        val visited = mutableSetOf<String>()
+        val oldestFirst = mutableListOf<String>()
+        val pending = java.util.ArrayDeque<Pair<String, Boolean>>()
+        for (candidate in candidates) {
+            pending.addLast(candidate to false)
+            while (pending.isNotEmpty()) {
+                val (id, leaving) = pending.removeLast()
+                if (leaving) {
+                    if (id in candidates) oldestFirst.add(id)
+                } else if (visited.add(id)) {
+                    pending.addLast(id to true)
+                    parents(id)?.forEach { pending.addLast(it to false) }
+                }
+            }
+        }
+        return oldestFirst.asReversed()
+    }
+
+    private fun readCommit(id: String, names: List<String>): ImmutableNoteStore.Root? {
+        val hash = id.removePrefix("o-")
+        val bytes = names.firstNotNullOfOrNull { name ->
+            runCatching { remote.read(name).takeIf { ContentHash.digest(it) == hash } }.getOrNull()
+        } ?: return null
+        bytes.inputStream().use { store.importObject(id, it) }
+        return store.root(id)
     }
     companion object {
         // Random SAF lookups are preferable to listing large folders only for small closures.

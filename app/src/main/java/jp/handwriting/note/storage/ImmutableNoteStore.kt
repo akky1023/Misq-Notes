@@ -58,7 +58,10 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     private fun uuid(id: String) = id.also { require(UUID.fromString(it).toString() == it) }
     private fun objectFile(id: String) = File(objects, id.also { require(it.matches(OBJECT)) })
     fun objectNames(): Set<String> = objects.listFiles().orEmpty().filter { it.isFile && it.name.matches(OBJECT) }.map { it.name }.toSet()
-    fun objectBytes(id: String): ByteArray = openObject(id).use { it.readBytes() }.also { require(ContentHash.digest(it) == id.removePrefix("o-")) { "Damaged format 3 object: $id" } }
+    fun objectBytes(id: String): ByteArray = openObject(id).use { it.readBytes() }.also { verifyHash(id, it) }
+    private fun verifyHash(id: String, bytes: ByteArray) {
+        require(ContentHash.digest(bytes) == id.removePrefix("o-")) { "Damaged format 3 object: $id" }
+    }
     fun put(bytes: ByteArray): String {
         val id = "o-${ContentHash.digest(bytes)}"; val file = objectFile(id)
         if (file.exists()) { check(objectBytes(id).contentEquals(bytes)); return id }
@@ -124,10 +127,12 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     private fun json(id: String, kind: String): JSONObject {
         if (!objectFile(id).exists()) openObject(id).close()
         require(objectFile(id).length() <= 16L * 1024 * 1024) { "Storage metadata exceeds supported size" }
-        return JSONObject(String(objectBytes(id), Charsets.UTF_8)).also {
-        require(it.getInt("format") == 3 && it.getInt("minReader") == 3 && it.getInt("minWriter") == 3 && it.getString("kind") == kind) { "Unsupported storage format" }
-        }
+        return decodeMetadata(objectBytes(id), kind)
     }
+    private fun decodeMetadata(bytes: ByteArray, kind: String): JSONObject =
+        JSONObject(String(bytes, Charsets.UTF_8)).also {
+            require(it.getInt("format") == 3 && it.getInt("minReader") == 3 && it.getInt("minWriter") == 3 && it.getString("kind") == kind) { "Unsupported storage format" }
+        }
     private fun envelope(kind: String) = JSONObject().put("format", 3).put("minReader", 3).put("minWriter", 3).put("kind", kind)
     private fun canonical(value: Any?): String = when (value) {
         null, JSONObject.NULL -> "null"
@@ -146,6 +151,20 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     private fun strings(array: JSONArray) = List(array.length()) { array.getString(it) }
     private fun header(info: NoteInfo, next: Long) = java.util.Base64.getEncoder().encodeToString(NoteManifestCodec.encodeManifest(NoteManifest(info, emptyList(), next)))
     fun root(id: String): Root = decodeRoot(id, json(id, "root"))
+    /** A local hint for sync. Missing objects must not trigger a remote fetch. */
+    fun localRoot(id: String): Root? {
+        val file = objectFile(id)
+        if (!file.isFile) return null
+        val length = file.length()
+        require(length in 1L..(16L * 1024 * 1024)) { "Invalid storage metadata size" }
+        val bytes = ByteArray(length.toInt())
+        DataInputStream(file.inputStream()).use { input ->
+            input.readFully(bytes)
+            require(input.read() == -1) { "Storage metadata changed while reading" }
+        }
+        verifyHash(id, bytes)
+        return decodeRoot(id, decodeMetadata(bytes, "root"))
+    }
     private fun decodeRoot(id: String, json: JSONObject): Root {
         val noteId = uuid(json.getString("note"))
         val manifest = NoteManifestCodec.decodeManifest(noteId, java.util.Base64.getDecoder().decode(json.getString("header")))

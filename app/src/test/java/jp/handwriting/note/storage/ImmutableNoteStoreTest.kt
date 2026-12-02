@@ -248,7 +248,7 @@ class ImmutableNoteStoreTest {
         transport.noteIds()
         assertEquals(2, remote.inventories)
     }
-    @Test fun fetchingHistoriesReadsEachRemoteCommitOnce() {
+    @Test fun fetchingHistoriesReadsEveryColdCommitAndOnlyWarmHeads() {
         val source = ImmutableNoteStore(temp.newFolder())
         val remote = Memory()
         val publisher = ImmutableNoteTransport(source, remote)
@@ -265,22 +265,24 @@ class ImmutableNoteStoreTest {
         val receiver = ImmutableNoteTransport(ImmutableNoteStore(temp.newFolder()), remote)
         val commits = remote.data.keys.filter { it.startsWith("commit-") }.toSet()
         assertEquals(12, commits.size)
-        repeat(2) {
+        repeat(2) { pass ->
             remote.reads.clear()
             receiver.withInventorySnapshot {
                 assertEquals(latest.map { it.info.id }.toSet(), receiver.noteIds())
                 assertEquals(latest.map { it.id }, latest.map { receiver.heads(it.info.id).single().id })
             }
             val reads = remote.reads.filter { it.startsWith("commit-") }
-            assertEquals(commits, reads.toSet())
-            assertEquals("Remote commit reads", 12, reads.size)
+            val expected = if (pass == 0) commits else commits.filter { name -> latest.any { it.id.removePrefix("o-") in name } }.toSet()
+            assertEquals("Remote commit reads", expected.size, reads.size)
+            assertEquals(expected, reads.toSet())
         }
     }
 
     @Test fun refreshingCommitIndexFindsAlternateCopiesAndStillChecksRemoteBytes() {
         val source = ImmutableNoteStore(temp.newFolder())
         val initial = source.create(NoteInfo(UUID.randomUUID().toString(), "Remote note", 0, 0))
-        val latest = source.saveThumbnail(initial, byteArrayOf(7))
+        val intermediate = source.saveThumbnail(initial, byteArrayOf(3))
+        val latest = source.saveThumbnail(intermediate, byteArrayOf(7))
         val remote = Memory()
         val publisher = ImmutableNoteTransport(source, remote)
         publisher.withInventorySnapshot {
@@ -293,8 +295,15 @@ class ImmutableNoteStoreTest {
         val prefix = "commit-${latest.info.id}-${latest.id.removePrefix("o-")}-"
         val original = remote.data.keys.single { it.startsWith(prefix) }
         val valid = remote.data.getValue(original)
-        remote.data[original] = byteArrayOf(0)
+        remote.reads.clear()
+        assertEquals(latest.id, receiver.withInventorySnapshot { receiver.heads(latest.info.id).single().id })
+        assertEquals(listOf(original), remote.reads.filter { it.startsWith("commit-") })
+
+        val olderCommit = remote.data.keys.single { "-${initial.id.removePrefix("o-")}-" in it && it.startsWith("commit-") }
+        remote.data[original] = remote.data.getValue(olderCommit)
+        remote.reads.clear()
         assertEquals(initial.id, receiver.withInventorySnapshot { receiver.heads(latest.info.id).single().id })
+        assertEquals(listOf(original, olderCommit), remote.reads.filter { it.startsWith("commit-") })
 
         val alternate = prefix + UUID.randomUUID()
         remote.data[alternate] = valid
@@ -365,9 +374,10 @@ class ImmutableNoteStoreTest {
         receiver.install(download.heads(root.info.id).single())
         val updated = store.edit(root, root.info.copy(title = "changed"), root.nextId, emptySet(), emptyList())
         ImmutableNoteTransport(store, remote).publish(updated)
+        store.objectBytes(updated.id).inputStream().use { receiver.importObject(updated.id, it) }
         val removed = remote.data.keys.first { it.startsWith("seal-") && it.contains(updated.id.removePrefix("o-")) }
         remote.data.remove(removed)
-        assertThrows(Exception::class.java) { download.heads(root.info.id) }
+        assertThrows(IOException::class.java) { download.heads(root.info.id) }
         assertEquals(root.id, receiver.current(root.info.id)!!.id)
     }
 
@@ -397,7 +407,9 @@ class ImmutableNoteStoreTest {
         val a = move(5000f); val b = move(6000f)
         val remote = Memory(); val transport = ImmutableNoteTransport(store, remote)
         transport.publish(b); transport.publish(root); transport.publish(a)
+        remote.reads.clear()
         assertEquals(setOf(a.id, b.id), transport.heads(root.info.id).map { it.id }.toSet())
+        assertEquals(2, remote.reads.count { it.startsWith("commit-") })
         assertEquals(root.id, store.current(root.info.id)!!.id)
         val resolved = store.resolve(a, listOf(a.id, b.id)); transport.publish(resolved)
         assertEquals(listOf(resolved.id), transport.heads(root.info.id).map { it.id })

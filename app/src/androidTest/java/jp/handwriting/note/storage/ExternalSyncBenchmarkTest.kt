@@ -5,6 +5,7 @@ import android.os.Process
 import android.os.SystemClock
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
+import java.io.InputStream
 import java.util.UUID
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -71,7 +72,9 @@ class ExternalSyncBenchmarkTest {
     }
 
     @Test fun compareFreshAndReusedInventory() {
-        assumeTrue(InstrumentationRegistry.getArguments().getString("measureExternalSync") == "true")
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("measureExternalSync") == "true")
+        val revisions = (args.getString("historyCommits") ?: "20").toInt().also { require(it in 1..1000) }
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val name = UUID.randomUUID().toString()
@@ -91,12 +94,14 @@ class ExternalSyncBenchmarkTest {
                 "net.neomenia.misqnotes.probe.tests.working-set", name)
             val packed = PackedDocumentFiles(context.contentResolver, tree, "misq-v3")
             val transport = ImmutableNoteTransport(ImmutableNoteStore(local), packed)
+            var commitReads = 0
             fun measure(label: String, block: () -> Unit) {
                 val wall = SystemClock.elapsedRealtime()
                 val cpu = Process.getElapsedCpuTime()
+                val reads = commitReads
                 block()
                 instrumentation.sendStatus(0, Bundle().apply {
-                    putString("stream", "\nSYNC $label files=${count * 2} elapsedMs=${SystemClock.elapsedRealtime() - wall} cpuMs=${Process.getElapsedCpuTime() - cpu}\n")
+                    putString("stream", "\nSYNC $label files=${count * 2} historyCommits=$revisions commitReads=${commitReads - reads} elapsedMs=${SystemClock.elapsedRealtime() - wall} cpuMs=${Process.getElapsedCpuTime() - cpu}\n")
                 })
             }
             measure("listing") { check(packed.names().size == count * 2) }
@@ -107,12 +112,25 @@ class ExternalSyncBenchmarkTest {
             var root = source.create(NoteInfo(UUID.randomUUID().toString(), "Sync benchmark", 0, 0))
             val publisher = ImmutableNoteTransport(source, packed)
             publisher.withInventorySnapshot {
-                repeat(20) {
+                repeat(revisions) {
                     root = source.saveThumbnail(root, byteArrayOf(it.toByte()))
                     publisher.publish(root)
                 }
             }
-            val receiver = ImmutableNoteTransport(ImmutableNoteStore(File(local, "receiver")), packed)
+            val counted = object : PackedFiles by packed {
+                private fun count(name: String) {
+                    if (name.startsWith("commit-")) commitReads++
+                }
+                override fun read(name: String): ByteArray {
+                    count(name)
+                    return packed.read(name)
+                }
+                override fun openRead(name: String): InputStream {
+                    count(name)
+                    return packed.openRead(name)
+                }
+            }
+            val receiver = ImmutableNoteTransport(ImmutableNoteStore(File(local, "receiver")), counted)
             repeat(2) { pass ->
                 measure(if (pass == 0) "cold-inventory" else "warm-inventory") {
                     receiver.withInventorySnapshot {
