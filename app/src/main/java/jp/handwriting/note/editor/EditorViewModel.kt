@@ -208,9 +208,10 @@ class EditorViewModel : ViewModel() {
     private var lastGeneration: Long? = null
     var onCanvasChange: (() -> Unit)? = null
     internal var detachedStrokeTiles: StrokeTileCache.CompletedTiles? = null
-    var brush: Brush = createBrush(mutableUi.value)
-        private set
-    private var fixedWidthBrush: Brush = createBrush(mutableUi.value, pressure = false)
+    // Listing notes does not require loading the native Ink brushes.
+    private var pressureBrush: Brush? = null
+    private var fixedWidthBrush: Brush? = null
+    val brush: Brush get() = brushForPressure(true)
 
     init {
         edits.onChange = ::publish
@@ -235,29 +236,33 @@ class EditorViewModel : ViewModel() {
         if (repository != null || starting) return
         storageDirectory = directory
         if (mergeCache == null) mergeCache = File(directory, "merge-reviews")
-        conflictStore = NoteConflicts(File(directory, "notes"), File(directory, "conflicts"),
-            remoteContains = { notebookStorage?.contains(it) == true }, ensure = { notebookStorage?.ensure(it) })
         starting = true
         beginWork(R.string.operation_loading_library)
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { notebookStorage?.initialize() }
                 refreshStorageLocation()
-                if (notebookStorage?.recovered == true) mutableWorkspace.value = mutableWorkspace.value.copy(recovered = true)
                 workMessage(R.string.operation_loading_settings)
                 viewPositions = NoteViewPositions(File(directory, "view-positions"))
                 positionSaves = SaveQueue(viewModelScope, batchMillis = 500) { (id, position) ->
                     withContext(Dispatchers.IO) { viewPositions!!.write(id, position) }
                 }
-                repository = withContext(Dispatchers.IO) { NoteRepository(notebookStorage?.noteFiles() ?: NoteFiles.open(File(directory, "notes"))) { action ->
-                    notebookStorage?.write(action) ?: action()
-                } }
-                val noteDirectory = notebookStorage?.noteFiles()?.directory ?: File(directory, "notes")
-                conflictStore = NoteConflicts(noteDirectory, File(directory, "conflicts"),
-                    remoteContains = { notebookStorage?.contains(it) == true }, ensure = { notebookStorage?.ensure(it) }, includeHistory = notebookStorage?.usesImmutable == true)
                 val libraryFile = LibraryPreferencesFile(File(directory, "library.hwp"))
-                try { mutableLibrary.value = LibraryUi(withContext(Dispatchers.IO) { libraryFile.read() }) }
-                catch (e: Exception) { mutableLibrary.value = LibraryUi(error = AppMessages.text(R.string.library_load_failed, e.localizedMessage)) }
+                val colors = SavedColors(File(directory, "palette.hwp"))
+                val preferencesFile = ToolPreferencesFile(File(directory, "tools.hwp"))
+                val (files, settings) = withContext(Dispatchers.IO) {
+                    val notes = notebookStorage?.noteFiles() ?: NoteFiles.open(File(directory, "notes"))
+                    notes to Triple(readStartupSetting(libraryFile::read), readStartupSetting(colors::read),
+                        readStartupSetting(preferencesFile::read))
+                }
+                repository = NoteRepository(files) { action -> notebookStorage?.write(action) ?: action() }
+                conflictStore = NoteConflicts(files.directory, File(directory, "conflicts"),
+                    remoteContains = { notebookStorage?.contains(it) == true }, ensure = { notebookStorage?.ensure(it) }, includeHistory = notebookStorage?.usesImmutable == true)
+                val (librarySettings, paletteSettings, toolSettings) = settings
+                mutableLibrary.value = librarySettings.fold(
+                    onSuccess = { LibraryUi(it) },
+                    onFailure = { LibraryUi(error = AppMessages.text(R.string.library_load_failed, it.localizedMessage)) },
+                )
                 librarySaves = SaveQueue(viewModelScope) { value -> withContext(Dispatchers.IO) {
                     notebookStorage?.write { libraryFile.write(value) } ?: libraryFile.write(value)
                 } }
@@ -266,9 +271,10 @@ class EditorViewModel : ViewModel() {
                     mutableLibrary.value = mutableLibrary.value.copy(saving = state.saving,
                         error = state.error?.let { AppMessages.text(R.string.library_save_failed, it) } ?: mutableLibrary.value.error?.takeIf { state.latest == 0L })
                 } }
-                val colors = SavedColors(File(directory, "palette.hwp"))
-                try { savedPalettes = withContext(Dispatchers.IO) { colors.read() }; refreshPalette() }
-                catch (e: Exception) { mutablePalette.value = PaletteUi(error = AppMessages.text(R.string.palette_load_failed, e.localizedMessage)) }
+                paletteSettings.fold(
+                    onSuccess = { savedPalettes = it; refreshPalette() },
+                    onFailure = { mutablePalette.value = PaletteUi(error = AppMessages.text(R.string.palette_load_failed, it.localizedMessage)) },
+                )
                 paletteSaves = SaveQueue(viewModelScope) { values -> withContext(Dispatchers.IO) {
                     notebookStorage?.write { colors.write(values) } ?: colors.write(values)
                 } }
@@ -277,9 +283,10 @@ class EditorViewModel : ViewModel() {
                     mutablePalette.value = mutablePalette.value.copy(saving = state.saving,
                         error = state.error?.let { AppMessages.text(R.string.palette_save_failed, it) } ?: mutablePalette.value.error?.takeIf { state.latest == 0L })
                 } }
-                val preferencesFile = ToolPreferencesFile(File(directory, "tools.hwp"))
-                try { mutablePreferences.value = ToolPreferencesUi(withContext(Dispatchers.IO) { preferencesFile.read() }) }
-                catch (e: Exception) { mutablePreferences.value = ToolPreferencesUi(error = AppMessages.text(R.string.widths_load_failed, e.localizedMessage)) }
+                mutablePreferences.value = toolSettings.fold(
+                    onSuccess = { ToolPreferencesUi(it) },
+                    onFailure = { ToolPreferencesUi(error = AppMessages.text(R.string.widths_load_failed, it.localizedMessage)) },
+                )
                 preferenceSaves = SaveQueue(viewModelScope) { value -> withContext(Dispatchers.IO) {
                     notebookStorage?.write { preferencesFile.write(value) } ?: preferencesFile.write(value)
                 } }
@@ -313,19 +320,29 @@ class EditorViewModel : ViewModel() {
                 workMessage(R.string.operation_loading_library)
                 refreshList()
                 notebookStorage?.startBackground()
-            } catch (e: Exception) { fail(e) }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { fail(e) }
             finally { starting = false }
         }
     }
+    private inline fun <T> readStartupSetting(read: () -> T): Result<T> = try {
+        Result.success(read())
+    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+    catch (e: Exception) { Result.failure(e) }
+
     private suspend fun refreshList(finishWork: Boolean = true) {
-        val (notes, deleted) = withContext(Dispatchers.IO) { repository!!.listWithDeleted() }
+        val (listing, recovered) = withContext(Dispatchers.IO) {
+            val listing = repository!!.listWithDeleted()
+            listing to (notebookStorage?.recovered == true)
+        }
+        val (notes, deleted) = listing
         val before = mutableLibrary.value.value
         val locations = before.locations.filterKeys { it !in deleted }
         val orders = before.orders.mapValues { (folder, order) -> order.filter { it !in deleted && locations[it].orEmpty() == folder } }
         if (locations != before.locations || orders != before.orders) updateLibrary(before.copy(locations = locations, orders = orders))
         mutableWorkspace.value = mutableWorkspace.value.copy(notes = notes,
             working = if (finishWork) false else mutableWorkspace.value.working,
-            recovered = mutableWorkspace.value.recovered || notebookStorage?.recovered == true)
+            recovered = mutableWorkspace.value.recovered || recovered)
         refreshConflicts()
     }
     private suspend fun refreshRemoteLibrary(directory: File) {
@@ -651,7 +668,7 @@ class EditorViewModel : ViewModel() {
         penColor = note.manifest.info.color; penSize = PenStyle.displayWidth(note.manifest.info.size)
         paletteTool = EditorTool.PEN; refreshPalette()
         mutableUi.value = EditorUi(color = penColor, size = penSize)
-        brush = createBrush(mutableUi.value); fixedWidthBrush = createBrush(mutableUi.value, pressure = false)
+        refreshBrushes()
         edits.restore(note.entries, note.manifest.nextId)
         lastRevision = edits.revision
         mutableWorkspace.value = mutableWorkspace.value.copy(current = note.manifest.info, working = false, error = null, recovered = note.recovered)
@@ -832,7 +849,7 @@ class EditorViewModel : ViewModel() {
             else -> mutableUi.value.copy(tool = tool)
         }
         if (tool == EditorTool.PEN || tool == EditorTool.HIGHLIGHTER) { paletteTool = tool; refreshPalette() }
-        brush = createBrush(mutableUi.value); fixedWidthBrush = createBrush(mutableUi.value, pressure = false)
+        refreshBrushes()
         onCanvasChange?.invoke()
     }
     fun style(color: Int = mutableUi.value.color, size: Float = mutableUi.value.size) {
@@ -846,8 +863,7 @@ class EditorViewModel : ViewModel() {
         mutableUi.value = mutableUi.value.copy(color = color, size = PenStyle.width(size))
         if (mutableUi.value.tool == EditorTool.PEN) { penColor = color; penSize = mutableUi.value.size }
         else updatePreferences(mutablePreferences.value.value.copy(highlighterColor = color, highlighterSize = mutableUi.value.size.toInt()))
-        brush = createBrush(mutableUi.value)
-        fixedWidthBrush = createBrush(mutableUi.value, pressure = false)
+        refreshBrushes()
         enqueueSave(force = true)
     }
     internal fun chooseRgb(rgb: Int) = style(color = PenStyle.withRgb(mutableUi.value.color, rgb))
@@ -884,7 +900,7 @@ class EditorViewModel : ViewModel() {
     internal fun pressureCurve(curve: PressureCurve) {
         if (mutableUi.value.busy) return
         updatePreferences(mutablePreferences.value.value.copy(pressureCurve = curve))
-        brush = createBrush(mutableUi.value); fixedWidthBrush = createBrush(mutableUi.value, pressure = false)
+        refreshBrushes()
     }
     internal fun drawShapes(enabled: Boolean) = updatePreferences(mutablePreferences.value.value.copy(drawShapes = enabled))
     internal fun snapShapes(enabled: Boolean) = updatePreferences(mutablePreferences.value.value.copy(snapShapes = enabled))
@@ -1286,7 +1302,11 @@ class EditorViewModel : ViewModel() {
             catch (e: Exception) { fail(e); ready(false) }
         }
     }
-    fun brushForPressure(supported: Boolean) = if (supported) brush else fixedWidthBrush
+    fun brushForPressure(supported: Boolean): Brush = if (supported) {
+        pressureBrush ?: createBrush(mutableUi.value).also { pressureBrush = it }
+    } else {
+        fixedWidthBrush ?: createBrush(mutableUi.value, pressure = false).also { fixedWidthBrush = it }
+    }
     fun buttonChanged() = publish()
     internal fun buttonAction(button: PenButton, action: PenButtonAction) {
         resetButton()
@@ -1344,6 +1364,10 @@ class EditorViewModel : ViewModel() {
         updateViewportOverlay()
         onCanvasChange?.invoke()
         enqueueSave()
+    }
+    private fun refreshBrushes() {
+        pressureBrush = createBrush(mutableUi.value)
+        fixedWidthBrush = createBrush(mutableUi.value, pressure = false)
     }
     private fun createBrush(ui: EditorUi, pressure: Boolean = true) = Brush.createWithColorIntArgb(
         if (ui.tool == EditorTool.HIGHLIGHTER) InkBrushes.highlighter

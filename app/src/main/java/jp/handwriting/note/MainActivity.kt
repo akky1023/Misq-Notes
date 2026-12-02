@@ -8,6 +8,7 @@ import android.view.Window
 import android.view.MotionEvent
 import android.graphics.Rect
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.ReportDrawnWhen
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.DisposableEffect
@@ -60,6 +61,7 @@ open class MainActivity : ComponentActivity(), InputManager.InputDeviceListener 
         setContent {
             val workspace by model.workspace.collectAsStateWithLifecycle()
             val library by model.library.collectAsStateWithLifecycle()
+            ReportDrawnWhen { !workspace.working }
             DisposableEffect(workspace.current != null, library.value.suppressPenGestures) {
                 if (workspace.current == null) resetPenNavigation()
                 updatePenGestureExclusion()
