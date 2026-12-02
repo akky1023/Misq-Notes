@@ -214,7 +214,7 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
             check(remote.digest(name) == id.removePrefix("o-")) { "Damaged committed object: $id" }
         }
     }
-    fun heads(noteId: String): List<ImmutableNoteStore.Root> {
+    fun heads(noteId: String): List<ImmutableNoteStore.Root> = store.batchObjectNames {
         refresh()
         val candidates = commitsFor(noteId).mapKeys { (hash, _) -> "o-$hash" }
         val parents = mutableMapOf<String, List<String>?>()
@@ -251,7 +251,7 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
             }
         }
         // Missing dependencies of a valid head still fail the receive pass.
-        return found.filter { it.id !in ancestors }.onEach { verifyIncoming(it, noteId) }
+        found.filter { it.id !in ancestors }.onEach { verifyIncoming(it, noteId) }
     }
 
     private fun newestFirst(candidates: Set<String>, parents: (String) -> List<String>?): List<String> {

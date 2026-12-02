@@ -8,7 +8,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Format 3. Objects are immutable; a local head is installed only after its dependencies exist. */
-internal class ImmutableNoteStore(val directory: File, internal var fetch: ((String) -> InputStream)? = null) {
+internal class ImmutableNoteStore(
+    val directory: File,
+    internal var fetch: ((String) -> InputStream)?,
+    private val syncObjectNames: (File) -> Unit,
+) {
+    constructor(directory: File, fetch: ((String) -> InputStream)? = null) : this(directory, fetch, ::syncNoteDirectory)
+
     data class Body(val objectId: String, val size: Int, val hash: String)
     data class Row(val ref: StrokeRef, val entity: String, val placement: StrokePlacement,
         val body: Body, val heads: List<String>, val order: Long)
@@ -23,23 +29,43 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     private val objects = File(directory, "objects").also { check(it.isDirectory || it.mkdirs()) }
     private val heads = File(directory, "heads").also { check(it.isDirectory || it.mkdirs()) }
     init { syncNoteDirectory(directory); directory.parentFile?.let(::syncNoteDirectory) }
-    private val batchingObjectWrites = ThreadLocal<Boolean>()
+    private class ObjectWriteBatch(var dirty: Boolean)
+    private val objectWriteBatch = ThreadLocal<ObjectWriteBatch>()
+    private val objectNameSyncLock = Any()
+    @Volatile private var retryObjectNameSync = false
 
-    private fun syncObjectDirectory() {
-        if (batchingObjectWrites.get() != true) syncNoteDirectory(objects)
+    private fun flushObjectNames() = synchronized(objectNameSyncLock) {
+        retryObjectNameSync = true
+        syncObjectNames(objects)
+        retryObjectNameSync = false
     }
 
-    /** Sync all new object names before exposing the new head. File contents are synced individually. */
-    fun installEdit(edit: () -> Root) {
-        check(batchingObjectWrites.get() != true)
-        batchingObjectWrites.set(true)
-        val root = try {
-            edit()
-        } finally {
-            batchingObjectWrites.remove()
-            syncNoteDirectory(objects)
+    private fun syncObjectDirectory() {
+        val batch = objectWriteBatch.get()
+        if (batch == null) flushObjectNames() else batch.dirty = true
+    }
+
+    /** File contents are synced individually. Publish the names together before returning. */
+    fun <T> batchObjectNames(block: () -> T): T = batchObjectNames(forceSync = false, block)
+
+    private fun <T> batchObjectNames(forceSync: Boolean, block: () -> T): T {
+        if (objectWriteBatch.get() != null) {
+            check(!forceSync) { "Cannot install an edit inside a batch of object writes" }
+            return block()
         }
-        install(root, validate = false)
+        val batch = ObjectWriteBatch(dirty = forceSync)
+        objectWriteBatch.set(batch)
+        return try {
+            block()
+        } finally {
+            objectWriteBatch.remove()
+            if (batch.dirty || retryObjectNameSync) flushObjectNames()
+        }
+    }
+
+    fun installEdit(edit: () -> Root) {
+        val root = batchObjectNames(forceSync = true, edit)
+        writeHead(root)
     }
     private val pageCache = object : LinkedHashMap<String, List<Row>>(8, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<Row>>?) = size > 8
@@ -85,7 +111,7 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
             }
             require(ContentHash.digest(temporary) == id.removePrefix("o-")) { "Damaged incoming object" }
             Files.move(temporary.toPath(), file.toPath(), ATOMIC_MOVE)
-            syncNoteDirectory(objects)
+            syncObjectDirectory()
         } finally { temporary.delete() }
     }
     fun openObject(id: String, checkpoint: () -> Unit = {}): InputStream {
@@ -120,6 +146,11 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     }
     fun install(root: Root, validate: Boolean = true) {
         if (validate) verify(root)
+        // A concurrent receiver may have published an object name that it has yet to sync.
+        flushObjectNames()
+        writeHead(root)
+    }
+    private fun writeHead(root: Root) {
         NoteFiles.atomicWrite(File(heads, uuid(root.info.id)), root.id.toByteArray(Charsets.US_ASCII))
         syncNoteDirectory(heads)
         recoveredHeads.remove(root.info.id)

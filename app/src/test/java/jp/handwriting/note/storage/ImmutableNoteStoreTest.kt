@@ -12,6 +12,48 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class ImmutableNoteStoreTest {
+    @Test fun receivingFlushesObjectNamesOnceBeforeExposingTheResult() {
+        val sender = ImmutableNoteStore(temp.newFolder())
+        val initial = sender.importNote(source())
+        val remote = Memory()
+        val upload = ImmutableNoteTransport(sender, remote)
+        upload.publish(initial)
+        var latest = initial
+        repeat(5) { version ->
+            latest = sender.saveThumbnail(latest, byteArrayOf(version.toByte()))
+            upload.publish(latest)
+        }
+        var flushes = 0
+        var rejectFlush = true
+        val receiver = ImmutableNoteStore(temp.newFolder(), null) {
+            flushes++
+            if (rejectFlush) throw IOException("Object directory could not be synced")
+        }
+        val download = ImmutableNoteTransport(receiver, remote)
+        assertThrows(IOException::class.java) { download.heads(initial.info.id) }
+        assertEquals(1, flushes)
+        assertNull(receiver.current(initial.info.id))
+
+        rejectFlush = false
+        val head = download.heads(initial.info.id).single()
+        assertEquals(2, flushes)
+        receiver.install(head, validate = false)
+        assertEquals(latest.id, receiver.current(initial.info.id)?.id)
+        assertEquals(3, flushes)
+    }
+
+    @Test fun installingWhileAnotherWriterBatchesObjectsRequiresItsOwnDurabilityBarrier() {
+        val writer = ImmutableNoteStore(temp.newFolder())
+        val original = writer.importNote(source())
+        writer.install(original)
+        val competing = ImmutableNoteStore(writer.directory, null) { throw IOException("Cannot flush object names") }
+        writer.batchObjectNames {
+            val update = writer.saveThumbnail(original, byteArrayOf(42))
+            assertThrows(IOException::class.java) { competing.install(update, validate = false) }
+            assertEquals(original.id, writer.current(original.info.id)?.id)
+        }
+    }
+
     @get:Rule val temp = TemporaryFolder()
     @Test fun lazyManifestPreservesPageOrderIndexedReadsAndIterationAcrossBoundaries() {
         val notes = MisqTestFiles(temp.newFolder()); val empty = notes.create("many pages")
