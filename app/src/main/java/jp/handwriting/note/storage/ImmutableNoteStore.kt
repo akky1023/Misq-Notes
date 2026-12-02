@@ -140,8 +140,9 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     }
     private fun strings(array: JSONArray) = List(array.length()) { array.getString(it) }
     private fun header(info: NoteInfo, next: Long) = java.util.Base64.getEncoder().encodeToString(NoteManifestCodec.encodeManifest(NoteManifest(info, emptyList(), next)))
-    fun root(id: String): Root {
-        val json = json(id, "root"); val noteId = uuid(json.getString("note"))
+    fun root(id: String): Root = decodeRoot(id, json(id, "root"))
+    private fun decodeRoot(id: String, json: JSONObject): Root {
+        val noteId = uuid(json.getString("note"))
         val manifest = NoteManifestCodec.decodeManifest(noteId, java.util.Base64.getDecoder().decode(json.getString("header")))
         val pages = json.getJSONArray("pages").let { array -> List(array.length()) { i ->
             val p = array.getJSONObject(i)
@@ -520,7 +521,7 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
         val value = JSONObject(String(objectBytes(id), Charsets.UTF_8))
         require(value.getInt("format") == 3 && value.getInt("minReader") == 3 && value.getInt("minWriter") == 3)
         return when (value.getString("kind")) {
-            "root" -> root(id).let { root -> root.pages.map { it.objectId }.toSet() + listOfNotNull(root.history, root.thumbnail) }
+            "root" -> decodeRoot(id, value).let { root -> root.pages.map { it.objectId }.toSet() + listOfNotNull(root.history, root.thumbnail) }
             "page" -> value.getJSONArray("rows").let { rows -> (0 until rows.length()).map { rows.getJSONObject(it).getString("object") }.toSet() }
             "history" -> listOfNotNull(value.optString("parent").takeIf { it.isNotEmpty() }).toSet() + value.getJSONObject("bodies").let { bodies -> bodies.keys().asSequence().map { bodies.getJSONObject(it).getString("object") }.toSet() }
             else -> error("Unknown storage object")
@@ -534,7 +535,7 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
             if (kind == "body") continue
             val value = json(id, kind)
             when (kind) {
-                "root" -> root(id).let { r ->
+                "root" -> decodeRoot(id, value).let { r ->
                     require(r.info.id == root.info.id) { "Invalid cross-notebook ancestor" }
                     r.pages.forEach { pending.add(it.objectId to "page") }
                     r.tombstones.values.forEach { pending.add(it to "tombstones") }
