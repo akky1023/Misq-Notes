@@ -1,11 +1,13 @@
 package jp.handwriting.note.storage
 
 import java.io.File
+import java.io.InputStream
 import java.security.MessageDigest
 
 internal object ContentHash {
     private const val HEX = "0123456789abcdef"
-    fun digest(file: File): String = file.inputStream().use { input ->
+    fun digest(file: File): String = file.inputStream().use(::digest)
+    fun digest(input: InputStream): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(8192)
         while (true) {
@@ -13,7 +15,7 @@ internal object ContentHash {
             if (count < 0) break
             digest.update(buffer, 0, count)
         }
-        hex(digest.digest())
+        return hex(digest.digest())
     }
     fun digest(bytes: ByteArray): String {
         return hex(MessageDigest.getInstance("SHA-256").digest(bytes))
