@@ -54,7 +54,8 @@ internal class StrokeTileCache(
 
     fun draw(canvas: Canvas, entries: List<Pair<Long, EditorStroke>>, position: ViewPosition,
         width: Int, height: Int, offset: WorldPoint, selected: (EditorStroke) -> Boolean,
-        selectionScale: Float, gestureActive: Boolean, fallback: (Canvas) -> Unit) {
+        selectionScale: Float, gestureActive: Boolean, drawStroke: (Canvas, EditorStroke, Boolean) -> Unit,
+        fallback: (Canvas) -> Unit) {
         if (disabled || width <= 0 || height <= 0) {
             fallback(canvas); return
         }
@@ -112,15 +113,30 @@ internal class StrokeTileCache(
             val bottom = ((key.y+1) * cell - position.top) * scale
             if (items.isEmpty()) { remove(key); continue }
             val tile = tiles[key]
-            if (tile != null && tile.items == items) {
+            val unchanged = tile?.items == items
+            val appendFrom = tile?.items?.takeIf { previous ->
+                previous.size < items.size && previous.indices.all { previous[it] == items[it] }
+            }?.size
+            // The tile already contains the unchanged prefix in drawing order. While the
+            // worker updates it, composite just the new entries over those pixels.
+            val overlayFrom = appendFrom?.takeIf { resolution == scale }
+            if (tile != null && (unchanged || overlayFrom != null)) {
                 val border = PAD * scale / resolution
                 canvas.withSave {
                     clipRect(left, top, right, bottom)
                     drawBitmap(tile.bitmap, null, RectF(left-border, top-border, right+border, bottom+border), paint)
+                    if (overlayFrom != null) {
+                        for (i in overlayFrom until items.size) {
+                            val item = items[i]
+                            drawStroke(this, item.stroke, item.selected)
+                        }
+                    }
                 }
             } else {
                 missing.addRect(left, top, right, bottom, Path.Direction.CW); fallbackTiles++
-                if (pending[key]?.items != items && failed[key] != items) schedule(key, items.toList(), tile)
+            }
+            if (!unchanged && pending[key]?.items != items && failed[key] != items) {
+                schedule(key, items.toList(), tile, appendFrom)
             }
         }
         if (fallbackTiles != 0) canvas.withSave { clipPath(missing); fallback(this) }
@@ -128,20 +144,18 @@ internal class StrokeTileCache(
 
     private fun remove(key: Key) { tiles.remove(key)?.let { bytes -= it.bitmap.allocationByteCount } }
 
-    private fun schedule(key: Key, items: List<Item>, previous: Tile?) {
+    private fun schedule(key: Key, items: List<Item>, previous: Tile?, appendFrom: Int?) {
         val targetScope = scope ?: CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1)).also { scope = it }
         val renderer = worker ?: InkStrokeRenderer.createForDisplay().also { worker = it }
         val generation = epoch; val version = ++token; val density = resolution
-        val append = previous != null && previous.items.size < items.size &&
-            previous.items.indices.all { previous.items[it] == items[it] }
         val job = targetScope.launch(start = CoroutineStart.LAZY) {
             try {
                 val bitmap = createBitmap(SIZE+PAD*2, SIZE+PAD*2)
                 val target = Canvas(bitmap)
-                if (append) target.drawBitmap(previous!!.bitmap, 0f, 0f, null)
+                if (appendFrom != null) target.drawBitmap(checkNotNull(previous).bitmap, 0f, 0f, null)
                 val matrix = Matrix().apply { setValues(floatArrayOf(density,0f,PAD-key.x*SIZE.toFloat(),
                     0f,density,PAD-key.y*SIZE.toFloat(),0f,0f,1f)) }
-                val additions = if (append) items.drop(previous!!.items.size) else items
+                val additions = if (appendFrom == null) items else items.subList(appendFrom, items.size)
                 for (item in additions) {
                     ensureActive()
                     target.withSave {
@@ -157,7 +171,7 @@ internal class StrokeTileCache(
                     if (generation == epoch && pending[key]?.token == version) {
                         pending.remove(key); remove(key)
                         tiles[key] = Tile(bitmap, items); bytes += bitmap.allocationByteCount
-                        rasterizedTiles++; if (append) appendedStrokes += additions.size
+                        rasterizedTiles++; if (appendFrom != null) appendedStrokes += additions.size
                         while (bytes > maxBytes && tiles.isNotEmpty()) remove(tiles.keys.first())
                         invalidate()
                     }

@@ -216,21 +216,22 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
             val visible = model.visibleStrokeEntries()
             classifyVisibleStars(visible)
             updateRetention(visible)
+            fun drawStroke(target: Canvas, entry: EditorStroke, selected: Boolean) {
+                target.save()
+                target.concat(strokeToView)
+                if (selected) target.translate(model.selectionOffset.x, model.selectionOffset.y)
+                if (entry.image != null) EmbeddedImages.draw(target, if (selected) entry.image.resized(model.selectionScale) else entry.image)
+                else renderer.draw(target, entry.ink, strokeToView)
+                target.restore()
+            }
             fun drawVectors(targetCanvas: Canvas) {
                 strokeCache.draw(targetCanvas, visible, model.viewport.position,
                     width, height, model.selectionOffset, model::isSelected, compact, retainedStrokes, model.selectionScale,
-                    starIds = detectedStars.keys) { target, entry, selected ->
-                    target.save()
-                    target.concat(strokeToView)
-                    if (selected) target.translate(model.selectionOffset.x, model.selectionOffset.y)
-                    if (entry.image != null) EmbeddedImages.draw(target, if (selected) entry.image.resized(model.selectionScale) else entry.image)
-                    else renderer.draw(target, entry.ink, strokeToView)
-                    target.restore()
-                }
+                    starIds = detectedStars.keys, drawStroke = ::drawStroke)
             }
             if (useTileCache) {
                 tileCache.draw(canvas, visible, model.viewport.position, width, height, model.selectionOffset,
-                    model::isSelected, model.selectionScale, fingerStart != null, ::drawVectors)
+                    model::isSelected, model.selectionScale, fingerStart != null, ::drawStroke, ::drawVectors)
                 completed.removeCallbacks(refineTiles)
                 if (tileCache.needsRefinement) completed.postDelayed(refineTiles, 160)
             } else drawVectors(canvas)

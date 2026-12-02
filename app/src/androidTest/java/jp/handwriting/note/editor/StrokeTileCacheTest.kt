@@ -29,6 +29,7 @@ class StrokeTileCacheTest {
         var gesture = false
         var selectionFactor = 1f
         var fallbackCalls = 0
+        val overlayEntries = mutableListOf<EditorStroke>()
         private val renderer = InkStrokeRenderer.createForDisplay()
         fun render(cached: Boolean = true): Bitmap {
             val result = Bitmap.createBitmap(512,512,Bitmap.Config.ARGB_8888)
@@ -36,17 +37,22 @@ class StrokeTileCacheTest {
                 val canvas = Canvas(result); canvas.drawColor(Color.WHITE)
                 val scale=512f/Viewport.WIDTH*position.zoom
                 val matrix=Matrix().apply { setValues(floatArrayOf(scale,0f,-position.left*scale,0f,scale,-position.top*scale,0f,0f,1f)) }
+                fun drawStroke(target: Canvas, stroke: EditorStroke, isSelected: Boolean) {
+                    val saved=target.save();target.concat(matrix)
+                    if (isSelected) target.translate(offset.x,offset.y)
+                    if(stroke.image!=null) EmbeddedImages.draw(target,stroke.image.resized(if(isSelected) selectionFactor else 1f))
+                    else renderer.draw(target,stroke.ink,matrix)
+                    target.restoreToCount(saved)
+                }
                 fun vectors(target: Canvas) {
                     fallbackCalls++
-                    entries.forEach { (_,stroke) ->
-                        val saved=target.save();target.concat(matrix)
-                        if (stroke===selected) target.translate(offset.x,offset.y)
-                        if(stroke.image!=null) EmbeddedImages.draw(target,stroke.image.resized(if(stroke===selected) selectionFactor else 1f))
-                        else renderer.draw(target,stroke.ink,matrix)
-                        target.restoreToCount(saved)
-                    }
+                    entries.forEach { (_,stroke) -> drawStroke(target, stroke, stroke === selected) }
                 }
-                if(cached) cache.draw(canvas,entries,position,512,512,offset,{it===selected},selectionFactor,gesture,::vectors)
+                if(cached) cache.draw(canvas,entries,position,512,512,offset,{it===selected},selectionFactor,gesture,
+                    drawStroke = { target, stroke, isSelected ->
+                        overlayEntries.add(stroke)
+                        drawStroke(target, stroke, isSelected)
+                    }, fallback = ::vectors)
                 else vectors(canvas)
             }
             return result
@@ -88,8 +94,11 @@ class StrokeTileCacheTest {
             assertEquals(recorded,scene.cache.rasterizedTiles)
             assertEquals(fallback,scene.fallbackCalls)
             val original=scene.entries
-            scene.entries=original+(3L to stroke(130f,0x66994433))
-            scene.compare() // Fallback must also preserve opacity while replacements are pending.
+            val appended = stroke(105f, 0x66994433)
+            scene.entries = original + (3L to appended)
+            scene.compare() // Both translucent strokes overlap and cross a tile edge.
+            assertEquals("Only the reference image should draw all vectors", fallback + 1, scene.fallbackCalls)
+            assertEquals(listOf(appended, appended), scene.overlayEntries)
             scene.settle();scene.compare()
             assertTrue(scene.cache.appendedStrokes>0)
             assertTrue("Unchanged lower tiles must remain cached",scene.cache.rasterizedTiles-recorded<=2)
@@ -134,7 +143,8 @@ class StrokeTileCacheTest {
                         draws.incrementAndGet()
                         assertTrue(canvas.isHardwareAccelerated)
                         canvas.drawColor(Color.WHITE)
-                        cache.draw(canvas,entries,ViewPosition(1000f/512f),512,512,WorldPoint(0f,0f),{false},1f,false) { target ->
+                        cache.draw(canvas,entries,ViewPosition(1000f/512f),512,512,WorldPoint(0f,0f),{false},1f,false,
+                            drawStroke = { target, stroke, _ -> renderer.draw(target,stroke.ink,Matrix()) }) { target ->
                             entries.forEach { renderer.draw(target,it.second.ink,Matrix()) }
                         }
                         if(cache.fallbackTiles==0 && cache.pendingCount==0) ready.countDown()
