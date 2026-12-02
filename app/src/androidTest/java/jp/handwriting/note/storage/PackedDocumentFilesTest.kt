@@ -8,6 +8,31 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PackedDocumentFilesTest {
+    @Test fun listedNamesStayStableAcrossWritesAndDeletions() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        val id = UUID.randomUUID().toString()
+        val directory = File(context.cacheDir, "working-set-provider/$id").also { check(it.mkdirs()) }
+        val tree = DocumentsContract.buildTreeDocumentUri("net.neomenia.misqnotes.probe.tests.working-set", id)
+        val packed = PackedDocumentFiles(context.contentResolver, tree, "misq-v3")
+        try {
+            val empty = packed.names()
+            packed.write("first", byteArrayOf(1))
+            val initial = packed.names()
+            packed.delete("first")
+            packed.write("first", byteArrayOf(2))
+            packed.write("second", byteArrayOf(3))
+            assertArrayEquals(byteArrayOf(2), packed.read("first"))
+            assertArrayEquals(byteArrayOf(3), packed.read("second"))
+            val updated = packed.names()
+            packed.delete("second")
+            assertEquals(emptySet<String>(), empty)
+            assertEquals(setOf("first"), initial)
+            assertEquals(setOf("first", "second"), updated)
+            assertEquals(setOf("first"), packed.names())
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun refreshedDocumentIdsPreserveEncodedNamesAndDeletion() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         check(context.packageName == "net.neomenia.misqnotes.probe")
