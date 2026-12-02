@@ -1,5 +1,6 @@
 package jp.handwriting.note.editor
 
+import android.os.Bundle
 import net.neomenia.misqnotes.drawing.CircularEraser
 import androidx.ink.brush.Brush
 import androidx.ink.brush.InputToolType
@@ -10,14 +11,51 @@ import androidx.ink.strokes.MutableStrokeInputBatch
 import androidx.ink.strokes.Stroke
 import androidx.ink.strokes.StrokeInputBatch
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class InkGeometryTest {
+    @Test fun denseOutlineMissesFromEraserGesture() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        assumeTrue(InstrumentationRegistry.getArguments().getString("measureDenseEraser") == "true")
+        val inputs = MutableStrokeInputBatch()
+        repeat(8_000) { i ->
+            val angle = i * (2.0 * Math.PI / 8_000)
+            val radius = 300.0 + 20.0 * kotlin.math.sin(angle * 160)
+            inputs.add(InputToolType.STYLUS, (500 + radius * kotlin.math.cos(angle)).toFloat(),
+                (500 + radius * kotlin.math.sin(angle)).toFloat(), i * 4L)
+        }
+        val stroke = EditorStroke(Stroke(Brush.createWithColorIntArgb(StockBrushes.marker(), 0xff202b33.toInt(), 4f, .02f), inputs))
+        val samples = mutableListOf<Double>()
+        instrumentation.runOnMainSync {
+            val model = EditorViewModel()
+            model.edits.restore(listOf(OrderedEdits.Entry(1L, stroke)))
+            repeat(10) { trial ->
+                val contact = model.edits.beginErase()
+                val start = System.nanoTime()
+                repeat(160) { step ->
+                    val x = 450f + step * .625f
+                    model.erase(contact, x, 510f, x + .625f, 510f, 12f)
+                }
+                val elapsed = (System.nanoTime() - start) / 1_000_000.0
+                model.edits.endErase(contact)
+                assertEquals(1, model.edits.entries.size)
+                assertFalse(model.edits.canUndo)
+                if (trial >= 3) samples += elapsed
+            }
+        }
+        val ordered = samples.sorted()
+        instrumentation.sendStatus(0, Bundle().apply {
+            putString("stream", "\nERASER dense-outline-miss contacts=160 medianMs=${ordered[3]} samplesMs=$ordered\n")
+        })
+    }
+
     @Test fun circularEraserRejectsSquareCornersAndCoversFastSweeps() {
         fun line(x: Float, y: Float): Stroke {
             val inputs = MutableStrokeInputBatch()
