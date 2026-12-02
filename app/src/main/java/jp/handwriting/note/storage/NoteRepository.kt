@@ -164,7 +164,12 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     private suspend fun decodeVisible(records: List<Pair<StrokeRef, ByteArray>>): List<OrderedEdits.Entry<EditorStroke>> = coroutineScope {
         if (records.isEmpty()) return@coroutineScope emptyList()
         // Each worker owns its decoded strokes until the ordered results reach the editor.
-        val batchSize = maxOf(32, (records.size - 1) / VISIBLE_DECODE_WORKERS + 1)
+        val balancedBatchSize = (records.size - 1) / VISIBLE_DECODE_WORKERS + 1
+        // A small count of long strokes can dominate native mesh creation. The encoded ink
+        // body size is available before decode. Keep small ink and embedded images batched.
+        val dense = records.any { (_, bytes) -> bytes.size >= DENSE_INK_BYTES &&
+            java.nio.ByteBuffer.wrap(bytes).int == INK_HEADER }
+        val batchSize = if (dense) balancedBatchSize else maxOf(32, balancedBatchSize)
         records.chunked(batchSize).map { batch ->
             async(visibleDecodeDispatcher) {
                 batch.map { (ref, bytes) ->
@@ -233,6 +238,8 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     }
     companion object {
         private const val VISIBLE_DECODE_WORKERS = 4
+        private const val DENSE_INK_BYTES = 2048
+        private const val INK_HEADER = 0x484E5331
         @OptIn(ExperimentalCoroutinesApi::class)
         private val visibleDecodeDispatcher = Dispatchers.Default.limitedParallelism(VISIBLE_DECODE_WORKERS)
         fun encodeStroke(stroke: EditorStroke): ByteArray {
@@ -247,7 +254,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
             }
             val inputs = ByteArrayOutputStream().also { ink.inputs.encode(it) }.toByteArray()
             return ByteArrayOutputStream().also { buffer -> DataOutputStream(buffer).use { out ->
-                out.writeInt(0x484E5331); out.writeInt(when (kind) { 8 -> 6; 7 -> 5; 6 -> 4; 5 -> 3; 4 -> 2; else -> 1 }); out.writeInt(kind)
+                out.writeInt(INK_HEADER); out.writeInt(when (kind) { 8 -> 6; 7 -> 5; 6 -> 4; 5 -> 3; 4 -> 2; else -> 1 }); out.writeInt(kind)
                 curve?.let {
                     if (kind >= 5) PressureCurveCodec.write(out, it)
                     else { out.writeInt(it.minimumPercent); out.writeInt(it.exponentPercent) }
@@ -260,7 +267,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
             if (bytes.size >= 4 && java.nio.ByteBuffer.wrap(bytes).int == ImageRecord.MAGIC)
                 return EditorStroke(ImageRecord.decode(bytes), storageId)
             val input = DataInputStream(ByteArrayInputStream(bytes))
-            require(input.readInt() == 0x484E5331) { "Unsupported stroke header" }
+            require(input.readInt() == INK_HEADER) { "Unsupported stroke header" }
             val version = input.readInt(); val kind = input.readInt()
             require(version == 1 && kind in 1..3 || version == 2 && kind == 4 || version == 3 && kind == 5 || version == 4 && kind == 6 || version == 5 && kind == 7 || version == 6 && kind == 8) { "Unsupported stroke version" }
             val family = when (kind) {
