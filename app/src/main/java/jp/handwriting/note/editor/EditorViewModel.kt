@@ -1014,7 +1014,7 @@ class EditorViewModel : ViewModel() {
         selectionOffset = WorldPoint(resized.left - image.left, resized.top - image.top)
         updateSelectionOverlay(); onCanvasChange?.invoke()
     }
-    internal fun selectLasso(points: List<WorldPoint>) {
+    internal fun selectLasso(points: List<WorldPoint>, visibleTargets: Set<EditorStroke>? = null) {
         if (edits.busy || selectionWorking) return
         selectionGesture = false
         val polygon = LassoGeometry(points)
@@ -1025,6 +1025,7 @@ class EditorViewModel : ViewModel() {
         viewModelScope.launch {
             try {
                 val selected = withContext(Dispatchers.Default) { candidates.filter { (_, stroke) ->
+                    if (visibleTargets != null && stroke !in visibleTargets) return@filter false
                     stroke.image?.let { image ->
                         if (!includeMedia) return@filter false
                         val corners = listOf(WorldPoint(image.left, image.top), WorldPoint(image.left + image.width, image.top),
@@ -1332,12 +1333,13 @@ class EditorViewModel : ViewModel() {
         else -> mutableUi.value.tool
     }
 
-    fun erase(id: Long, x0: Float, y0: Float, x1: Float, y1: Float, radius: Float) {
+    fun erase(id: Long, x0: Float, y0: Float, x1: Float, y1: Float, radius: Float, visibleTargets: Set<EditorStroke>? = null) {
         // Sweep between samples as well as through historical samples, avoiding gaps on fast moves.
         val padding = radius
         val left = min(x0, x1) - padding; val right = max(x0, x1) + padding
         val top = min(y0, y1) - padding; val bottom = max(y0, y1) + padding
         edits.erase(id, candidates = { index.query(StrokeIndex.Bounds(left, top, right, bottom)).map { it.first } }) {
+            if (visibleTargets != null && it !in visibleTargets) return@erase false
             val bounds = it.bounds
             bounds != null && bounds.xMax >= left && bounds.xMin <= right &&
                 bounds.yMax >= top && bounds.yMin <= bottom && it.image == null && CircularEraser.hits(it.ink.shape, x0, y0, x1, y1, radius)

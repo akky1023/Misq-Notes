@@ -50,6 +50,7 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
     var paperDialog by rememberSaveable { mutableStateOf(false) }
     var optionsDialog by rememberSaveable { mutableStateOf(false) }
     var previewVisible by rememberSaveable(workspace.current?.id) { mutableStateOf(false) }
+    var initialInkPreparing by remember { mutableStateOf(false) }
     var preferredPreviewWidth by rememberSaveable(library.value.previewWidthDp) { mutableFloatStateOf(library.value.previewWidthDp) }
     var previewHandlePosition by rememberSaveable(library.value.previewHandlePosition) { mutableFloatStateOf(library.value.previewHandlePosition) }
     var previewSwipeFraction by remember(workspace.current?.id, library.value.previewOnRight) { mutableStateOf<Float?>(null) }
@@ -94,7 +95,7 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
                     end = if (library.value.previewOnRight) previewWidth else 0.dp,
                 )) {
                     AndroidView(
-                        factory = { InkCanvasView(it, model).also(onCanvas) },
+                        factory = { InkCanvasView(it, model, onInitialInkPreparing = { preparing -> initialInkPreparing = preparing }).also(onCanvas) },
                         modifier = Modifier.fillMaxSize(),
                         onReset = null,
                         onRelease = onCanvasDisposed,
@@ -146,10 +147,10 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
                     Text("$zoomPercent%", Modifier.padding(horizontal = 28.dp, vertical = 18.dp), style = MaterialTheme.typography.displayMedium)
                 }
                 }
-                if (ui.loadingRegion || workspace.saving || workspace.syncing || palette.saving || preferences.saving || library.saving) {
+                if (initialInkPreparing || ui.loadingRegion || workspace.saving || workspace.syncing || palette.saving || preferences.saving || library.saving) {
                     CircularProgressIndicator(
                         modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp).size(22.dp)
-                            .semantics { contentDescription = AppMessages.text(if (ui.loadingRegion) R.string.loading_region else R.string.saving) },
+                            .semantics { contentDescription = AppMessages.text(if (initialInkPreparing || ui.loadingRegion) R.string.loading_region else R.string.saving) },
                         strokeWidth = 2.dp,
                     )
                 }

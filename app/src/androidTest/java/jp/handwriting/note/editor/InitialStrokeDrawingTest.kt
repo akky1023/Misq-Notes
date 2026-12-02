@@ -1,0 +1,320 @@
+package jp.handwriting.note.editor
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.PixelCopy
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import androidx.ink.brush.Brush
+import androidx.ink.brush.InputToolType
+import androidx.ink.brush.StockBrushes
+import androidx.ink.strokes.MutableStrokeInputBatch
+import androidx.ink.strokes.Stroke
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.lifecycleScope
+import androidx.test.core.app.ActivityScenario
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import jp.handwriting.note.AppMessages
+import jp.handwriting.note.PerformanceActivity
+import jp.handwriting.note.storage.NoteFiles
+import jp.handwriting.note.storage.NoteRepository
+import jp.handwriting.note.storage.NoteSnapshot
+import jp.handwriting.note.storage.StrokeRef
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import net.neomenia.misqnotes.drawing.InkStrokeRenderer
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+
+class InitialStrokeDrawingTest {
+    private val ins = InstrumentationRegistry.getInstrumentation()
+    private val handler = Handler(Looper.getMainLooper())
+
+    @Test fun recordedPathsMatchHardwarePixelsWithOverlapAndFarCoordinates() {
+        val strokes = listOf(
+            1L to EditorStroke(stroke(25f, 200050f, 144, 0x99284466.toInt())),
+            2L to EditorStroke(stroke(40f, 200055f, 144, 0x99774122.toInt())),
+            3L to EditorStroke(stroke(80f, 200057f, 144, 0xdd224466.toInt())),
+        )
+        val transform = Matrix().apply { setTranslate(0f, -200000f) }
+        val pictures = runBlocking { InitialStrokeDrawing.record(strokes, 256, 256, transform) }
+        assertEquals(2, pictures.size)
+        ActivityScenario.launch(PerformanceActivity::class.java).use { scenario ->
+            lateinit var view: View
+            var recorded = false
+            scenario.onActivity { activity ->
+                activity.setShowWhenLocked(true); activity.setTurnScreenOn(true)
+                activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                val renderer = InkStrokeRenderer.createForDisplay()
+                view = object : View(activity) {
+                    override fun onDraw(canvas: Canvas) {
+                        assertTrue(canvas.isHardwareAccelerated)
+                        canvas.drawColor(Color.WHITE)
+                        if (recorded) InitialStrokeDrawing.draw(canvas, pictures)
+                        else {
+                            canvas.concat(transform)
+                            strokes.forEach { renderer.draw(canvas, it.second.ink, transform) }
+                        }
+                    }
+                }
+                val root = FrameLayout(activity)
+                root.addView(view, FrameLayout.LayoutParams(256, 256))
+                activity.setContentView(root)
+            }
+            fun capture(usePicture: Boolean): Bitmap {
+                val committed = CountDownLatch(1)
+                scenario.onActivity {
+                    recorded = usePicture
+                    view.viewTreeObserver.registerFrameCommitCallback { committed.countDown() }
+                    view.invalidate()
+                }
+                assertTrue("Hardware frame was never submitted", committed.await(10, TimeUnit.SECONDS))
+                val output = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
+                val copied = CountDownLatch(1)
+                var status = -1
+                scenario.onActivity { activity ->
+                    val location = IntArray(2).also(view::getLocationInWindow)
+                    val rect = Rect(location[0], location[1], location[0] + 256, location[1] + 256)
+                    PixelCopy.request(activity.window, rect, output, { status = it; copied.countDown() }, handler)
+                }
+                assertTrue(copied.await(10, TimeUnit.SECONDS)); assertEquals(PixelCopy.SUCCESS, status)
+                return output
+            }
+            val reference = capture(false)
+            val result = capture(true)
+            try {
+                assertTrue((25 until 160).any { x -> (37 until 71).any { y -> reference.getPixel(x, y) != Color.WHITE } })
+                assertTrue("Recorded strokes changed the initial GPU pixels", reference.sameAs(result))
+            } finally { reference.recycle(); result.recycle() }
+        }
+    }
+
+    @Test fun writesDuringPreparationAndProtectsInvisibleStrokesFromLowerButton() = withDenseNote { directory, id ->
+        val release = CompletableDeferred<Unit>()
+        var before = emptyList<OrderedEdits.Entry<EditorStroke>>()
+        var eraseDown = 0L
+        runInitialOpen(directory, id, prepare = true, beforePublish = { release.await() },
+            onPreparation = { model, view, preparing ->
+                if (preparing) {
+                    check(view.initialInkPreparing)
+                    before = model.edits.snapshot()
+                    val start = SystemClock.uptimeMillis()
+                    lowerButton(model, true)
+                    touch(view, MotionEvent.ACTION_DOWN, 41f, 40f, start, 0)
+                    lowerButton(model, false)
+                    touch(view, MotionEvent.ACTION_MOVE, 61f, 41f, start, 6)
+                    touch(view, MotionEvent.ACTION_UP, 80f, 42f, start, 12)
+                    assertEquals(before, model.edits.snapshot())
+                    assertEquals(EditorTool.PEN, model.effectiveTool())
+
+                    val writing = start + 16
+                    touch(view, MotionEvent.ACTION_DOWN, 125f, 125f, writing, 0)
+                    touch(view, MotionEvent.ACTION_MOVE, 143f, 132f, writing, 8)
+                    touch(view, MotionEvent.ACTION_UP, 165f, 136f, writing, 16)
+                    whenVisible(view, { view.hasVisibleInitialTail }) {
+                        val written = model.edits.snapshot().last().value
+                        assertEquals(25, model.edits.entries.size)
+                        model.chooseTool(EditorTool.LASSO)
+                        val lassoDown = SystemClock.uptimeMillis()
+                        touch(view, MotionEvent.ACTION_DOWN, 20f, 20f, lassoDown, 0)
+                        touch(view, MotionEvent.ACTION_MOVE, 192f, 20f, lassoDown, 6)
+                        touch(view, MotionEvent.ACTION_MOVE, 192f, 165f, lassoDown, 12)
+                        touch(view, MotionEvent.ACTION_MOVE, 20f, 165f, lassoDown, 18)
+                        touch(view, MotionEvent.ACTION_UP, 20f, 20f, lassoDown, 24)
+                        whenVisible(view, { !model.ui.value.busy }) {
+                            assertEquals(listOf(written), model.selectedStrokes())
+                            model.clearSelection()
+                            model.chooseTool(EditorTool.PEN)
+                            lowerButton(model, true)
+                            eraseDown = SystemClock.uptimeMillis()
+                            touch(view, MotionEvent.ACTION_DOWN, 143f, 132f, eraseDown, 0)
+                            lowerButton(model, false)
+                            assertEquals(before, model.edits.snapshot())
+                            assertEquals(EditorTool.ERASER, model.effectiveTool())
+                            assertTrue(view.initialInkPreparing)
+                            release.complete(Unit)
+                        }
+                    }
+                }
+            }, afterFirstFrame = { model, view ->
+                assertTrue(eraseDown > 0)
+                assertFalse(view.initialInkPreparing)
+                assertEquals(EditorTool.ERASER, model.effectiveTool())
+                touch(view, MotionEvent.ACTION_MOVE, 41f, 40f, eraseDown, 100)
+                touch(view, MotionEvent.ACTION_UP, 41f, 40f, eraseDown, 108)
+                assertEquals(before, model.edits.snapshot())
+                assertFalse(model.edits.busy)
+                assertEquals(EditorTool.PEN, model.effectiveTool())
+            })
+    }
+
+    @Test fun openDenseNoteFirstFrame() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("measureDenseInitialFrame") == "true")
+        val trials = (args.getString("trials") ?: "3").toInt().also { require(it in 1..10) }
+        withDenseNote { directory, id ->
+            repeat(trials) { trial ->
+                listOf(trial % 2 != 0, trial % 2 == 0).forEach { prepare ->
+                    val result = runInitialOpen(directory, id, prepare)
+                    val tag = if (prepare) "prepared-picture" else "synchronous-vectors"
+                    ins.sendStatus(0, Bundle().apply { putString("stream", "\nPERF dense-open $tag trial=$trial " +
+                        "readyUs=${result.ready / 1000} firstCompleteFrameUs=${result.firstFrame / 1000} " +
+                        "heartbeatP95Us=${result.p95 / 1000} heartbeatMaxUs=${result.max / 1000}\n") })
+                }
+            }
+        }
+    }
+
+    private data class OpenResult(val ready: Long, val firstFrame: Long, val p95: Long, val max: Long)
+
+    private fun runInitialOpen(
+        directory: File, id: String, prepare: Boolean,
+        beforePublish: (suspend () -> Unit)? = null,
+        onPreparation: ((EditorViewModel, InkCanvasView, Boolean) -> Unit)? = null,
+        afterFirstFrame: ((EditorViewModel, InkCanvasView) -> Unit)? = null,
+    ): OpenResult {
+        val store = ViewModelStore()
+        try {
+            val model = runBlocking {
+                val model = withContext(Dispatchers.Main) {
+                    ViewModelProvider(store, ViewModelProvider.NewInstanceFactory())[EditorViewModel::class.java].also { it.start(directory) }
+                }
+                withTimeout(15000) { model.workspace.first { !it.working } }
+                model
+            }
+            val firstFrame = CountDownLatch(1)
+            val heartbeat = mutableListOf<Long>()
+            var ready = 0L
+            var latency = 0L
+            var pendingObserved = false
+            ActivityScenario.launch(PerformanceActivity::class.java).use { scenario ->
+                lateinit var view: InkCanvasView
+                scenario.onActivity { activity ->
+                    activity.setShowWhenLocked(true); activity.setTurnScreenOn(true)
+                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    val started = SystemClock.elapsedRealtimeNanos()
+                    val timer = object : Runnable {
+                        var last = started
+                        override fun run() {
+                            if (firstFrame.count == 0L || activity.isDestroyed) return
+                            val now = SystemClock.elapsedRealtimeNanos()
+                            heartbeat += now - last
+                            last = now
+                            handler.postDelayed(this, 16)
+                        }
+                    }
+                    handler.post(timer)
+                    activity.lifecycleScope.launch {
+                        model.workspace.first { it.current?.id == id && !it.working }
+                        ready = SystemClock.elapsedRealtimeNanos() - started
+                        view = InkCanvasView(activity, model, prepareInitialInk = prepare, onInitialInkPreparing = {
+                            if (it) pendingObserved = true
+                            onPreparation?.invoke(model, view, it)
+                        })
+                        view.beforeInitialInkPublish = beforePublish
+                        activity.setContentView(view)
+                        view.viewTreeObserver.registerFrameCommitCallback(object : Runnable {
+                            override fun run() {
+                                if (!view.hasCompleteInitialStrokeFrame) {
+                                    view.viewTreeObserver.registerFrameCommitCallback(this)
+                                    return
+                                }
+                                val now = SystemClock.elapsedRealtimeNanos()
+                                heartbeat += now - timer.last
+                                latency = now - started
+                                firstFrame.countDown()
+                            }
+                        })
+                    }
+                    model.openNote(id)
+                }
+                assertTrue("Complete first frame was never submitted", firstFrame.await(30, TimeUnit.SECONDS))
+                scenario.onActivity {
+                    assertEquals(prepare, pendingObserved)
+                    afterFirstFrame?.invoke(model, view)
+                }
+            }
+            val samples = heartbeat.sorted()
+            return OpenResult(ready, latency, samples[(samples.lastIndex * .95).toInt()], samples.last())
+        } finally { ins.runOnMainSync { store.clear() } }
+    }
+
+    private fun withDenseNote(action: (File, String) -> Unit) {
+        val context = ins.targetContext
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        AppMessages.configure(context)
+        val directory = kotlin.io.path.createTempDirectory(context.cacheDir.toPath(), "dense-first-frame-").toFile()
+        try {
+            val files = NoteFiles.open(File(directory, "notes"))
+            val manifest = files.create("Dense first frame")
+            val entries = List(24) { index ->
+                val x = 40f + index % 12 * 70
+                val y = 40f + index / 12 * 40
+                OrderedEdits.Entry(index + 1L, EditorStroke(stroke(x, y, 8000, 0x99202b33.toInt())))
+            }
+            val refs = entries.map { StrokeRef(it.id, it.value.storageId) }
+            NoteRepository(files).save(NoteSnapshot(manifest.copy(strokes = refs, nextId = entries.size + 1L), entries))
+            action(directory, manifest.info.id)
+        } finally { directory.deleteRecursively() }
+    }
+
+    private fun stroke(x: Float, y: Float, count: Int, color: Int): Stroke {
+        val brush = Brush.createWithColorIntArgb(StockBrushes.marker(), color, 3f, .01f)
+        val inputs = MutableStrokeInputBatch()
+        repeat(count) { i ->
+            inputs.add(InputToolType.STYLUS, x + i * 50f / count, y + kotlin.math.sin(i * .2f) * 12, i * 8L,
+                pressure = .3f + .4f * i / count)
+        }
+        return Stroke(brush, inputs)
+    }
+
+    private fun touch(view: InkCanvasView, action: Int, x: Float, y: Float, start: Long, offset: Long) {
+        val pointer = arrayOf(MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS })
+        val coords = arrayOf(MotionEvent.PointerCoords().apply {
+            this.x = view.width * x / Viewport.WIDTH
+            this.y = view.width * y / Viewport.WIDTH
+            pressure = .6f
+        })
+        val event = MotionEvent.obtain(start, start + offset, action, 1, pointer, coords,
+            0, 0, 1f, 1f, 14, 0, InputDevice.SOURCE_STYLUS, 0)
+        try { assertTrue(view.dispatchTouchEvent(event)) } finally { event.recycle() }
+    }
+
+    private fun lowerButton(model: EditorViewModel, down: Boolean) {
+        assertTrue(model.handlePenButton(18, "Xiaomi Focus Pen Mouse", 93, down, 0))
+        model.buttonChanged()
+    }
+
+    private fun whenVisible(view: InkCanvasView, condition: () -> Boolean, action: () -> Unit) {
+        val deadline = SystemClock.uptimeMillis() + 10000
+        view.postOnAnimation(object : Runnable {
+            override fun run() {
+                if (condition()) action()
+                else {
+                    check(SystemClock.uptimeMillis() < deadline) { "Timed out waiting for an editable visible stroke" }
+                    view.postOnAnimation(this)
+                }
+            }
+        })
+    }
+}

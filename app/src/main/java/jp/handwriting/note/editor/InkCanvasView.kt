@@ -13,6 +13,7 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Picture
 import android.graphics.DashPathEffect
 import android.graphics.RectF
 import android.graphics.Rect
@@ -38,7 +39,14 @@ import java.lang.ref.WeakReference
 import kotlin.math.hypot
 import kotlinx.coroutines.*
 
-class InkCanvasView(context: Context, private val model: EditorViewModel, renderAppendLimit: Int = StrokeRenderCache.APPEND_SIZE, private val useTileCache: Boolean = true) : FrameLayout(context) {
+class InkCanvasView(
+    context: Context,
+    private val model: EditorViewModel,
+    renderAppendLimit: Int = StrokeRenderCache.APPEND_SIZE,
+    private val useTileCache: Boolean = true,
+    private val prepareInitialInk: Boolean = true,
+    private val onInitialInkPreparing: (Boolean) -> Unit = {},
+) : FrameLayout(context) {
     private val strokeToView = Matrix()
     private val viewToStroke = Matrix()
     private var scale = 1f
@@ -48,6 +56,25 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
     private val strokeCache = StrokeRenderCache(renderAppendLimit)
     private val tileCache by lazy { StrokeTileCache({ completed.postInvalidateOnAnimation() }) }
     internal val hasCompleteTileFrame get() = useTileCache && tileCache.isReady
+    internal var hasCompleteInitialStrokeFrame = false
+        private set
+    internal var initialInkPreparing = false
+        private set
+    internal val hasVisibleInitialTail get() = visibleInitialTail.isNotEmpty()
+    @androidx.annotation.VisibleForTesting
+    internal var beforeInitialInkPublish: (suspend () -> Unit)? = null
+    private var initialInkNoteId: String? = null
+    private var initialInkFailed = false
+    private var initialInkJob: Job? = null
+    private var visibleInitialTail = emptySet<EditorStroke>()
+    private var contactTargets: Set<EditorStroke>? = null
+    private data class InitialInkViewport(val position: ViewPosition, val width: Int, val height: Int)
+    private class InitialInkFrame(val viewport: InitialInkViewport, val entries: List<Pair<Long, EditorStroke>>) {
+        var pictures: List<Picture>? = null
+        fun matches(viewport: InitialInkViewport, visible: List<Pair<Long, EditorStroke>>): Boolean =
+            this.viewport == viewport && entries.size <= visible.size && entries.indices.all { entries[it] == visible[it] }
+    }
+    private var initialInkFrame: InitialInkFrame? = null
     private val refineTiles = Runnable { if (tileCache.needsRefinement) completed.invalidate() }
     private data class RetentionState(val revision: Long, val position: ViewPosition, val width: Int,
         val height: Int, val mode: StrokeCacheMode, val selectionOffset: WorldPoint)
@@ -206,6 +233,80 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
     private val compactStrokes: Runnable = Runnable { if (strokeCache.pendingCompaction) completed.invalidate() }
     private val paperBounds = RectF()
     private val defaultPaper = jp.handwriting.note.storage.NotePaper()
+
+    private fun initialInkStatus(preparing: Boolean) {
+        if (initialInkPreparing == preparing) return
+        initialInkPreparing = preparing
+        if (!preparing) visibleInitialTail = emptySet()
+        post { if (isAttachedToWindow && initialInkPreparing == preparing) onInitialInkPreparing(preparing) }
+    }
+
+    private fun editableInitialTargets(): Set<EditorStroke>? {
+        if (initialInkPreparing) {
+            val viewport = initialInkFrame?.viewport
+            return if (viewport != null && viewport.position == model.viewport.position && viewport.width == width && viewport.height == height)
+                visibleInitialTail else emptySet()
+        }
+        if (!prepareInitialInk || !useTileCache || model.selectionBounds != null) return null
+        val noteId = model.workspace.value.current?.id ?: return null
+        if (hasCompleteInitialStrokeFrame && initialInkNoteId == noteId) return null
+        // A queued contact can reach the view before its first display pass begins.
+        return if (InitialStrokeDrawing.needsPreparation(model.visibleStrokeEntries())) emptySet() else null
+    }
+
+    private fun clearInitialInkFrame() {
+        initialInkJob?.cancel()
+        initialInkJob = null
+        initialInkFrame = null
+    }
+
+    private fun prepareInitialFrame(noteId: String?, visible: List<Pair<Long, EditorStroke>>, allowPrepare: Boolean): InitialInkFrame? {
+        if (initialInkNoteId != noteId) {
+            clearInitialInkFrame()
+            initialInkNoteId = noteId
+            initialInkFailed = false
+            hasCompleteInitialStrokeFrame = false
+        }
+        val viewport = InitialInkViewport(model.viewport.position, width, height)
+        val existing = initialInkFrame
+        if (existing != null && existing.matches(viewport, visible)) return existing
+        clearInitialInkFrame()
+        if (!allowPrepare || !prepareInitialInk || noteId == null || hasCompleteInitialStrokeFrame || initialInkFailed ||
+            model.selectionBounds != null || !InitialStrokeDrawing.needsPreparation(visible)) {
+            initialInkStatus(false)
+            return null
+        }
+        if (fingerStart != null) {
+            initialInkStatus(true)
+            return null
+        }
+        val scope = prefetchScope ?: return null
+        val request = InitialInkFrame(viewport, visible)
+        val matrix = Matrix(strokeToView)
+        initialInkFrame = request
+        initialInkStatus(true)
+        initialInkJob = scope.launch {
+            try {
+                val pictures = InitialStrokeDrawing.record(request.entries, viewport.width, viewport.height, matrix)
+                beforeInitialInkPublish?.invoke()
+                request.pictures = pictures
+                if (initialInkFrame === request) completed.postInvalidateOnAnimation()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { failInitialInk(request, e) }
+            catch (e: OutOfMemoryError) { failInitialInk(request, e) }
+        }
+        return request
+    }
+
+    private fun failInitialInk(request: InitialInkFrame, error: Throwable) {
+        if (initialInkFrame !== request) return
+        android.util.Log.w("InkCanvasView", "Initial stroke preparation failed; using vector drawing", error)
+        initialInkFailed = true
+        initialInkFrame = null
+        initialInkStatus(false)
+        completed.postInvalidateOnAnimation()
+    }
+
     private val completed: View = object : View(context) {
         override fun onDraw(canvas: Canvas) {
             // Finger panning also draws this view without going through changeListener.
@@ -218,8 +319,11 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
             canvas.restore()
             val compact = !useTileCache && pointerId == null && fingerStart == null && !model.ui.value.busy && SystemClock.uptimeMillis() - lastCanvasChange >= 500
             val visible = model.visibleStrokeEntries()
-            classifyVisibleStars(visible)
-            updateRetention(visible)
+            val detachedTiles = if (useTileCache && model.onCanvasChange === changeListener) {
+                model.detachedStrokeTiles.also { model.detachedStrokeTiles = null }
+            } else null
+            val noteId = model.workspace.value.current?.id
+            val initial = prepareInitialFrame(noteId, visible, useTileCache && canvas.isHardwareAccelerated && detachedTiles == null)
             fun drawStroke(target: Canvas, entry: EditorStroke, selected: Boolean) {
                 target.save()
                 target.concat(strokeToView)
@@ -228,21 +332,41 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
                 else renderer.draw(target, entry.ink, strokeToView)
                 target.restore()
             }
+            fun drawTail(target: Canvas, frame: InitialInkFrame) {
+                for (i in frame.entries.size until visible.size) {
+                    val entry = visible[i].second
+                    drawStroke(target, entry, model.isSelected(entry))
+                }
+            }
+            val pictures = initial?.pictures
+            if (initialInkPreparing && pictures == null) {
+                if (initial != null) drawTail(canvas, initial)
+                visibleInitialTail = if (initial == null) emptySet() else buildSet {
+                    for (i in initial.entries.size until visible.size) add(visible[i].second)
+                }
+                return
+            }
+            classifyVisibleStars(visible)
+            updateRetention(visible)
             fun drawVectors(targetCanvas: Canvas) {
-                strokeCache.draw(targetCanvas, visible, model.viewport.position,
-                    width, height, model.selectionOffset, model::isSelected, compact, retainedStrokes, model.selectionScale,
-                    starIds = detectedStars.keys, drawStroke = ::drawStroke)
+                if (initial != null && pictures != null) {
+                    InitialStrokeDrawing.draw(targetCanvas, pictures)
+                    drawTail(targetCanvas, initial)
+                } else {
+                    strokeCache.draw(targetCanvas, visible, model.viewport.position,
+                        width, height, model.selectionOffset, model::isSelected, compact, retainedStrokes, model.selectionScale,
+                        starIds = detectedStars.keys, drawStroke = ::drawStroke)
+                }
             }
             if (useTileCache) {
-                val detachedTiles = if (model.onCanvasChange === changeListener) {
-                    model.detachedStrokeTiles.also { model.detachedStrokeTiles = null }
-                } else null
                 tileCache.draw(canvas, visible, model.viewport.position, width, height, model.selectionOffset,
-                    model::isSelected, model.selectionScale, fingerStart != null, model.workspace.value.current?.id,
-                    detachedTiles, ::drawStroke, ::drawVectors)
+                    model::isSelected, model.selectionScale, fingerStart != null, noteId, detachedTiles, ::drawStroke, ::drawVectors)
                 completed.removeCallbacks(refineTiles)
                 if (tileCache.needsRefinement) completed.postDelayed(refineTiles, 160)
+                if (tileCache.isReady) clearInitialInkFrame()
             } else drawVectors(canvas)
+            hasCompleteInitialStrokeFrame = true
+            initialInkStatus(false)
             if (compact && strokeCache.pendingCompaction) postOnAnimation(compactStrokes)
         }
     }
@@ -375,7 +499,7 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
     }
     private val fingerLongPress = Runnable {
         val point = longPressPoint
-        if (point != null && fingerStart != null && !stylusNear && !model.edits.busy && !model.selectionComputing) {
+        if (point != null && fingerStart != null && !stylusNear && !initialInkPreparing && !model.edits.busy && !model.selectionComputing) {
             val y = longPressWorldY
             val device = fingerDevice
             finishFingerGesture(canceled = true)
@@ -533,6 +657,10 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
                 }, 1000)
             }
         } else tileCache.close()
+        clearInitialInkFrame()
+        if (initialInkPreparing && model.onCanvasChange === changeListener) onInitialInkPreparing(false)
+        initialInkPreparing = false
+        visibleInitialTail = emptySet()
         prefetchScope?.cancel(); prefetchScope = null; prefetchJob = null
         prefetchPending = emptyList(); prefetchVersion++
         pendingStarClassifications.clear(); detectedStars.clear(); starClassifications.clear(); starNoteId = null
@@ -609,15 +737,21 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val i = event.actionIndex
                 if (pointerId == null && event.getToolType(i) in arrayOf(MotionEvent.TOOL_TYPE_STYLUS, MotionEvent.TOOL_TYPE_ERASER)) {
+                    val physicalEraser = event.getToolType(i) == MotionEvent.TOOL_TYPE_ERASER
+                    // A contact may affect only targets already shown when it started.
+                    val effective = model.effectiveTool()
+                    val targets = if (physicalEraser || effective == EditorTool.ERASER || effective == EditorTool.LASSO)
+                        editableInitialTargets() else null
+                    if (targets?.isEmpty() == true) return true
                     requestUnbufferedDispatch(event)
                     val id = event.getPointerId(i)
                     pointerId = id
                     activeDevice = event.deviceId
+                    contactTargets = targets
                     if (model.selectionComputing) { resetGesture(); return true }
                     val x = model.viewport.worldX(event.getX(i)); val y = model.viewport.worldY(event.getY(i))
                     val moveSelection = model.beginCanvasContact(x, y)
-                    val tool = if (moveSelection) EditorTool.LASSO
-                        else if (event.getToolType(i) == MotionEvent.TOOL_TYPE_ERASER) EditorTool.ERASER else model.effectiveTool()
+                    val tool = if (moveSelection) EditorTool.LASSO else if (physicalEraser) EditorTool.ERASER else model.effectiveTool()
                     if (tool == EditorTool.LASSO) {
                         if (model.ui.value.busy) { resetGesture(); return true }
                         model.penButton.beginLassoContact()
@@ -678,7 +812,7 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
                         }
                         if (erasing != null) eraseSamples(event, i)
                         if (lasso != null || selectionMoving) selectionSamples(event, i)
-                        lasso?.let { model.selectLasso(it.toList()) }
+                        lasso?.let { model.selectLasso(it.toList(), contactTargets) }
                         if (selectionMoving) model.commitSelectionMove()
                         erasing?.let { model.edits.endErase(it) }
                         resetGesture()
@@ -696,7 +830,7 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
             val x = model.viewport.worldX(if (h < event.historySize) event.getHistoricalX(i, h) else event.getX(i))
             val y = model.viewport.worldY(if (h < event.historySize) event.getHistoricalY(i, h) else event.getY(i))
             if (!x.isFinite() || !y.isFinite()) continue
-            model.erase(operation, lastX, lastY, x, y, eraseRadius)
+            model.erase(operation, lastX, lastY, x, y, eraseRadius, contactTargets)
             lastX = x; lastY = y
         }
         cursor = lastX to lastY
@@ -749,6 +883,7 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
         removeCallbacks(holdLineTimer)
         holdLine = null; linePreview = null
         pointerId = null; activeDevice = null; erasing = null; cursor = null
+        contactTargets = null
         model.penButton.endContact()
         model.buttonChanged()
         lasso = null; selectionMoving = false; imageResizing = false; imagePinching = false
@@ -896,7 +1031,7 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
             longPressPoint = WorldPoint(event.x, event.y)
             longPressWorldY = y
             longPressPointerId = event.getPointerId(event.actionIndex)
-            if (!moveSelection) postDelayed(fingerLongPress, ViewConfiguration.getLongPressTimeout().toLong())
+            if (!moveSelection && !initialInkPreparing) postDelayed(fingerLongPress, ViewConfiguration.getLongPressTimeout().toLong())
         }
         if (fingerDevice != event.deviceId) return
         if (event.pointerCount != 1 || event.actionMasked == MotionEvent.ACTION_CANCEL ||
