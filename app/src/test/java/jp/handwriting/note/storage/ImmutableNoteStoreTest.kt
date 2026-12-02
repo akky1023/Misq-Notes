@@ -12,6 +12,37 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class ImmutableNoteStoreTest {
+    @Test fun libraryChangesFlushObjectNamesOnceBeforeInstallingEachHead() {
+        var flushes = 0
+        var failFlush = false
+        val store = ImmutableNoteStore(temp.newFolder(), null) {
+            flushes++
+            if (failFlush) throw IOException("Cannot flush object names")
+        }
+        val library = Format3Library(store, temp.newFolder())
+        val id = library.create("Notebook", NotePaper(), 0).info.id
+        assertEquals(1, flushes)
+
+        failFlush = true
+        assertThrows(IOException::class.java) { library.rename(id, "New title") }
+        assertEquals(2, flushes)
+        assertEquals("Notebook", library.manifest(id).info.title)
+
+        failFlush = false
+        library.rename(id, "New title")
+        assertEquals(3, flushes)
+        assertEquals("New title", library.manifest(id).info.title)
+
+        val preview = byteArrayOf(42)
+        library.saveThumbnail(id, preview)
+        assertEquals(4, flushes)
+        assertArrayEquals(preview, library.thumbnail(id))
+
+        library.delete(id)
+        assertEquals(5, flushes)
+        assertFalse(library.contains(id))
+    }
+
     @Test fun receivingFlushesObjectNamesOnceBeforeExposingTheResult() {
         val sender = ImmutableNoteStore(temp.newFolder())
         val initial = sender.importNote(source())

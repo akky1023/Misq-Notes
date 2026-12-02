@@ -30,8 +30,8 @@ internal class Format3Library(val store: ImmutableNoteStore, private val notes: 
         return NoteListing(summaries.sortedByDescending { it.updatedAt }, deleted)
     }
     fun create(title: String, paper: NotePaper, now: Long): NoteManifest {
-        val root = store.create(NoteInfo(UUID.randomUUID().toString(), NoteFiles.validTitle(title), now, now, paper = paper))
-        store.install(root, validate = false)
+        val info = NoteInfo(UUID.randomUUID().toString(), NoteFiles.validTitle(title), now, now, paper = paper)
+        val root = store.installEdit { store.create(info) }
         return store.manifest(root)
     }
     fun save(note: NoteManifest, placements: Map<String, StrokePlacement>, loaded: Set<Long>? = null,
@@ -51,10 +51,12 @@ internal class Format3Library(val store: ImmutableNoteStore, private val notes: 
     }
     fun rename(id: String, title: String) {
         val root = checkNotNull(store.current(id))
-        val next = store.edit(root, root.info.copy(title = NoteFiles.validTitle(title), updatedAt = System.currentTimeMillis()), root.nextId, emptySet(), emptyList())
-        store.install(next, validate = false)
+        val info = root.info.copy(title = NoteFiles.validTitle(title), updatedAt = System.currentTimeMillis())
+        store.installEdit { store.edit(root, info, root.nextId, emptySet(), emptyList()) }
     }
-    fun delete(id: String) { store.current(id)?.let { store.install(store.remove(it), validate = false) } }
+    fun delete(id: String) {
+        store.current(id)?.let { root -> store.installEdit { store.remove(root) } }
+    }
     fun <T> read(id: String, refs: List<StrokeRef>, decode: (StrokeRef, ByteArray) -> T): List<T> =
         store.read(checkNotNull(store.current(id)), refs).map { (ref, bytes) -> decode(ref, bytes) }
     fun stroke(id: String, storageId: String): ByteArray {
@@ -115,7 +117,7 @@ internal class Format3Library(val store: ImmutableNoteStore, private val notes: 
         if (store.recovered(id)) return // A disposable preview cannot acknowledge recovery of an older head.
         if (expectedRevision != null && root.id != expectedRevision) return
         if (root.thumbnail == "o-${ContentHash.digest(bytes)}" && root.thumbnailKey == store.previewKey(root)) return
-        store.install(store.saveThumbnail(root, bytes), validate = false)
+        store.installEdit { store.saveThumbnail(root, bytes) }
     }
     fun source(id: String): SpatialNoteSource? = store.current(id)?.takeIf { !it.deleted }?.let { SpatialNoteSource(store, it, store.recovered(id)) }
     companion object { const val SETTINGS_ID = "00000000-0000-0000-0000-000000000003" }

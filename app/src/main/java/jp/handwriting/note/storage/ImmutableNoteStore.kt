@@ -63,9 +63,10 @@ internal class ImmutableNoteStore(
         }
     }
 
-    fun installEdit(edit: () -> Root) {
+    fun installEdit(edit: () -> Root): Root {
         val root = batchObjectNames(forceSync = true, edit)
         writeHead(root)
+        return root
     }
     private val pageCache = object : LinkedHashMap<String, List<Row>>(8, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<Row>>?) = size > 8
