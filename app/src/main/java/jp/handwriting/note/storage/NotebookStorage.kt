@@ -153,12 +153,12 @@ internal class NotebookStorage(private val context: Context, private val directo
     private fun format3Settings(): ByteArray {
         val library = LibraryPreferencesFile(File(directory, "library.hwp")).read()
         val folders = LibraryJson.envelope(NotebookFolders.encode(library))
-        val file = File(directory, ".format3-presets.tmp")
-        try {
-            NotebookPresets.write(file, library.paper, SavedColors(File(directory, "palette.hwp")).read(), ToolPreferencesFile(File(directory, "tools.hwp")).read())
-            return org.json.JSONObject().put("folders.hwp", java.util.Base64.getEncoder().encodeToString(folders))
-                .put("presets.hwp", java.util.Base64.getEncoder().encodeToString(file.readBytes())).toString().toByteArray(Charsets.UTF_8)
-        } finally { file.delete(); File(file.path + ".bak").delete() }
+        val palettes = SavedColors(File(directory, "palette.hwp")).read()
+        val tools = ToolPreferencesFile(File(directory, "tools.hwp")).read()
+        val presets = LibraryJson.envelope(NotebookPresets.encode(library.paper, palettes, tools))
+        val base64 = java.util.Base64.getEncoder()
+        return JSONObject().put("folders.hwp", base64.encodeToString(folders))
+            .put("presets.hwp", base64.encodeToString(presets)).toString().toByteArray(Charsets.UTF_8)
     }
     private fun applyFormat3Settings(bytes: ByteArray) {
         val json = org.json.JSONObject(String(bytes, Charsets.UTF_8))
