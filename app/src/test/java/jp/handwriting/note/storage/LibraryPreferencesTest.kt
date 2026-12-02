@@ -8,6 +8,22 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class LibraryPreferencesTest {
+    @Test fun validatesDeepFolderTreesRegardlessOfOrder() {
+        val folders = List(2_000) { index ->
+            NoteFolder(UUID(0, index + 1L).toString(), "Folder ${index + 1}",
+                if (index == 0) null else UUID(0, index.toLong()).toString())
+        }
+        val reversed = folders.asReversed()
+        val value = LibraryPreferences(folders = reversed)
+        assertEquals(folders.joinToString(" / ") { it.name }, value.path(folders.last().id))
+        assertThrows(IllegalArgumentException::class.java) {
+            LibraryPreferences(folders = reversed.dropLast(1) + folders.first().copy(parent = folders.last().id))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            LibraryPreferences(folders = reversed.dropLast(1))
+        }
+    }
+
     @Test fun previewSizeAndHandlePositionSurviveRestartAndOldSettingsKeepDefaults() {
         val file = File(temp.newFolder(), "library.hwp")
         for (width in listOf(0f, 80f, 240.5f, 600f)) {
