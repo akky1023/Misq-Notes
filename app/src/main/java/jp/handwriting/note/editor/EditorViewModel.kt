@@ -317,13 +317,10 @@ class EditorViewModel : ViewModel() {
         }
     }
     private suspend fun refreshList(finishWork: Boolean = true) {
-        val notes = withContext(Dispatchers.IO) { repository!!.list() }
-        val ids = notes.map { it.id }.toSet()
+        val (notes, deleted) = withContext(Dispatchers.IO) { repository!!.listWithDeleted() }
         val before = mutableLibrary.value.value
-        val deleted = if (repository!!.usesImmutable) withContext(Dispatchers.IO) { notebookStorage?.deletedNoteIds().orEmpty() } else emptySet()
-        fun retained(id: String) = if (repository!!.usesImmutable) id !in deleted else id in ids
-        val locations = before.locations.filterKeys(::retained)
-        val orders = before.orders.mapValues { (folder, order) -> order.filter { retained(it) && locations[it].orEmpty() == folder } }
+        val locations = before.locations.filterKeys { it !in deleted }
+        val orders = before.orders.mapValues { (folder, order) -> order.filter { it !in deleted && locations[it].orEmpty() == folder } }
         if (locations != before.locations || orders != before.orders) updateLibrary(before.copy(locations = locations, orders = orders))
         mutableWorkspace.value = mutableWorkspace.value.copy(notes = notes,
             working = if (finishWork) false else mutableWorkspace.value.working,

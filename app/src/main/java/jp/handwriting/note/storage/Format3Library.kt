@@ -4,18 +4,31 @@ import java.io.File
 import java.util.UUID
 import jp.handwriting.note.editor.ViewPosition
 
+internal data class NoteListing(val notes: List<NoteSummary>, val deleted: Set<String>)
+
 /** Application facade. It keeps daily edits on shared packs; MISQ0002 is an export boundary. */
 internal class Format3Library(val store: ImmutableNoteStore, private val notes: File) {
     fun contains(id: String) = store.current(id)?.deleted == false
     fun manifest(id: String) = store.manifest(checkNotNull(store.current(id)).also { check(!it.deleted) })
-    fun summaries() = store.ids().filter { it != SETTINGS_ID }.mapNotNull { id ->
-        try {
-        val root = checkNotNull(store.current(id)); if (root.deleted) return@mapNotNull null
-        NoteSummary(id, root.info.title, root.info.updatedAt, root.count, createdAt = root.info.createdAt, paper = root.info.paper,
-            thumbnail = File(notes, "${root.info.id}/thumbnail-v2.png").takeIf { it.exists() }?.path)
-        } catch (_: Exception) { NoteSummary(id, jp.handwriting.note.AppMessages.text(jp.handwriting.note.R.string.unreadable_note), 0, 0,
-            problem = jp.handwriting.note.AppMessages.text(jp.handwriting.note.R.string.note_data_read_failed)) }
-    }.sortedByDescending { it.updatedAt }
+    fun listing(): NoteListing {
+        val deleted = mutableSetOf<String>()
+        val summaries = store.ids().mapNotNull { id ->
+            if (id == SETTINGS_ID) return@mapNotNull null
+            try {
+                val root = checkNotNull(store.current(id))
+                if (root.deleted) {
+                    deleted.add(id)
+                    return@mapNotNull null
+                }
+                NoteSummary(id, root.info.title, root.info.updatedAt, root.count, createdAt = root.info.createdAt, paper = root.info.paper,
+                    thumbnail = File(notes, "$id/thumbnail-v2.png").takeIf { it.exists() }?.path)
+            } catch (_: Exception) {
+                NoteSummary(id, jp.handwriting.note.AppMessages.text(jp.handwriting.note.R.string.unreadable_note), 0, 0,
+                    problem = jp.handwriting.note.AppMessages.text(jp.handwriting.note.R.string.note_data_read_failed))
+            }
+        }
+        return NoteListing(summaries.sortedByDescending { it.updatedAt }, deleted)
+    }
     fun create(title: String, paper: NotePaper, now: Long): NoteManifest {
         val root = store.create(NoteInfo(UUID.randomUUID().toString(), NoteFiles.validTitle(title), now, now, paper = paper))
         store.install(root, validate = false)

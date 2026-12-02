@@ -131,7 +131,7 @@ class Format3OnlyStorageTest {
             assertEquals(manifest, MisqFile(exported, readOnlyAlias = true).index().manifest)
             restored.delete(manifest.info.id)
             assertFalse(restarted.contains(manifest.info.id))
-            assertTrue(manifest.info.id in restarted.deletedNoteIds())
+            assertTrue(manifest.info.id in restored.listWithDeleted().deleted)
         }
     }
     @Test fun editorCanCreateAndCloseItsFirstNoteWithoutALegacyListCache() = runBlocking {

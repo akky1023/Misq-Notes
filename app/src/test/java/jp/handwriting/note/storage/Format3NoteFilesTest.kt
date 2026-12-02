@@ -11,6 +11,18 @@ import org.junit.rules.TemporaryFolder
 class Format3NoteFilesTest {
     @get:Rule val temp = TemporaryFolder()
 
+    @Test fun listingDistinguishesDeletedNotesFromUnknownNotes() {
+        val files = NoteFiles.open(temp.newFolder())
+        val deleted = files.create("delete")
+        val kept = files.create("keep")
+        files.delete(deleted.info.id)
+
+        val listing = NoteRepository(files).listWithDeleted()
+        assertEquals(listOf(kept.info.id), listing.notes.map { it.id })
+        assertEquals(setOf(deleted.info.id), listing.deleted)
+        assertFalse(UUID.randomUUID().toString() in listing.deleted)
+    }
+
     @Test fun dailyEditsSurviveRestartWithoutCreatingStandaloneNotes() {
         val directory = temp.newFolder()
         val files = NoteFiles.open(directory)

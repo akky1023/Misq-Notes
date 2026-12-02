@@ -42,7 +42,7 @@ class NoteFiles internal constructor(directory: File, internal val format3: Form
         return target
     }
     fun create(title: String, now: Long = System.currentTimeMillis(), paper: NotePaper = NotePaper()) = format3.create(title, paper, now)
-    fun list() = format3.summaries()
+    fun list() = format3.listing().notes
     fun read(id: String) = ReadManifest(format3.manifest(id), format3.store.recovered(id))
     fun save(note: NoteManifest, placements: Map<String, StrokePlacement> = emptyMap(), encode: (String) -> ByteArray) =
         format3.save(note, placements, encode = encode)

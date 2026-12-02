@@ -18,8 +18,6 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import androidx.core.graphics.createBitmap
 import jp.handwriting.note.editor.EmbeddedImages
-import jp.handwriting.note.AppMessages
-import jp.handwriting.note.R
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.*
 
@@ -43,11 +41,8 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     private val thumbnailRenderer by lazy { InkStrokeRenderer.create() }
     private var recent: LoadedNote? = null
     private var spatialSource: SpatialNoteSource? = null
-    @Synchronized fun list(): List<NoteSummary> = files.list().map { note ->
-        // Error labels follow the current app language even when the index predates a switch.
-        if (note.problem == null) note else note.copy(title = AppMessages.text(R.string.unreadable_note),
-            problem = AppMessages.text(R.string.note_data_read_failed))
-    }
+    fun list(): List<NoteSummary> = listWithDeleted().notes
+    @Synchronized internal fun listWithDeleted() = files.format3.listing()
     @Synchronized fun create(title: String, paper: NotePaper = NotePaper()): NoteManifest {
         lateinit var created: NoteManifest
         persist {

@@ -18,9 +18,6 @@ internal class NotebookStorage(private val context: Context, private val directo
     private var format3Uri: Uri? = null
     private var format3Transport: ImmutableNoteTransport? = null
     internal val usesImmutable get() = format3 != null
-    @Synchronized internal fun deletedNoteIds(): Set<String> = format3?.store?.let { store ->
-        store.ids().filter { id -> store.current(id)?.deleted == true }.toSet()
-    }.orEmpty()
     @Volatile var settingsVersions: List<SettingsVersion> = emptyList()
         private set
     private val pending = File(directory, ".notes-pending")

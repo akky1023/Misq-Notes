@@ -25,6 +25,29 @@ import org.json.JSONObject
 
 /** Opt-in benchmark of the installed probe library. Never clears or deletes library data. */
 class NoteListStartupBenchmarkTest {
+    @Test fun syntheticLibraryStartup() = runBlocking {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("measureSyntheticLibrary") == "true")
+        val base = InstrumentationRegistry.getInstrumentation().targetContext
+        check(base.packageName == "net.neomenia.misqnotes.probe")
+        val directory = File(base.cacheDir, "note-list-fixture-${UUID.randomUUID()}").also { check(it.mkdir()) }
+        val preferencesName = "${directory.name}-note-storage"
+        try {
+            val store = Format3Storage(directory).create()
+            repeat(200) { number ->
+                val root = store.create(NoteInfo(UUID.randomUUID().toString(), "Note $number", 0, number.toLong()))
+                store.install(if (number % 5 == 0) store.remove(root) else root, validate = false)
+            }
+            val context = object : ContextWrapper(base) {
+                override fun getSharedPreferences(name: String, mode: Int) = base.getSharedPreferences("${directory.name}-$name", mode)
+                override fun getApplicationContext(): Context = this
+            }
+            measure(context, directory, "synthetic-200")
+        } finally {
+            base.deleteSharedPreferences(preferencesName)
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun installedLibraryStartup() = runBlocking {
         assumeTrue(InstrumentationRegistry.getArguments().getString("measureInstalledLibrary") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
