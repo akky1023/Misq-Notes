@@ -44,6 +44,10 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     private val pageCache = object : LinkedHashMap<String, List<Row>>(8, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<Row>>?) = size > 8
     }
+    private data class AppendedPage(val page: Page, val rows: List<Row>)
+    private val appendedPages = object : LinkedHashMap<String, AppendedPage>(4, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, AppendedPage>?) = size > 4
+    }
     private data class PackRecord(val offset: Long, val size: Int)
     private data class PackIndex(val length: Long, val records: Map<String, PackRecord>)
     private val packIndexes = object : LinkedHashMap<String, PackIndex>(8, .75f, true) {
@@ -106,9 +110,10 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     fun allRoots(): List<Root> = ids().mapNotNull(::current)
     fun list(): List<Root> = allRoots().filter { !it.deleted }
     fun create(info: NoteInfo): Root = publish(Root("", info, 1, 0, emptyList(), null, emptyList()))
-    fun find(root: Root, ids: Set<Long>): Map<Long, Row> {
+    fun find(root: Root, ids: Set<Long>, appending: Boolean = false): Map<Long, Row> {
         val buckets = ids.map { it / 256 }.toSet()
-        return root.pages.filter { it.key.substringAfter(':').toLong() in buckets }.flatMap(::rows).filter { it.ref.id in ids }.associateBy { it.ref.id }
+        return root.pages.filter { it.key.substringAfter(':').toLong() in buckets }
+            .flatMap { if (appending) rowsForAppend(it) else rows(it) }.filter { it.ref.id in ids }.associateBy { it.ref.id }
     }
     fun install(root: Root, validate: Boolean = true) {
         if (validate) verify(root)
@@ -187,16 +192,34 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
             pageCache[page.objectId] = rows
         }
     }
-    private fun page(key: String, rows: List<Row>): Page {
+    @Synchronized private fun rowsForAppend(page: Page): List<Row> {
+        pageCache[page.objectId]?.let { return it }
+        val appended = appendedPages.remove(page.objectId)?.takeIf { it.page == page } ?: return rows(page)
+        // The typed rows came from the writer. Verify the persisted bytes on first use.
+        require(objectFile(page.objectId).length() <= 16L * 1024 * 1024) { "Storage metadata exceeds supported size" }
+        objectBytes(page.objectId)
+        require(appended.rows.map { it.ref.storageId }.distinct().size == appended.rows.size)
+        pageCache[page.objectId] = appended.rows
+        return appended.rows
+    }
+    private fun page(key: String, rows: List<Row>, appending: Boolean = false): Page {
         require(rows.isNotEmpty() && rows.size <= 256)
-        val json = envelope("page").put("key", key).put("rows", JSONArray().also { array -> rows.sortedBy { it.ref.id }.forEach { row ->
+        val ordered = rows.sortedBy { it.ref.id }
+        val json = envelope("page").put("key", key).put("rows", JSONArray().also { array -> ordered.forEach { row ->
             array.put(JSONObject().put("id", row.ref.id).put("storage", row.ref.storageId).put("entity", row.entity)
                 .put("placement", JSONArray().put(row.placement.startY).put(row.placement.top).put(row.placement.bottom))
                 .put("object", row.body.objectId).put("size", row.body.size).put("hash", row.body.hash)
                 .put("heads", JSONArray(row.heads)).put("order", row.order))
         } })
-        return Page(key, putJson(json), rows.size, rows.minOf { it.placement.top }, rows.maxOf { it.placement.bottom })
+        val page = Page(key, putJson(json), rows.size, rows.minOf { it.placement.top }, rows.maxOf { it.placement.bottom })
+        if (appending && ordered.none { it.placement.hasNegativeZero() }) {
+            synchronized(this) { appendedPages[page.objectId] = AppendedPage(page, ordered) }
+        }
+        return page
     }
+    // JSON writers can normalize signed zero, which needs the serialized value on re-read.
+    private fun StrokePlacement.hasNegativeZero(): Boolean =
+        startY.toRawBits() == Int.MIN_VALUE || top.toRawBits() == Int.MIN_VALUE || bottom.toRawBits() == Int.MIN_VALUE
     private fun pageKey(id: Long, placement: StrokePlacement) = "${placement.band}:${id / 256}"
     private fun tombstones(id: String): List<Tombstone> {
         val value = json(id, "tombstones"); val array = value.getJSONArray("rows"); require(array.length() in 1..256)
@@ -424,12 +447,13 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     }
     /** Only observed IDs may be deleted; unread pages are retained by reference. */
     fun edit(base: Root, info: NoteInfo, nextId: Long, observed: Set<Long>, entries: List<Pair<StrokeRef, Pair<StrokePlacement, ByteArray>>>,
-        addedSince: Long = Long.MAX_VALUE): Root {
+        addedSince: Long = Long.MAX_VALUE, appending: Boolean = false): Root {
         require(!base.deleted && info.id == base.info.id && nextId >= base.nextId)
         val incoming = entries.associateBy { it.first.id }; require(incoming.size == entries.size && entries.all { it.first.id > 0 && it.first.id < nextId })
         val touchedBuckets = (observed + incoming.keys).map { it / 256 }.toSet()
         val affected = base.pages.filter { it.key.substringAfter(':').toLong() in touchedBuckets || it.key.substringAfter(':').toLong() >= addedSince / 256 }
-        val oldRows = affected.flatMap(::rows).associateBy { it.ref.id }; val retained = oldRows.toMutableMap()
+        val oldRows = affected.flatMap { if (appending) rowsForAppend(it) else rows(it) }.associateBy { it.ref.id }
+        val retained = oldRows.toMutableMap()
         val removed = base.tombstones.filterKeys { it in touchedBuckets || it >= addedSince / 256 }
             .values.flatMap(::tombstones).associateBy { it.id }.toMutableMap()
         val tombstoneBuckets = (touchedBuckets + base.tombstones.keys.filter { it >= addedSince / 256 }).toSet()
@@ -462,7 +486,7 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
             }
         }
         val unchanged = base.pages.filter { it !in affected }
-        val pages = unchanged + retained.values.groupBy { pageKey(it.ref.id, it.placement) }.map { (key, rows) -> page(key, rows) }
+        val pages = unchanged + retained.values.groupBy { pageKey(it.ref.id, it.placement) }.map { (key, rows) -> page(key, rows, appending) }
         require(pages.map { it.key }.distinct().size == pages.size)
         val history = if (events.isEmpty()) base.history else history(base.history, events, entities, newBodies, replacements.associate { it.first.storageId to it.second.first })
         val tombstones = base.tombstones.filterKeys { it !in tombstoneBuckets } + removed.values.groupBy { it.id / 256 }.mapValues { saveTombstones(it.value) }

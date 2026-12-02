@@ -457,6 +457,39 @@ class ImmutableNoteStoreTest {
         assertTrue(reopened.recovered(root.info.id))
         reopened.install(updated); assertFalse(reopened.recovered(root.info.id))
     }
+    @Test fun localSaveVerifiesTheNewPageOnItsFirstReadAndPreservesRowOrder() {
+        val store = ImmutableNoteStore(temp.newFolder())
+        val library = Format3Library(store, temp.newFolder())
+        val note = library.create("Repeated saves", NotePaper(), 1)
+        val placement = StrokePlacement(0f, 0f, 20f)
+        val refs = (1L..4L).map { StrokeRef(it, UUID.randomUUID().toString()) }
+        fun save(strokes: List<StrokeRef>) {
+            library.save(note.copy(strokes = strokes, nextId = strokes.maxOf { it.id } + 1), strokes.associate { it.storageId to placement },
+                strokes.map { it.id }.toSet()) { byteArrayOf(7) }
+        }
+
+        save(refs.take(2).reversed())
+        val first = checkNotNull(store.current(note.info.id))
+        val objectFile = File(store.directory, "objects/${first.pages.single().objectId}")
+        val original = objectFile.readBytes()
+        objectFile.writeBytes(original.copyOf().also { it[0] = 0 })
+        assertThrows(IllegalArgumentException::class.java) { save(refs.drop(2).reversed()) }
+        assertEquals(first.id, store.current(note.info.id)!!.id)
+        objectFile.writeBytes(original)
+
+        save(refs.drop(2).reversed())
+        assertEquals(refs, library.manifest(note.info.id).strokes.toList())
+        val reopened = ImmutableNoteStore(store.directory)
+        val durable = checkNotNull(reopened.current(note.info.id))
+        assertEquals(refs, reopened.manifest(durable).strokes.toList())
+        reopened.verify(durable)
+
+        val signedZero = StrokeRef(5, UUID.randomUUID().toString())
+        library.save(note.copy(strokes = listOf(signedZero), nextId = 6),
+            mapOf(signedZero.storageId to StrokePlacement(-0.0f, 0f, 20f)), setOf(signedZero.id)) { byteArrayOf(7) }
+        val signedRoot = checkNotNull(store.current(note.info.id))
+        assertEquals(reopened.find(signedRoot, setOf(signedZero.id)), store.find(signedRoot, setOf(signedZero.id), appending = true))
+    }
     @Test fun staleMergeExportIsRejectedAndTheLatestDurableEditsRemain() {
         val store = ImmutableNoteStore(temp.newFolder()); val root = store.importNote(source()); store.install(root)
         val folder = temp.newFolder(); val library = Format3Library(store, folder)

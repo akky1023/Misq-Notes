@@ -38,13 +38,16 @@ internal class Format3Library(val store: ImmutableNoteStore, private val notes: 
         addedSince: Long = Long.MAX_VALUE, encode: (String) -> ByteArray) {
         val base = checkNotNull(store.current(note.info.id)); check(!base.deleted)
         val observed = loaded ?: store.manifest(base).strokes.map { it.id }.toSet()
-        val old = store.find(base, note.strokes.map { it.id }.toSet())
+        val ids = note.strokes.map { it.id }.toSet()
+        val appending = loaded != null && addedSince == Long.MAX_VALUE && ids.isNotEmpty() &&
+            ids.all { it >= base.nextId } && observed.all { it >= base.nextId }
+        val old = store.find(base, ids, appending)
         val entries = note.strokes.map { ref ->
             val prior = old[ref.id]
             val p = placements[ref.storageId] ?: prior?.takeIf { it.ref == ref }?.placement ?: error("Missing placement for changed stroke")
             ref to (p to if (prior?.ref == ref) ByteArray(0) else encode(ref.storageId))
         }
-        store.installEdit { store.edit(base, note.info, note.nextId, observed, entries, addedSince) }
+        store.installEdit { store.edit(base, note.info, note.nextId, observed, entries, addedSince, appending) }
     }
     fun rename(id: String, title: String) {
         val root = checkNotNull(store.current(id))
