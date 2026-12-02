@@ -18,6 +18,8 @@ import android.graphics.RectF
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
@@ -32,6 +34,7 @@ import androidx.ink.brush.InputToolType
 import androidx.ink.strokes.MutableStrokeInputBatch
 import androidx.ink.strokes.Stroke
 import androidx.ink.strokes.StrokeInput
+import java.lang.ref.WeakReference
 import kotlin.math.hypot
 import kotlinx.coroutines.*
 
@@ -44,6 +47,7 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
     private val flashRenderer = InkStrokeRenderer.create()
     private val strokeCache = StrokeRenderCache(renderAppendLimit)
     private val tileCache by lazy { StrokeTileCache({ completed.postInvalidateOnAnimation() }) }
+    internal val hasCompleteTileFrame get() = useTileCache && tileCache.isReady
     private val refineTiles = Runnable { if (tileCache.needsRefinement) completed.invalidate() }
     private data class RetentionState(val revision: Long, val position: ViewPosition, val width: Int,
         val height: Int, val mode: StrokeCacheMode, val selectionOffset: WorldPoint)
@@ -230,8 +234,12 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
                     starIds = detectedStars.keys, drawStroke = ::drawStroke)
             }
             if (useTileCache) {
+                val detachedTiles = if (model.onCanvasChange === changeListener) {
+                    model.detachedStrokeTiles.also { model.detachedStrokeTiles = null }
+                } else null
                 tileCache.draw(canvas, visible, model.viewport.position, width, height, model.selectionOffset,
-                    model::isSelected, model.selectionScale, fingerStart != null, ::drawStroke, ::drawVectors)
+                    model::isSelected, model.selectionScale, fingerStart != null, model.workspace.value.current?.id,
+                    detachedTiles, ::drawStroke, ::drawVectors)
                 completed.removeCallbacks(refineTiles)
                 if (tileCache.needsRefinement) completed.postDelayed(refineTiles, 160)
             } else drawVectors(canvas)
@@ -513,7 +521,18 @@ class InkCanvasView(context: Context, private val model: EditorViewModel, render
         settleForPause()
         completed.removeCallbacks(compactStrokes)
         completed.removeCallbacks(refineTiles)
-        tileCache.close()
+        if (useTileCache && model.onCanvasChange === changeListener) {
+            val owner = model
+            val detached = tileCache.detachCompletedTiles(owner.workspace.value.current?.id)
+            owner.detachedStrokeTiles = detached
+            if (detached != null) {
+                val reference = WeakReference(detached)
+                // Detached tiles are available through View recreation, then released.
+                Handler(Looper.getMainLooper()).postDelayed({
+                    if (owner.detachedStrokeTiles === reference.get()) owner.detachedStrokeTiles = null
+                }, 1000)
+            }
+        } else tileCache.close()
         prefetchScope?.cancel(); prefetchScope = null; prefetchJob = null
         prefetchPending = emptyList(); prefetchVersion++
         pendingStarClassifications.clear(); detectedStars.clear(); starClassifications.clear(); starNoteId = null

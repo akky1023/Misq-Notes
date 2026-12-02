@@ -207,6 +207,7 @@ class EditorViewModel : ViewModel() {
     private var lastStamp: SaveStamp? = null
     private var lastGeneration: Long? = null
     var onCanvasChange: (() -> Unit)? = null
+    internal var detachedStrokeTiles: StrokeTileCache.CompletedTiles? = null
     var brush: Brush = createBrush(mutableUi.value)
         private set
     private var fixedWidthBrush: Brush = createBrush(mutableUi.value, pressure = false)
@@ -630,6 +631,7 @@ class EditorViewModel : ViewModel() {
         }
     }
     private fun enter(note: LoadedNote, position: ViewPosition? = null) {
+        if (mutableWorkspace.value.current?.id != note.manifest.info.id) detachedStrokeTiles = null
         stopBackgroundLoading()
         prefetchIdle.interaction()
         regionRun++
@@ -661,6 +663,7 @@ class EditorViewModel : ViewModel() {
     }
     fun closeNote() {
         if (mutableWorkspace.value.working) return
+        detachedStrokeTiles = null
         saveViewportPosition()
         closing = true
         stopBackgroundLoading()

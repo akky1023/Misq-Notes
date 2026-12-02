@@ -22,8 +22,13 @@ internal class StrokeTileCache(
     private data class Item(val id: Long, val stroke: EditorStroke, val selected: Boolean,
         val dx: Float, val dy: Float, val factor: Float)
     private data class Tile(val bitmap: Bitmap, val items: List<Item>)
+    internal sealed interface CompletedTiles
+    private class StoredTiles(
+        val noteId: String, val resolution: Float, val bytes: Long,
+        var tiles: LinkedHashMap<Key, Tile>?,
+    ) : CompletedTiles
     private data class Pending(val items: List<Item>, val token: Long, val job: Job)
-    private val tiles = LinkedHashMap<Key, Tile>(16, .75f, true)
+    private var tiles = LinkedHashMap<Key, Tile>(16, .75f, true)
     private val pending = mutableMapOf<Key, Pending>()
     private val failed = mutableMapOf<Key, List<Item>>()
     private var scope: CoroutineScope? = null
@@ -33,6 +38,7 @@ internal class StrokeTileCache(
     private var resolution = 0f
     private var wantedResolution = 0f
     private var resolutionChangedAt = 0L
+    private var activeNoteId: String? = null
     private var disabled = false
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     internal var bytes = 0L; private set
@@ -41,6 +47,7 @@ internal class StrokeTileCache(
     internal var fallbackTiles = 0; private set
     internal var needsRefinement = false; private set
     internal val pendingCount get() = pending.size
+    internal val isReady get() = tiles.isNotEmpty() && pending.isEmpty() && fallbackTiles == 0 && !needsRefinement
 
     fun clear() {
         epoch++
@@ -52,10 +59,23 @@ internal class StrokeTileCache(
     }
     fun close() { clear(); scope?.cancel(); scope = null; worker = null }
 
+    fun detachCompletedTiles(noteId: String?): CompletedTiles? {
+        val completed = if (noteId != null && activeNoteId == noteId && tiles.isNotEmpty()) {
+            StoredTiles(noteId, resolution, bytes, tiles).also { tiles = LinkedHashMap(16, .75f, true) }
+        } else null
+        close()
+        return completed
+    }
+
     fun draw(canvas: Canvas, entries: List<Pair<Long, EditorStroke>>, position: ViewPosition,
         width: Int, height: Int, offset: WorldPoint, selected: (EditorStroke) -> Boolean,
-        selectionScale: Float, gestureActive: Boolean, drawStroke: (Canvas, EditorStroke, Boolean) -> Unit,
+        selectionScale: Float, gestureActive: Boolean, noteId: String? = null, completed: CompletedTiles? = null,
+        drawStroke: (Canvas, EditorStroke, Boolean) -> Unit,
         fallback: (Canvas) -> Unit) {
+        if (activeNoteId != noteId) {
+            clear()
+            activeNoteId = noteId
+        }
         if (disabled || width <= 0 || height <= 0) {
             fallback(canvas); return
         }
@@ -69,6 +89,16 @@ internal class StrokeTileCache(
         }
         val desired = scale * factor.toFloat()
         val now = SystemClock.uptimeMillis()
+        val saved = completed as? StoredTiles
+        if (tiles.isEmpty() && saved != null && saved.noteId == noteId &&
+            saved.resolution == desired && saved.bytes <= maxBytes) {
+            saved.tiles?.let { restored ->
+                saved.tiles = null
+                tiles = restored
+                bytes = saved.bytes
+                resolution = desired
+            }
+        }
         if (wantedResolution != desired) { wantedResolution = desired; resolutionChangedAt = now }
         val currentEstimate = if (resolution == 0f) Double.MAX_VALUE else
             (width * resolution / scale + 2.0 * SIZE) * (height * resolution / scale + 2.0 * SIZE) * 4

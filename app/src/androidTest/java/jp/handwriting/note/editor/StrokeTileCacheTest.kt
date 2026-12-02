@@ -4,6 +4,8 @@ import net.neomenia.misqnotes.drawing.InkStrokeRenderer
 import net.neomenia.misqnotes.drawing.WorldPoint
 import android.graphics.*
 import android.os.SystemClock
+import android.view.View
+import androidx.lifecycle.ViewModelStore
 import androidx.ink.brush.Brush
 import androidx.ink.brush.InputToolType
 import androidx.ink.brush.StockBrushes
@@ -21,7 +23,11 @@ class StrokeTileCacheTest {
         return EditorStroke(Stroke(Brush.createWithColorIntArgb(StockBrushes.marker(),color,12f,.001f),inputs))
     }
     private inner class Scene(val budget: Long = 80L*1024*1024) {
-        val cache = StrokeTileCache({}, budget)
+        var invalidations = 0
+        var cache = StrokeTileCache({ invalidations++ }, budget)
+            private set
+        var noteId = "note"
+        private var detachedTiles: StrokeTileCache.CompletedTiles? = null
         var entries = listOf(1L to stroke(100f),2L to stroke(310f,0xff235722.toInt()))
         var position = ViewPosition(1000f/512f)
         var offset = WorldPoint(0f,0f)
@@ -31,7 +37,7 @@ class StrokeTileCacheTest {
         var fallbackCalls = 0
         val overlayEntries = mutableListOf<EditorStroke>()
         private val renderer = InkStrokeRenderer.createForDisplay()
-        fun render(cached: Boolean = true): Bitmap {
+        fun render(cached: Boolean = true, afterDraw: () -> Unit = {}): Bitmap {
             val result = Bitmap.createBitmap(512,512,Bitmap.Config.ARGB_8888)
             ins.runOnMainSync {
                 val canvas = Canvas(result); canvas.drawColor(Color.WHITE)
@@ -49,11 +55,13 @@ class StrokeTileCacheTest {
                     entries.forEach { (_,stroke) -> drawStroke(target, stroke, stroke === selected) }
                 }
                 if(cached) cache.draw(canvas,entries,position,512,512,offset,{it===selected},selectionFactor,gesture,
+                    noteId = noteId, completed = detachedTiles.also { detachedTiles = null },
                     drawStroke = { target, stroke, isSelected ->
                         overlayEntries.add(stroke)
                         drawStroke(target, stroke, isSelected)
                     }, fallback = ::vectors)
                 else vectors(canvas)
+                afterDraw()
             }
             return result
         }
@@ -81,6 +89,10 @@ class StrokeTileCacheTest {
                 }
                 assertTrue("Raster seams, opacity or placement changed: pixels=$different maxError=$maxError", different<80)
             } finally { actual.recycle();reference.recycle() }
+        }
+        fun recreate() {
+            detachedTiles = cache.detachCompletedTiles(noteId)
+            cache = StrokeTileCache({ invalidations++ }, budget)
         }
         fun close() = ins.runOnMainSync { cache.close() }
     }
@@ -125,6 +137,115 @@ class StrokeTileCacheTest {
             scene.settle();scene.compare()
         } finally { scene.close() }
     }
+    @Test fun recreatedCacheUsesSameNoteTilesAndRejectsAnUnrelatedNote() {
+        val scene = Scene()
+        try {
+            scene.settle()
+            val retainedBytes = scene.cache.bytes
+            val original = scene.render()
+            ins.runOnMainSync { scene.recreate() }
+            val recreated = scene.render()
+            try { assertTrue("Recreated view should keep the same pixels", original.sameAs(recreated)) }
+            finally { original.recycle(); recreated.recycle() }
+            assertEquals(retainedBytes, scene.cache.bytes)
+            assertEquals(0, scene.cache.rasterizedTiles)
+            assertEquals(0, scene.cache.fallbackTiles)
+
+            ins.runOnMainSync { scene.recreate() }
+            scene.noteId = "another note"
+            scene.render { assertTrue("Other notes must draw their own tiles", scene.cache.fallbackTiles > 0) }.recycle()
+            scene.settle()
+            ins.runOnMainSync { assertNull(scene.cache.detachCompletedTiles(null)) }
+        } finally { scene.close() }
+    }
+
+    @Test fun detachDropsPendingWorkAndRevalidatesEditedTiles() {
+        val scene = Scene()
+        try {
+            scene.settle()
+            val previous = scene.cache
+            scene.selected = scene.entries.first().second
+            scene.offset = WorldPoint(18f, 20f)
+            scene.render {
+                assertTrue(previous.pendingCount > 0)
+                scene.recreate()
+                assertEquals(0, previous.pendingCount)
+                assertEquals(0L, previous.bytes)
+            }.recycle()
+            val invalidationsAfterDetach = scene.invalidations
+            SystemClock.sleep(100)
+            assertEquals(invalidationsAfterDetach, scene.invalidations)
+
+            scene.selected = null
+            scene.entries = listOf(1L to stroke(135f), scene.entries.last())
+            scene.compare()
+            scene.settle()
+            scene.compare()
+        } finally { scene.close() }
+    }
+
+    @Test fun recreatedViewDoesNotTakeAnotherModelsTiles() {
+        val entries = listOf(OrderedEdits.Entry(1L, stroke(100f)))
+        val fixture = kotlin.io.path.createTempDirectory(ins.targetContext.cacheDir.toPath(), "tile-ownership-").toFile()
+        val firstStore = ViewModelStore()
+        val secondStore = ViewModelStore()
+        lateinit var root: android.widget.FrameLayout
+        lateinit var canvas: InkCanvasView
+        try {
+            val first = openTileTestNote(firstStore, fixture.resolve("first"))
+            val second = openTileTestNote(secondStore, fixture.resolve("second"))
+            androidx.test.core.app.ActivityScenario.launch(jp.handwriting.note.PerformanceActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    activity.setShowWhenLocked(true); activity.setTurnScreenOn(true)
+                    activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    first.edits.restore(entries)
+                    second.edits.restore(entries)
+                    root = android.widget.FrameLayout(activity)
+                    canvas = InkCanvasView(activity, first)
+                    root.addView(canvas, -1, -1)
+                    activity.setContentView(root)
+                }
+                fun awaitTiles() {
+                    val deadline = SystemClock.uptimeMillis() + 10000
+                    do {
+                        var ready = false
+                        scenario.onActivity { ready = canvas.hasCompleteTileFrame }
+                        if (ready) return
+                        SystemClock.sleep(30)
+                    } while (SystemClock.uptimeMillis() < deadline)
+                    error("Editor view tiles did not settle")
+                }
+                awaitTiles()
+                scenario.onActivity {
+                    root.removeView(canvas)
+                    val detached = checkNotNull(first.detachedStrokeTiles)
+                    canvas = InkCanvasView(root.context, second)
+                    root.addView(canvas, -1, -1)
+                    val frame = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
+                    try {
+                        canvas.measure(View.MeasureSpec.makeMeasureSpec(root.width, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(root.height, View.MeasureSpec.EXACTLY))
+                        canvas.layout(0, 0, root.width, root.height)
+                        canvas.draw(Canvas(frame))
+                        assertSame(detached, first.detachedStrokeTiles)
+                        assertFalse(canvas.hasCompleteTileFrame)
+                    } finally { frame.recycle() }
+                }
+                awaitTiles()
+                scenario.onActivity {
+                    val older = canvas
+                    canvas = InkCanvasView(root.context, second)
+                    root.addView(canvas, -1, -1)
+                    root.removeView(older)
+                    assertNull("An older view must not leave tiles after its replacement attaches", second.detachedStrokeTiles)
+                }
+            }
+        } finally {
+            ins.runOnMainSync { firstStore.clear(); secondStore.clear() }
+            fixture.deleteRecursively()
+        }
+    }
+
     @Test fun hardwareCanvasActuallyComposesPreparedTilesWithoutVectorReplay() {
         ins.uiAutomation.executeShellCommand("input keyevent 224").close()
         val ready=java.util.concurrent.CountDownLatch(1)
