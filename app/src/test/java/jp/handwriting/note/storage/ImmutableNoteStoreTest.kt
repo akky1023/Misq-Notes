@@ -256,6 +256,24 @@ class ImmutableNoteStoreTest {
         assertThrows(Exception::class.java) { download.heads(root.info.id) }
         assertEquals(root.id, receiver.current(root.info.id)!!.id)
     }
+
+    @Test fun publishingAfterASealDisappearsRestoresPreviouslyPublishedDependencies() {
+        val store = ImmutableNoteStore(temp.newFolder())
+        val root = store.importNote(source())
+        val remote = Memory()
+        val writer = ImmutableNoteTransport(store, remote)
+        writer.publish(root)
+
+        val body = store.find(root, setOf(1)).getValue(1).body.objectId.removePrefix("o-")
+        val seal = remote.data.keys.single { it.startsWith("seal-$body-") }
+        remote.data.remove(seal)
+
+        val next = store.edit(root, root.info.copy(title = "updated"), root.nextId, emptySet(), emptyList())
+        writer.withInventorySnapshot { writer.publish(next) }
+        val reader = ImmutableNoteTransport(ImmutableNoteStore(temp.newFolder()), remote)
+        assertEquals(next.id, reader.heads(root.info.id).single().id)
+        reader.verifyRemote(next)
+    }
     @Test fun concurrentMovesRetainBothHeadsRegardlessOfArrivalOrder() {
         val store = ImmutableNoteStore(temp.newFolder()); val root = store.importNote(source()); store.install(root)
         fun move(y: Float): ImmutableNoteStore.Root {

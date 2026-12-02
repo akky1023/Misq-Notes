@@ -10,7 +10,7 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
     private val sealed = mutableMapOf<String, String>()
     private var sealCandidates = emptyMap<String, List<String>>()
     private val commits = mutableMapOf<String, MutableMap<String, MutableList<String>>>()
-    private val acknowledged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var acknowledged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val snapshotDepth = ThreadLocal<Int>()
     init { store.fetch = ::openLogical }
 
@@ -46,7 +46,8 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         if ((snapshotDepth.get() ?: 0) > 0) return
         val next = remote.names()
         if (inventory == next) return
-        sealed.entries.removeAll { (_, name) -> name !in next || "seal-${name.removePrefix("object-")}" !in next }
+        val lostSeal = sealed.entries.removeAll { (_, name) -> name !in next || "seal-${name.removePrefix("object-")}" !in next }
+        if (lostSeal) acknowledged = java.util.concurrent.ConcurrentHashMap.newKeySet()
         inventory = java.util.concurrent.ConcurrentHashMap.newKeySet<String>().apply { addAll(next) }
         commits.clear()
         val seals = mutableMapOf<String, MutableList<String>>()
@@ -81,7 +82,8 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
     }
     fun publish(root: ImmutableNoteStore.Root, checkpoint: () -> Unit = {}) {
         refresh()
-        val boundary = if (acknowledged.all { sealedBody(it) != null }) acknowledged else emptySet()
+        // A refresh clears this boundary if any previously checked dependency disappears.
+        val boundary = acknowledged
         val closure = store.closure(root, boundary)
         closure.forEach { id ->
             checkpoint()
@@ -102,7 +104,7 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
             remote.write(name, bytes); check(remote.read(name).contentEquals(bytes)) { "External commit verification failed" }
             rememberCommit(name)
         }
-        acknowledged += closure
+        boundary += closure
     }
     fun receive(name: String, checkpoint: () -> Unit = {}): ImmutableNoteStore.Root {
         require(name.matches(COMMIT)); refresh(); require(name in inventory)
