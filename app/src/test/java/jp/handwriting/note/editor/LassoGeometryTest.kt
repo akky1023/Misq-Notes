@@ -53,4 +53,26 @@ class LassoGeometryTest {
         assertTrue(lasso.contains(WorldPoint(20f, 20f + offset)))
         assertFalse(lasso.contains(point(20, 20)))
     }
+
+    @Test fun longConcaveLassoMatchesItsOriginalEdgesInEitherDirection() {
+        val corners = listOf(point(0, 0), point(320, 0), point(320, 80), point(80, 80), point(80, 320), point(0, 320))
+        val detailed = corners.flatMapIndexed { index, from ->
+            val to = corners[(index + 1) % corners.size]
+            List(256) { sample ->
+                val progress = sample / 256f
+                WorldPoint(from.x + (to.x - from.x) * progress, from.y + (to.y - from.y) * progress)
+            }
+        }
+        val reference = LassoGeometry(corners)
+        val queries = (-25..350 step 19).flatMap { x -> (-25..350 step 23).map { y -> point(x, y) } } + corners
+        for (lasso in listOf(LassoGeometry(detailed), LassoGeometry(detailed.reversed()))) {
+            for ((index, sample) in queries.withIndex()) {
+                assertEquals(reference.contains(sample), lasso.contains(sample))
+                val end = queries[(index * 61) % queries.size]
+                assertEquals(reference.intersects(sample, end), lasso.intersects(sample, end))
+            }
+            assertTrue(lasso.contains(WorldPoint(80.0005f, 130f)))
+            assertFalse(lasso.contains(WorldPoint(80.01f, 130f)))
+        }
+    }
 }

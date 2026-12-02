@@ -2,6 +2,7 @@ package jp.handwriting.note.editor
 
 import android.os.Bundle
 import net.neomenia.misqnotes.drawing.CircularEraser
+import net.neomenia.misqnotes.drawing.WorldPoint
 import androidx.ink.brush.Brush
 import androidx.ink.brush.InputToolType
 import androidx.ink.brush.StockBrushes
@@ -21,6 +22,29 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class InkGeometryTest {
+    @Test fun longLassoSelectionAgainstDenseStroke() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        assumeTrue(InstrumentationRegistry.getArguments().getString("measureDenseEraser") == "true")
+        val path = List(4096) { index ->
+            val angle = index * (2.0 * Math.PI / 4096)
+            WorldPoint((500 + 300 * kotlin.math.cos(angle)).toFloat(), (500 + 300 * kotlin.math.sin(angle)).toFloat())
+        }
+        val outside = List(2048) { index -> WorldPoint(728f + index * .008f, 733f + (index % 7) * .4f) }
+        val samples = List(10) {
+            val start = System.nanoTime()
+            val lasso = LassoGeometry(path)
+            val selected = outside.zipWithNext().any { (a, b) -> lasso.intersects(a, b) }
+            val elapsed = (System.nanoTime() - start) / 1_000_000.0
+            assertFalse(selected)
+            assertTrue(lasso.intersects(WorldPoint(100f, 500f), WorldPoint(900f, 500f)))
+            assertTrue(lasso.contains(WorldPoint(500f, 500f)))
+            elapsed
+        }.drop(3).sorted()
+        instrumentation.sendStatus(0, Bundle().apply {
+            putString("stream", "\nLASSO polygon=4096 segments=2047 medianMs=${samples[3]} samplesMs=$samples\n")
+        })
+    }
+
     @Test fun denseOutlineMissesFromEraserGesture() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         assumeTrue(InstrumentationRegistry.getArguments().getString("measureDenseEraser") == "true")
