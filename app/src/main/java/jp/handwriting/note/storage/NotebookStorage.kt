@@ -189,6 +189,7 @@ internal class NotebookStorage(private val context: Context, private val directo
         transport.withInventorySnapshot {
             roots.forEach { transport.publish(it) }
             if (incoming && active == null) {
+                val localHeads = roots.associateBy { it.info.id }
                 val noteIds = transport.noteIds()
                 val received = noteIds.associateWith(transport::heads)
                 for ((id, heads) in received) {
@@ -197,10 +198,11 @@ internal class NotebookStorage(private val context: Context, private val directo
                     if (heads.size == 1) {
                         val next = heads.single()
                         synchronized(this) {
-                            if (version == captured && store.current(id)?.id == roots.firstOrNull { it.info.id == id }?.id) {
+                            val current = if (version == captured) store.current(id) else return@synchronized
+                            if (current?.id == localHeads[id]?.id) {
                                 if (active != null || (id == Format3Library.SETTINGS_ID && localSettingsEdited)) return@synchronized
                                 if (id == Format3Library.SETTINGS_ID) applyFormat3Settings(checkNotNull(store.thumbnail(next)))
-                                store.install(next, validate = false)
+                                if (current?.id != next.id || store.recovered(id)) store.install(next, validate = false)
                             }
                         }
                     } else if (heads.size > 1) {

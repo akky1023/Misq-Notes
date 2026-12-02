@@ -84,6 +84,54 @@ class Format3OnlyStorageTest {
     @Test fun settingsChangedDuringStartupSyncKeepTheirLatestValue() = runBlocking { slowRemoteStartup(true) }
     @Test fun noteOpenedDuringStartupSyncStaysOpenAndReceivesNewNotesAfterClosing() = runBlocking { slowRemoteStartup(false, true) }
 
+    @Test fun unchangedExternalHeadsKeepTheirLocalFilesAndRecoverADamagedHead() = runBlocking {
+        isolated { context, folder, scope ->
+            val provider = Uri.parse("content://net.neomenia.misqnotes.probe.tests.working-set")
+            @Suppress("DEPRECATION")
+            val tree = checkNotNull(context.contentResolver.call(provider, "test-new-tree", null, null))
+                .getParcelable<Uri>("tree")!!
+            val grant = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            context.contentResolver.takePersistableUriPermission(tree, grant)
+            try {
+                val storage = NotebookStorage(context, folder, scope)
+                storage.initialize()
+                val files = storage.noteFiles()
+                val notes = List(32) { files.create("Sync note $it").info.id }
+                storage.change(tree)
+                val heads = File(files.format3.store.directory, "heads")
+                val stableFiles = (notes + Format3Library.SETTINGS_ID).map { File(heads, it) }
+                val timestamp = 1_700_000_000_000L
+                stableFiles.forEach { assertTrue(it.setLastModified(timestamp)) }
+
+                val samples = List(3) {
+                    val started = android.os.SystemClock.elapsedRealtime()
+                    storage.initializeRemote()
+                    val elapsed = android.os.SystemClock.elapsedRealtime() - started
+                    assertTrue(storage.awaitSync())
+                    elapsed
+                }.sorted()
+                val rewritten = stableFiles.count { it.lastModified() != timestamp }
+                InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply {
+                    putString("stream", "\nSTABLE_HEADS notes=${notes.size} rewritten=$rewritten medianMs=${samples[1]} samplesMs=$samples\n")
+                })
+                assertEquals("An unchanged remote revision should keep the committed head", 0, rewritten)
+
+                val damaged = stableFiles.first()
+                val backup = File(heads, "${damaged.name}.bak")
+                val original = NoteFiles.readEnvelope(damaged)
+                damaged.copyTo(backup, overwrite = true)
+                damaged.writeBytes(byteArrayOf(7))
+                storage.initializeRemote()
+                assertTrue(storage.awaitSync())
+                assertArrayEquals(original, NoteFiles.readEnvelope(damaged))
+                assertFalse(files.format3.store.recovered(damaged.name))
+            } finally {
+                DocumentsContract.deleteDocument(context.contentResolver, DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree)))
+                runCatching { context.contentResolver.releasePersistableUriPermission(tree, grant) }
+            }
+        }
+    }
+
     private suspend fun isolated(test: suspend (Context, File, CoroutineScope) -> Unit) {
         val base = InstrumentationRegistry.getInstrumentation().targetContext
         AppMessages.configure(base)
