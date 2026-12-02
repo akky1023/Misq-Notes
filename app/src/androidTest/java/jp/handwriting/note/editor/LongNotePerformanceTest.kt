@@ -260,6 +260,31 @@ class LongNotePerformanceTest {
         val message = "$name samples=${ordered.size} p50us=${ordered[ordered.size / 2] / 1000} p95us=${ordered[(ordered.size * 95 / 100).coerceAtMost(ordered.lastIndex)] / 1000} p99us=${ordered[(ordered.size * 99 / 100).coerceAtMost(ordered.lastIndex)] / 1000} maxus=${ordered.last() / 1000}"
         InstrumentationRegistry.getInstrumentation().sendStatus(0, Bundle().apply { putString("stream", "\nPERF $message\n") })
     }
+    @Test fun saveChangeLookupInLongDocument() {
+        val args = InstrumentationRegistry.getArguments()
+        org.junit.Assume.assumeTrue(args.getString("measureSaveChangeLookup") == "true")
+        val document = OrderedEdits<Int>()
+        document.restore(List(100_000) { index -> OrderedEdits.Entry(index + 1L, index) })
+        val entries = document.indexedSnapshot()
+        val changes = setOf(99_997L, 100_000L, 100_001L)
+        val expected = listOf(99_997L, 100_000L)
+        val scan = mutableListOf<Long>()
+        val lookup = mutableListOf<Long>()
+        repeat(15) { trial ->
+            fun measure(output: MutableList<Long>, read: () -> List<OrderedEdits.Entry<Int>>) {
+                val start = System.nanoTime()
+                val result = read()
+                val elapsed = System.nanoTime() - start
+                assertEquals(expected, result.map { it.id })
+                if (trial >= 4) output.add(elapsed)
+            }
+            measure(scan) { entries.filter { it.id in changes } }
+            measure(lookup) { entries.selected(changes) }
+        }
+        report("save-changes-scan", scan)
+        report("save-changes-lookup", lookup)
+    }
+
     @Test fun longDocumentSnapshotsOnTheUiThread() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         for (size in listOf(1_000, 10_000, 100_000)) {

@@ -40,6 +40,7 @@ class OrderedEdits<T : Any>(private val historyLimit: Int = 256) {
     var onChange: () -> Unit = {}
     var onContentChange: (List<Entry<T>>, List<Entry<T>>) -> Unit = { _, _ -> }
     fun snapshot(): List<Entry<T>> = content
+    internal fun indexedSnapshot(): PersistentEntries<T> = content
     fun restore(entries: List<Entry<T>>, next: Long = (entries.maxOfOrNull { it.id } ?: 0) + 1) {
         check(!busy)
         require(entries.all { it.id > 0 && it.id < next } && entries.map { it.id }.distinct().size == entries.size)

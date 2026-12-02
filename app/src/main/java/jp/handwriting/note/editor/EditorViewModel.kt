@@ -138,13 +138,11 @@ class EditorViewModel : ViewModel() {
     internal var canvasRevision = 0L
         private set
     private var repository: NoteRepository? = null
-    private data class PendingSave(val info: NoteInfo, val nextId: Long, val entries: List<OrderedEdits.Entry<EditorStroke>>,
-        val baseRefs: List<StrokeRef> = emptyList(), val hydrated: Set<Long> = emptySet(), val addedSince: Long = Long.MAX_VALUE,
-        val changes: Map<Long, Long> = emptyMap())
+    private data class PendingSave(val info: NoteInfo, val nextId: Long, val entries: PersistentEntries<EditorStroke>,
+        val changes: Map<Long, Long>)
     private val strokeChanges = mutableMapOf<Long, Long>()
     private var strokeChangeVersion = 0L
     private var applyingRead = false
-    private var sessionStartId = Long.MAX_VALUE
     private var lazyBase: NoteManifest? = null
     private var lazyBottom = 0f
     private val hydrated = mutableSetOf<Long>()
@@ -300,18 +298,15 @@ class EditorViewModel : ViewModel() {
                 } }
                 notebookStorage?.beforeExternalSave = { previewSaves?.flush(); Unit }
                 saves = SaveQueue(viewModelScope, batchMillis = 500) { request ->
-                    val immutable = repository!!.usesImmutable
                     val saved = withContext(Dispatchers.IO) {
-                        val entries = if (immutable) request.entries.filter { it.id in request.changes } else request.entries
-                        val refs = ((if (immutable) emptyList() else request.baseRefs.filter { it.id !in request.hydrated }) +
-                            entries.map { StrokeRef(it.id, it.value.storageId) }).sortedBy { it.id }
-                        val snapshot = NoteSnapshot(NoteManifest(request.info, refs, request.nextId), entries,
-                            if (immutable) request.changes.keys else null, if (immutable) Long.MAX_VALUE else request.addedSince)
+                        val entries = request.entries.selected(request.changes.keys)
+                        val refs = entries.map { StrokeRef(it.id, it.value.storageId) }
+                        val snapshot = NoteSnapshot(NoteManifest(request.info, refs, request.nextId), entries, request.changes.keys)
                         repository!!.save(snapshot)
                         snapshot
                     }
-                    if (immutable) request.changes.forEach { (id, version) -> if (strokeChanges[id] == version) strokeChanges.remove(id) }
-                    previewSaves?.request(if (immutable) saved.copy(entries = request.entries) else saved)
+                    request.changes.forEach { (id, version) -> if (strokeChanges[id] == version) strokeChanges.remove(id) }
+                    previewSaves?.request(saved.copy(entries = request.entries))
                 }
                 launch { saves!!.state.collect { state ->
                     mutableWorkspace.value = mutableWorkspace.value.copy(saving = state.saving, saveFailed = state.error != null,
@@ -654,7 +649,6 @@ class EditorViewModel : ViewModel() {
         regionRun++
         regionJob?.cancel()
         lazyBase = note.manifest.takeIf { note.partial }
-        sessionStartId = note.manifest.nextId
         strokeChanges.clear()
         lazyBottom = note.contentBottom
         hydrated.clear(); hydrated.addAll(note.entries.map { it.id })
@@ -805,13 +799,13 @@ class EditorViewModel : ViewModel() {
         saveViewportPosition()
         val stamp = SaveStamp(info.id, edits.revision, penColor, penSize, info.paper)
         if (stamp == lastStamp && queue.state.value.error == null) return if (force) lastGeneration else null
-        val entries = edits.snapshot()
+        val entries = edits.indexedSnapshot()
         val updated = info.copy(updatedAt = System.currentTimeMillis(), position = viewport.position,
             color = penColor, size = PenStyle.brushWidth(penSize))
         mutableWorkspace.value = mutableWorkspace.value.copy(current = updated, saving = true)
         lastRevision = edits.revision
         lastStamp = stamp
-        return queue.request(PendingSave(updated, edits.nextEntryId, entries, lazyBase?.strokes.orEmpty(), hydrated.toSet(), sessionStartId, strokeChanges.toMap())).also { lastGeneration = it }
+        return queue.request(PendingSave(updated, edits.nextEntryId, entries, strokeChanges.toMap())).also { lastGeneration = it }
     }
 
     internal suspend fun importDocument(context: android.content.Context, uri: android.net.Uri, noteId: String,

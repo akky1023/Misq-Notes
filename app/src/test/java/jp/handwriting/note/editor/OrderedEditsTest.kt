@@ -4,6 +4,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class OrderedEditsTest {
+    @Test fun saveSnapshotSelectsChangedIdsInOrderWithoutReadingLaterEdits() {
+        val doc = OrderedEdits<String>()
+        doc.restore((1L..1000L).map { OrderedEdits.Entry(it, "original $it") })
+        val captured = doc.indexedSnapshot()
+        doc.delete(setOf(12L, 30L))
+        val added = doc.reserveStroke()
+        doc.resolveStroke(added, "new")
+
+        val sparse = setOf(900L, added, 12L)
+        assertEquals(listOf(12L, 900L), captured.selected(sparse).map { it.id })
+        assertEquals(listOf(900L, added), doc.indexedSnapshot().selected(sparse).map { it.id })
+        val many = (1000L downTo 1L step 3).toSet()
+        assertEquals(captured.filter { it.id in many }, captured.selected(many))
+        assertTrue(captured.selected(emptySet()).isEmpty())
+    }
+
     @Test fun externalAppendSurvivesLocalUndoAndRedo() {
         val doc = OrderedEdits<String>()
         doc.addAll(listOf("local"))
