@@ -39,16 +39,20 @@ class ImmutableNoteStoreTest {
     }
     @Test fun visibleReadStillValidatesUnrequestedBytesAndTrailingDataInTheSamePack() {
         val notes = MisqTestFiles(temp.newFolder()); val empty = notes.create("shared pack")
-        val refs = (1L..2L).map { StrokeRef(it, UUID.randomUUID().toString()) }
-        notes.save(empty.copy(strokes = refs, nextId = 3), refs.associate {
+        val refs = (1L..4L).map { StrokeRef(it, UUID.randomUUID().toString()) }
+        notes.save(empty.copy(strokes = refs, nextId = 5), refs.associate {
             val y = it.id * 100f
             it.storageId to StrokePlacement(y, y, y + 10f)
         }) { ByteArray(20000) { 7 } }
-        val store = ImmutableNoteStore(temp.newFolder()); val root = store.importNote(notes.document(empty.info.id))
+        val originalStore = ImmutableNoteStore(temp.newFolder())
+        val root = originalStore.importNote(notes.document(empty.info.id))
+        val store = ImmutableNoteStore(originalStore.directory)
         val rows = store.find(root, setOf(1, 2))
         val pack = rows.getValue(1).body.objectId
         assertEquals(pack, rows.getValue(2).body.objectId)
         assertEquals(listOf(refs[0]), store.visible(root, 100f, 110f, emptySet()).map { it.first })
+        assertEquals(listOf(refs[1]), store.visible(root, 200f, 210f, emptySet()).map { it.first })
+        assertEquals(refs.reversed(), store.read(root, refs.reversed()).map { it.first })
         val file = File(store.directory, "objects/$pack"); val original = file.readBytes()
         // Find the second body's payload, regardless of the UUID-dependent packing order.
         val input = java.io.DataInputStream(original.inputStream())
@@ -66,6 +70,8 @@ class ImmutableNoteStoreTest {
         assertThrows(IllegalArgumentException::class.java) { store.visible(root, 100f, 110f, emptySet()) }
         file.writeBytes(original.copyOf(original.size - 1))
         assertThrows(Exception::class.java) { store.visible(root, 100f, 110f, emptySet()) }
+        file.writeBytes(original)
+        assertEquals(listOf(refs[1]), store.visible(root, 200f, 210f, emptySet()).map { it.first })
     }
     private fun source(): MisqFile {
         val notes = MisqTestFiles(temp.newFolder()); val empty = notes.create("source")

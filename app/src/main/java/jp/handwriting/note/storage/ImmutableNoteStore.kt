@@ -44,6 +44,11 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     private val pageCache = object : LinkedHashMap<String, List<Row>>(8, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<Row>>?) = size > 8
     }
+    private data class PackRecord(val offset: Long, val size: Int)
+    private data class PackIndex(val length: Long, val records: Map<String, PackRecord>)
+    private val packIndexes = object : LinkedHashMap<String, PackIndex>(8, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PackIndex>?) = size > 8
+    }
     private val recoveredHeads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     fun recovered(id: String) = id in recoveredHeads
     private fun uuid(id: String) = id.also { require(UUID.fromString(it).toString() == it) }
@@ -264,33 +269,86 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     private fun readBodies(wanted: Map<String, Body>, checkpoint: () -> Unit = {}): Map<String, ByteArray> {
         val result = mutableMapOf<String, ByteArray>()
         wanted.entries.groupBy { it.value.objectId }.forEach { (objectId, members) ->
-            val requested = members.associate { it.key to it.value }; val seen = mutableSetOf<String>()
+            val requested = members.associate { it.key to it.value }
+            val index = synchronized(packIndexes) { packIndexes[objectId] }
             val digest = java.security.MessageDigest.getInstance("SHA-256")
-            // Buffer below the digest so every consumed byte is still verified, including skipped bodies.
-            java.security.DigestInputStream(openObject(objectId, checkpoint).buffered(), digest).use { stream -> DataInputStream(stream).use { input ->
-                require(input.readInt() == PACK_MAGIC)
-                val count = input.readInt(); require(count in 1..1_000_000)
-                val buffer = ByteArray(8192)
-                repeat(count) {
-                    checkpoint()
-                    val id = uuid(input.readUTF()); require(seen.add(id))
-                    val size = input.readInt(); require(size in 1..MAX_RECORD)
-                    val ref = requested[id]
-                    if (ref != null) {
-                        require(ref.size == size)
-                        val bytes = ByteArray(size).also(input::readFully); require(ContentHash.digest(bytes) == ref.hash)
-                        result[id] = bytes
-                    } else {
-                        var remaining = size
-                        while (remaining > 0) { checkpoint(); val n = input.read(buffer, 0, minOf(buffer.size, remaining)); require(n > 0); remaining -= n }
-                    }
-                }
-                require(input.read() == -1)
-            } }
+            val scanned = java.security.DigestInputStream(openObject(objectId, checkpoint).buffered(), digest).use { stream ->
+                // The index skips repeated record parsing. Every byte, including unrequested
+                // payloads and headers, still passes through the digest on every read.
+                val pack = PackReader(stream, checkpoint)
+                if (index != null && requested.size <= index.records.size / PACK_INDEX_SKIP_FACTOR) {
+                    pack.read(index, requested, result)
+                    null
+                } else pack.scan(requested, result, cacheIndex = index == null)
+            }
             require(ContentHash.hex(digest.digest()) == objectId.removePrefix("o-")) { "Damaged body pack" }
             require(requested.keys.all { it in result })
+            if (scanned != null) synchronized(packIndexes) { packIndexes[objectId] = scanned }
         }
         return result
+    }
+
+    private class PackReader(stream: InputStream, private val checkpoint: () -> Unit) {
+        private var input = DataInputStream(stream)
+        private val buffer = ByteArray(8192)
+
+        private fun consume(bytes: Long) {
+            var remaining = bytes
+            while (remaining > 0) {
+                checkpoint()
+                val n = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                require(n > 0)
+                remaining -= n
+            }
+        }
+
+        private fun body(size: Int, ref: Body): ByteArray {
+            require(ref.size == size)
+            return ByteArray(size).also {
+                input.readFully(it)
+                require(ContentHash.digest(it) == ref.hash)
+            }
+        }
+
+        fun scan(requested: Map<String, Body>, result: MutableMap<String, ByteArray>, cacheIndex: Boolean): PackIndex? {
+            require(input.readInt() == PACK_MAGIC)
+            val count = input.readInt()
+            require(count in 1..1_000_000)
+            val records = if (cacheIndex && count <= PACK_INDEX_MAX_RECORDS && requested.size <= count / PACK_INDEX_SKIP_FACTOR)
+                HashMap<String, PackRecord>() else null
+            val seen = if (records == null) HashSet<String>() else null
+            var position = 2L * Int.SIZE_BYTES
+            if (records != null) input = DataInputStream(object : FilterInputStream(input) {
+                override fun read(): Int = super.read().also { if (it >= 0) position++ }
+                override fun read(bytes: ByteArray, offset: Int, length: Int): Int =
+                    super.read(bytes, offset, length).also { if (it > 0) position += it }
+            })
+            repeat(count) {
+                checkpoint()
+                val id = input.readUTF()
+                require(UUID.fromString(id).toString() == id)
+                val size = input.readInt()
+                require(size in 1..MAX_RECORD)
+                if (records != null) require(records.put(id, PackRecord(position, size)) == null)
+                else require(checkNotNull(seen).add(id))
+                val ref = requested[id]
+                if (ref != null) result[id] = body(size, ref) else consume(size.toLong())
+            }
+            require(input.read() == -1)
+            return records?.let { PackIndex(position, it) }
+        }
+
+        fun read(index: PackIndex, requested: Map<String, Body>, result: MutableMap<String, ByteArray>) {
+            val ordered = requested.keys.map { id -> id to requireNotNull(index.records[id]) }.sortedBy { it.second.offset }
+            var position = 0L
+            ordered.forEach { (id, record) ->
+                consume(record.offset - position)
+                result[id] = body(record.size, requested.getValue(id))
+                position = record.offset + record.size
+            }
+            consume(index.length - position)
+            require(input.read() == -1)
+        }
     }
     private fun eventJson(event: MisqFile.Event) = JSONObject().put("version", event.version).put("entity", event.entity)
         .put("parents", JSONArray(event.parents)).put("blob", event.blob ?: JSONObject.NULL).put("order", event.order).put("at", event.at)
@@ -494,6 +552,8 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     }
     companion object {
         private const val PACK_MAGIC = 0x4D535033
+        private const val PACK_INDEX_MAX_RECORDS = 4096
+        private const val PACK_INDEX_SKIP_FACTOR = 4
         private const val MAX_RECORD = 128 * 1024 * 1024
         private const val PACK_TARGET = 4L * 1024 * 1024
         private val HASH = Regex("[a-f0-9]{64}")

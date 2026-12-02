@@ -41,6 +41,12 @@ class OptimizationDeviceBenchmarkTest {
                 assertEquals(refs, result.map { it.first })
                 assertTrue(result.all { it.second.contentEquals(body) })
             }
+            val selected = refs[2048]
+            measure("shared-pack-one-of-4096") {
+                val (ref, bytes) = store.read(root, listOf(selected)).single()
+                assertEquals(selected, ref)
+                assertTrue(bytes.contentEquals(body))
+            }
             val expected = root.pages.flatMap { store.rows(it).map { row -> row.ref } }
             measure("manifest-4096") {
                 val strokes = store.manifest(root).strokes
