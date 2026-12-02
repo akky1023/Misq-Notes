@@ -128,6 +128,61 @@ class ImmutableNoteStoreTest {
         transport.noteIds()
         assertEquals(2, remote.inventories)
     }
+    @Test fun fetchingHistoriesReadsEachRemoteCommitOnce() {
+        val source = ImmutableNoteStore(temp.newFolder())
+        val remote = Memory()
+        val publisher = ImmutableNoteTransport(source, remote)
+        val latest = publisher.withInventorySnapshot {
+            List(2) { index ->
+                var root = source.create(NoteInfo(UUID.randomUUID().toString(), "Note $index", 0, 0))
+                repeat(6) { revision ->
+                    root = source.saveThumbnail(root, byteArrayOf(revision.toByte()))
+                    publisher.publish(root)
+                }
+                root
+            }
+        }
+        val receiver = ImmutableNoteTransport(ImmutableNoteStore(temp.newFolder()), remote)
+        val commits = remote.data.keys.filter { it.startsWith("commit-") }.toSet()
+        assertEquals(12, commits.size)
+        repeat(2) {
+            remote.reads.clear()
+            receiver.withInventorySnapshot {
+                assertEquals(latest.map { it.info.id }.toSet(), receiver.noteIds())
+                assertEquals(latest.map { it.id }, latest.map { receiver.heads(it.info.id).single().id })
+            }
+            val reads = remote.reads.filter { it.startsWith("commit-") }
+            assertEquals(commits, reads.toSet())
+            assertEquals("Remote commit reads", 12, reads.size)
+        }
+    }
+
+    @Test fun refreshingCommitIndexFindsAlternateCopiesAndStillChecksRemoteBytes() {
+        val source = ImmutableNoteStore(temp.newFolder())
+        val initial = source.create(NoteInfo(UUID.randomUUID().toString(), "Remote note", 0, 0))
+        val latest = source.saveThumbnail(initial, byteArrayOf(7))
+        val remote = Memory()
+        val publisher = ImmutableNoteTransport(source, remote)
+        publisher.withInventorySnapshot {
+            publisher.publish(initial)
+            publisher.publish(latest)
+        }
+        val receiver = ImmutableNoteTransport(ImmutableNoteStore(temp.newFolder()), remote)
+        assertEquals(latest.id, receiver.withInventorySnapshot { receiver.heads(latest.info.id).single().id })
+
+        val prefix = "commit-${latest.info.id}-${latest.id.removePrefix("o-")}-"
+        val original = remote.data.keys.single { it.startsWith(prefix) }
+        val valid = remote.data.getValue(original)
+        remote.data[original] = byteArrayOf(0)
+        assertEquals(initial.id, receiver.withInventorySnapshot { receiver.heads(latest.info.id).single().id })
+
+        val alternate = prefix + UUID.randomUUID()
+        remote.data[alternate] = valid
+        assertEquals(latest.id, receiver.withInventorySnapshot { receiver.heads(latest.info.id).single().id })
+        remote.data.remove(alternate)
+        assertEquals(initial.id, receiver.withInventorySnapshot { receiver.heads(latest.info.id).single().id })
+    }
+
     @Test fun failedBatchReleasesInventoryAndTornSealsAreStillRejected() {
         val store = ImmutableNoteStore(temp.newFolder()); val root = store.importNote(source())
         val remote = Memory(); val transport = ImmutableNoteTransport(store, remote)

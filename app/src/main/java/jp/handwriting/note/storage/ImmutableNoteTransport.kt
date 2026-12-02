@@ -9,6 +9,7 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
     @Volatile private var inventory: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val sealed = mutableMapOf<String, String>()
     private var sealCandidates = emptyMap<String, List<String>>()
+    private val commits = mutableMapOf<String, MutableMap<String, MutableList<String>>>()
     private val acknowledged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val snapshotDepth = ThreadLocal<Int>()
     init { store.fetch = ::openLogical }
@@ -23,7 +24,20 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
             if (depth == 0) snapshotDepth.remove() else snapshotDepth.set(depth)
         }
     }
-    @Synchronized private fun remember(vararg names: String) { inventory.addAll(names) }
+    @Synchronized private fun rememberCommit(name: String) {
+        if (inventory.add(name)) indexCommit(name)
+    }
+    private fun indexCommit(name: String) {
+        val noteId = name.substring(7, 43)
+        val hash = name.substring(44, 108)
+        commits.getOrPut(noteId) { mutableMapOf() }.getOrPut(hash) { mutableListOf() }.add(name)
+    }
+    @Synchronized private fun commitCopies(noteId: String, hash: String): List<String> =
+        commits[noteId]?.get(hash)?.toList().orEmpty()
+
+    @Synchronized private fun commitsFor(noteId: String): Map<String, List<String>> =
+        commits[noteId]?.mapValues { it.value.toList() }.orEmpty()
+
     @Synchronized private fun rememberObject(id: String, name: String, seal: String) {
         inventory.add(name); inventory.add(seal)
         sealed[id] = name
@@ -31,11 +45,19 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
     @Synchronized private fun refresh() {
         if ((snapshotDepth.get() ?: 0) > 0) return
         val next = remote.names()
+        if (inventory == next) return
         sealed.entries.removeAll { (_, name) -> name !in next || "seal-${name.removePrefix("object-")}" !in next }
-        if (inventory != next) {
-            inventory = java.util.concurrent.ConcurrentHashMap.newKeySet<String>().apply { addAll(next) }
-            sealCandidates = inventory.asSequence().filter { it.matches(SEAL) }.groupBy { "o-${it.substring(5, 69)}" }
+        inventory = java.util.concurrent.ConcurrentHashMap.newKeySet<String>().apply { addAll(next) }
+        commits.clear()
+        val seals = mutableMapOf<String, MutableList<String>>()
+        for (name in inventory) {
+            when {
+                name.startsWith("seal-") && name.matches(SEAL) ->
+                    seals.getOrPut("o-${name.substring(5, 69)}") { mutableListOf() }.add(name)
+                name.startsWith("commit-") && name.matches(COMMIT) -> indexCommit(name)
+            }
         }
+        sealCandidates = seals
     }
     /** Validate a seal when its object is needed by a published or received revision. */
     @Synchronized private fun sealedBody(id: String): String? {
@@ -73,12 +95,12 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
             remote.write(seal, bytes); check(remote.read(seal).contentEquals(bytes))
             rememberObject(id, name, seal)
         }
-        val prefix = "commit-${root.info.id}-${root.id.removePrefix("o-")}-"
+        val hash = root.id.removePrefix("o-")
         val bytes = store.objectBytes(root.id)
-        if (inventory.none { it.startsWith(prefix) && runCatching { remote.read(it).contentEquals(bytes) }.getOrDefault(false) }) {
-            val name = prefix + UUID.randomUUID()
+        if (commitCopies(root.info.id, hash).none { runCatching { remote.read(it).contentEquals(bytes) }.getOrDefault(false) }) {
+            val name = "commit-${root.info.id}-$hash-${UUID.randomUUID()}"
             remote.write(name, bytes); check(remote.read(name).contentEquals(bytes)) { "External commit verification failed" }
-            remember(name)
+            rememberCommit(name)
         }
         acknowledged += closure
     }
@@ -86,13 +108,18 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         require(name.matches(COMMIT)); refresh(); require(name in inventory)
         val hash = "o-${name.substring(44, 108)}"
         remote.openRead(name).use { store.importObject(hash, it) }
-        val root = store.root(hash); require(root.info.id == name.substring(7, 43))
+        return store.root(hash).also { verifyIncoming(it, name.substring(7, 43), checkpoint) }
+    }
+    private fun verifyIncoming(root: ImmutableNoteStore.Root, noteId: String, checkpoint: () -> Unit = {}) {
+        require(root.info.id == noteId)
         val closure = store.closure(root); checkpoint()
         if (closure.any { sealedBody(it) == null }) throw IOException("Incomplete incoming state; previous state has been retained")
         store.verify(root, bodies = false)
-        return root
     }
-    fun noteIds(): Set<String> { refresh(); return inventory.filter { it.matches(COMMIT) }.map { it.substring(7, 43) }.toSet() }
+    fun noteIds(): Set<String> {
+        refresh()
+        return synchronized(this) { commits.keys.toSet() }
+    }
     fun verifyRemote(root: ImmutableNoteStore.Root, checkpoint: () -> Unit = {}) {
         refresh()
         store.closure(root).forEach { id ->
@@ -103,21 +130,24 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
     }
     fun heads(noteId: String): List<ImmutableNoteStore.Root> {
         refresh()
-        val names = inventory.filter { it.matches(COMMIT) && it.substring(7, 43) == noteId }
         // Torn advertisements were never committed. Valid advertisements with missing
         // dependencies cause an error, preserving the previously installed healthy state.
-        val complete = names.filter { name -> runCatching { ContentHash.digest(remote.read(name)) == name.substring(44, 108) }.getOrDefault(false) }
-        val records = complete.groupBy { it.substring(44, 108) }.mapValues { it.value.first() }
-        val roots = records.map { (hash, name) ->
-            val id = "o-$hash"; remote.openRead(name).use { store.importObject(id, it) }; store.root(id)
+        val roots = linkedMapOf<String, ImmutableNoteStore.Root>()
+        for ((hash, names) in commitsFor(noteId)) {
+            val bytes = names.firstNotNullOfOrNull { name ->
+                runCatching { remote.read(name).takeIf { ContentHash.digest(it) == hash } }.getOrNull()
+            } ?: continue
+            val id = "o-$hash"
+            bytes.inputStream().use { store.importObject(id, it) }
+            roots[id] = store.root(id)
         }
         val ancestors = mutableSetOf<String>(); val pending = java.util.ArrayDeque<String>()
-        roots.flatMap { it.parents }.forEach(pending::add)
+        roots.values.forEach { it.parents.forEach(pending::add) }
         while (pending.isNotEmpty()) {
             val id = pending.removeFirst()
-            if (ancestors.add(id)) store.root(id).parents.forEach(pending::add)
+            if (ancestors.add(id)) (roots[id] ?: store.root(id)).parents.forEach(pending::add)
         }
-        return roots.filter { it.id !in ancestors }.map { receive(records.getValue(it.id.removePrefix("o-"))) }
+        return roots.values.filter { it.id !in ancestors }.onEach { verifyIncoming(it, noteId) }
     }
     companion object {
         private val SEAL = Regex("seal-[a-f0-9]{64}-[a-f0-9-]{36}")
