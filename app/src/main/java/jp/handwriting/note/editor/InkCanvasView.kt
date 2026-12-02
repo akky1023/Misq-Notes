@@ -63,6 +63,8 @@ class InkCanvasView(
     internal val hasVisibleInitialTail get() = visibleInitialTail.isNotEmpty()
     @androidx.annotation.VisibleForTesting
     internal var beforeInitialInkPublish: (suspend () -> Unit)? = null
+    @androidx.annotation.VisibleForTesting
+    internal var initialInkWorkerLimit: Int? = null
     private var initialInkNoteId: String? = null
     private var initialInkFailed = false
     private var initialInkJob: Job? = null
@@ -287,7 +289,7 @@ class InkCanvasView(
         initialInkStatus(true)
         initialInkJob = scope.launch {
             try {
-                val pictures = InitialStrokeDrawing.record(request.entries, viewport.width, viewport.height, matrix)
+                val pictures = InitialStrokeDrawing.record(request.entries, viewport.width, viewport.height, matrix, initialInkWorkerLimit)
                 beforeInitialInkPublish?.invoke()
                 request.pictures = pictures
                 if (initialInkFrame === request) completed.postInvalidateOnAnimation()

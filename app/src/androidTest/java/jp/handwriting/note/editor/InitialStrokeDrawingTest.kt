@@ -55,13 +55,16 @@ class InitialStrokeDrawingTest {
             1L to EditorStroke(stroke(25f, 200050f, 144, 0x99284466.toInt())),
             2L to EditorStroke(stroke(40f, 200055f, 144, 0x99774122.toInt())),
             3L to EditorStroke(stroke(80f, 200057f, 144, 0xdd224466.toInt())),
+            4L to EditorStroke(stroke(71f, 200052f, 144, 0x9933a744.toInt())),
         )
         val transform = Matrix().apply { setTranslate(0f, -200000f) }
         val pictures = runBlocking { InitialStrokeDrawing.record(strokes, 256, 256, transform) }
+        val parallelPictures = runBlocking { InitialStrokeDrawing.record(strokes, 256, 256, transform, workerLimit = 4) }
         assertEquals(2, pictures.size)
+        assertEquals(4, parallelPictures.size)
         ActivityScenario.launch(PerformanceActivity::class.java).use { scenario ->
             lateinit var view: View
-            var recorded = false
+            var recorded = emptyList<android.graphics.Picture>()
             scenario.onActivity { activity ->
                 activity.setShowWhenLocked(true); activity.setTurnScreenOn(true)
                 activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -70,7 +73,7 @@ class InitialStrokeDrawingTest {
                     override fun onDraw(canvas: Canvas) {
                         assertTrue(canvas.isHardwareAccelerated)
                         canvas.drawColor(Color.WHITE)
-                        if (recorded) InitialStrokeDrawing.draw(canvas, pictures)
+                        if (recorded.isNotEmpty()) InitialStrokeDrawing.draw(canvas, recorded)
                         else {
                             canvas.concat(transform)
                             strokes.forEach { renderer.draw(canvas, it.second.ink, transform) }
@@ -81,10 +84,10 @@ class InitialStrokeDrawingTest {
                 root.addView(view, FrameLayout.LayoutParams(256, 256))
                 activity.setContentView(root)
             }
-            fun capture(usePicture: Boolean): Bitmap {
+            fun capture(pictures: List<android.graphics.Picture>): Bitmap {
                 val committed = CountDownLatch(1)
                 scenario.onActivity {
-                    recorded = usePicture
+                    recorded = pictures
                     view.viewTreeObserver.registerFrameCommitCallback { committed.countDown() }
                     view.invalidate()
                 }
@@ -100,12 +103,15 @@ class InitialStrokeDrawingTest {
                 assertTrue(copied.await(10, TimeUnit.SECONDS)); assertEquals(PixelCopy.SUCCESS, status)
                 return output
             }
-            val reference = capture(false)
-            val result = capture(true)
+            val reference = capture(emptyList())
             try {
                 assertTrue((25 until 160).any { x -> (37 until 71).any { y -> reference.getPixel(x, y) != Color.WHITE } })
-                assertTrue("Recorded strokes changed the initial GPU pixels", reference.sameAs(result))
-            } finally { reference.recycle(); result.recycle() }
+                for (drawing in listOf(pictures, parallelPictures)) {
+                    val result = capture(drawing)
+                    try { assertTrue("Recorded strokes changed the initial GPU pixels", reference.sameAs(result)) }
+                    finally { result.recycle() }
+                }
+            } finally { reference.recycle() }
         }
     }
 
@@ -172,11 +178,14 @@ class InitialStrokeDrawingTest {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("measureDenseInitialFrame") == "true")
         val trials = (args.getString("trials") ?: "3").toInt().also { require(it in 1..10) }
+        val compareWorkerCounts = args.getString("comparePictureWorkers") == "true"
+        val modes = if (compareWorkerCounts) listOf("prepared-picture-2" to 2, "prepared-picture-4" to 4)
+            else listOf("synchronous-vectors" to null, "prepared-picture" to null)
         withDenseNote { directory, id ->
             repeat(trials) { trial ->
-                listOf(trial % 2 != 0, trial % 2 == 0).forEach { prepare ->
-                    val result = runInitialOpen(directory, id, prepare)
-                    val tag = if (prepare) "prepared-picture" else "synchronous-vectors"
+                val order = if (trial % 2 == 0) modes else modes.asReversed()
+                for ((tag, workers) in order) {
+                    val result = runInitialOpen(directory, id, prepare = tag != "synchronous-vectors", workerLimit = workers)
                     ins.sendStatus(0, Bundle().apply { putString("stream", "\nPERF dense-open $tag trial=$trial " +
                         "readyUs=${result.ready / 1000} firstCompleteFrameUs=${result.firstFrame / 1000} " +
                         "heartbeatP95Us=${result.p95 / 1000} heartbeatMaxUs=${result.max / 1000}\n") })
@@ -189,6 +198,7 @@ class InitialStrokeDrawingTest {
 
     private fun runInitialOpen(
         directory: File, id: String, prepare: Boolean,
+        workerLimit: Int? = null,
         beforePublish: (suspend () -> Unit)? = null,
         onPreparation: ((EditorViewModel, InkCanvasView, Boolean) -> Unit)? = null,
         afterFirstFrame: ((EditorViewModel, InkCanvasView) -> Unit)? = null,
@@ -231,6 +241,7 @@ class InitialStrokeDrawingTest {
                             if (it) pendingObserved = true
                             onPreparation?.invoke(model, view, it)
                         })
+                        view.initialInkWorkerLimit = workerLimit
                         view.beforeInitialInkPublish = beforePublish
                         activity.setContentView(view)
                         view.viewTreeObserver.registerFrameCommitCallback(object : Runnable {
