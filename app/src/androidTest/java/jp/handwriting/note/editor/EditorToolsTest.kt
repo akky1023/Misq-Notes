@@ -117,7 +117,8 @@ class EditorToolsTest {
             withTimeout(15000) { model.workspace.first { it.current == null && !it.working } }
             withContext(Dispatchers.Main) { model.openNote(id) }
             withTimeout(15000) { model.workspace.first { it.current?.id == id && !it.working } }
-            assertEquals(listOf(100f, 380f, 980f, 325f), positions())
+            val reopened = withContext(Dispatchers.Main) { model.exportSnapshot(id) }
+            assertEquals(listOf(100f, 380f, 980f, 325f), reopened.entries.map { it.value.ink.inputs[0].y })
         }
     }
 

@@ -7,8 +7,10 @@ internal class SpatialNoteSource(private val store: ImmutableNoteStore, private 
     val revisionId get() = root.id
     val bottom get() = root.bottom
     fun pending(top: Float, bottom: Float, loaded: Set<Long>) = store.pending(root, top, bottom, loaded)
+    fun records(top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit = {}) =
+        store.visible(root, top, bottom, loaded, checkpoint)
     fun <T> load(top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit = {}, decode: (StrokeRef, ByteArray) -> T): List<T> =
-        store.visible(root, top, bottom, loaded, checkpoint).map { decode(it.first, it.second) }
+        records(top, bottom, loaded, checkpoint).map { decode(it.first, it.second) }
     fun <T> next(top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit, decode: (StrokeRef, ByteArray) -> T): List<T> =
         store.visible(root, top, bottom, loaded, checkpoint, onePage = true).map { decode(it.first, it.second) }
 }

@@ -633,13 +633,13 @@ class EditorViewModel : ViewModel() {
         if (mutableWorkspace.value.working || repository == null) return
         stopBackgroundLoading(); regionJob?.cancel()
         beginWork(R.string.loading_note)
+        val aspect = if (viewport.width > 1f) viewport.height / viewport.width else initialAspect
         viewModelScope.launch {
             try {
                 val (loaded, position) = withContext(Dispatchers.IO) {
                     val position = viewPositions?.read(id)
                     notebookStorage?.keepOpen(id)
-                    repository!!.loadVisible(id,
-                        if (viewport.width > 1f) viewport.height / viewport.width else initialAspect, position) to position
+                    repository!!.loadVisible(id, aspect, position) to position
                 }
                 workMessage(R.string.operation_preparing_note)
                 enter(loaded, position)
@@ -1166,8 +1166,8 @@ class EditorViewModel : ViewModel() {
         val base = lazyBase ?: return
         // Load the final viewport rather than cancel/restart IO for every sample.
         if (restoring || closing || hydratingAll || viewportGestureActive) return
-        val top = (viewport.position.top - 500f).coerceAtLeast(0f)
-        val bottom = viewport.bottom + 500f
+        val top = viewport.position.top
+        val bottom = viewport.bottom
         if (regionTop == top && regionBottom == bottom) return
         regionTop = top; regionBottom = bottom
         stopBackgroundLoading()
@@ -1187,8 +1187,7 @@ class EditorViewModel : ViewModel() {
                         if (lazyBase !== base || closing) return@launch
                         regionLoading = true; publish()
                         val entries = withContext(Dispatchers.IO) {
-                            val context = currentCoroutineContext()
-                            repository!!.loadRegion(base.info.id, requestedTop, requestedBottom, loaded) { context.ensureActive() }
+                            repository!!.loadRegion(base.info.id, requestedTop, requestedBottom, loaded)
                         }
                         for (batch in entries.chunked(32)) {
                             // Reading never locks the editor. Defer only publishing

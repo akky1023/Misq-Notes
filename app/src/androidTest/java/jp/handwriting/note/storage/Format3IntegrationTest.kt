@@ -73,7 +73,9 @@ class Format3IntegrationTest {
         }
     }
     @Test fun openingLoadsVisibleInkAndDefersNearbyInkUntilContactEnds() = runBlocking {
-        fixture(secondStrokeY = 1800f) { folder, _, manifest, _ ->
+        fixture(secondStrokeY = 350f) { folder, _, manifest, _ ->
+            val restorePosition = ViewPosition(zoom = 4f, left = 50f, top = 50f)
+            NoteViewPositions(File(folder, "view-positions")).write(manifest.info.id, restorePosition)
             val models = ViewModelStore()
             val model = withContext(Dispatchers.Main) {
                 ViewModelProvider(models, ViewModelProvider.NewInstanceFactory())[EditorViewModel::class.java].also {
@@ -91,6 +93,7 @@ class Format3IntegrationTest {
                 withTimeout(10000) { model.workspace.first { it.current != null && !it.working } }
                 delay(1200)
                 withContext(Dispatchers.Main) {
+                    assertEquals(restorePosition, model.viewport.position)
                     assertEquals(listOf(1L), model.edits.snapshot().map { it.id })
                     assertFalse(model.ui.value.busy)
                     model.prefetchIdle.contact(false)

@@ -3,15 +3,26 @@ package jp.handwriting.note.storage
 import java.util.UUID
 import java.io.File
 import android.os.Bundle
+import androidx.ink.brush.Brush
+import androidx.ink.brush.InputToolType
+import androidx.ink.brush.StockBrushes
+import androidx.ink.strokes.MutableStrokeInputBatch
+import androidx.ink.strokes.Stroke
 import androidx.test.platform.app.InstrumentationRegistry
+import jp.handwriting.note.editor.EditorStroke
+import jp.handwriting.note.editor.OrderedEdits
 import jp.handwriting.note.editor.StrokeIndex
+import jp.handwriting.note.editor.ViewPosition
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 /** Synthetic, local-only workloads. Timings are reported, never used as flaky pass/fail limits. */
 class OptimizationDeviceBenchmarkTest {
 
-    private fun measure(name: String, action: () -> Unit) {
+    private inline fun measure(name: String, action: () -> Unit) {
         repeat(3) { action() }
         val samples = List(9) {
             val start = System.nanoTime()
@@ -21,6 +32,46 @@ class OptimizationDeviceBenchmarkTest {
         InstrumentationRegistry.getInstrumentation().sendStatus(0, Bundle().apply {
             putString("stream", "\nOPTIMIZATION $name medianMs=${samples[4]} samplesMs=$samples\n")
         })
+    }
+
+    @Test fun initialViewportDecode() = runBlocking(Dispatchers.IO) {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("measureInitialNoteOpen") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        val directory = File(context.cacheDir, "initial-viewport-${UUID.randomUUID()}").also { check(it.mkdirs()) }
+        try {
+            val files = NoteFiles.open(File(directory, "notes"))
+            val manifest = files.create("initial viewport benchmark")
+            val brush = Brush.createWithColorIntArgb(StockBrushes.pressurePen(), 0xff202b33.toInt(), 3f, .03f)
+            val entries = List(960) { i ->
+                val firstScreen = i % 5 == 0
+                val x = 5f + i % 8 * 14f
+                val y = if (firstScreen) 15f + i % 90 else 220f + i % 1260
+                val inputs = MutableStrokeInputBatch()
+                repeat(32) { point ->
+                    inputs.add(InputToolType.STYLUS, x + point, y + point % 7,
+                        point * 4L, pressure = .25f + point % 9 * .07f)
+                }
+                OrderedEdits.Entry(i + 1L, EditorStroke(Stroke(brush, inputs)))
+            }
+            val refs = entries.map { StrokeRef(it.id, it.value.storageId) }
+            NoteRepository(files).save(NoteSnapshot(manifest.copy(strokes = refs, nextId = refs.size + 1L), entries))
+            val position = ViewPosition(zoom = 6f)
+            val expected = refs.filterIndexed { i, _ -> i % 5 == 0 }
+            measure("opening-previous-padded-viewport") {
+                val source = checkNotNull(files.spatial(manifest.info.id))
+                val result = source.load(0f, 1500f, emptySet()) { ref, bytes ->
+                    NoteRepository.decodeStroke(ref.storageId, bytes).bounds
+                    ref
+                }
+                assertEquals(refs, result)
+            }
+            measure("opening-visible-viewport") {
+                val result = NoteRepository(files).loadVisible(manifest.info.id, 1f, position)
+                assertEquals(expected, result.entries.map { StrokeRef(it.id, it.value.storageId) })
+                assertTrue(result.partial)
+            }
+        } finally { directory.deleteRecursively() }
     }
 
     @Test fun storedNoteReadAndManifestTraversal() {

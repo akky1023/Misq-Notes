@@ -18,8 +18,19 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import androidx.core.graphics.createBitmap
 import jp.handwriting.note.editor.EmbeddedImages
+import jp.handwriting.note.editor.ViewPosition
+import jp.handwriting.note.editor.Viewport
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class NoteSnapshot(val manifest: NoteManifest, val entries: List<OrderedEdits.Entry<EditorStroke>>,
     val loadedIds: Set<Long>? = null, val addedSince: Long = Long.MAX_VALUE)
@@ -41,6 +52,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     private val thumbnailRenderer by lazy { InkStrokeRenderer.create() }
     private var recent: LoadedNote? = null
     private var spatialSource: SpatialNoteSource? = null
+    private val opening = Mutex()
     fun list(): List<NoteSummary> = listWithDeleted().notes
     @Synchronized internal fun listWithDeleted() = files.format3.listing()
     @Synchronized fun create(title: String, paper: NotePaper = NotePaper()): NoteManifest {
@@ -125,26 +137,46 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         recent = null
     }
 
-    @Synchronized internal fun loadVisible(id: String, aspect: Float, position: jp.handwriting.note.editor.ViewPosition? = null): LoadedNote {
-        spatialSource = null
-        val source = files.spatial(id) ?: return load(id)
+    internal suspend fun loadVisible(id: String, aspect: Float, position: ViewPosition? = null): LoadedNote = opening.withLock {
+        val source = synchronized(this) {
+            spatialSource = null
+            files.spatial(id)
+        } ?: return@withLock load(id)
         val manifest = source.manifest
         val viewport = position ?: manifest.info.position
         val top = viewport.top
-        val height = (1000f * aspect / viewport.zoom).coerceAtLeast(1000f)
-        val entries = source.load((top - 500f).coerceAtLeast(0f), top + height + 500f, emptySet()) { ref, bytes ->
-            OrderedEdits.Entry(ref.id, decodeStroke(ref.storageId, bytes))
-        }.sortedBy { it.id }
-        spatialSource = source
-        return LoadedNote(manifest, entries, source.recovered, partial = entries.size < manifest.strokes.size, contentBottom = source.bottom)
+        val bottom = top + Viewport.WIDTH * aspect / viewport.zoom
+        val context = currentCoroutineContext()
+        val entries = decodeVisible(source.records(top, bottom, emptySet()) { context.ensureActive() })
+        synchronized(this) { spatialSource = source }
+        LoadedNote(manifest, entries, source.recovered, partial = entries.size < manifest.strokes.size, contentBottom = source.bottom)
     }
-    internal fun loadRegion(id: String, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit = {}): List<OrderedEdits.Entry<EditorStroke>> {
+    internal suspend fun loadRegion(id: String, top: Float, bottom: Float, loaded: Set<Long>): List<OrderedEdits.Entry<EditorStroke>> {
         val source = synchronized(this) { checkNotNull(spatialSource?.takeIf { it.manifest.info.id == id }) }
-        val records = source.load(top, bottom, loaded, checkpoint) { ref, bytes -> ref to bytes }
-        return records.map { (ref, bytes) -> checkpoint(); OrderedEdits.Entry(ref.id, decodeStroke(ref.storageId, bytes)) }.sortedBy { it.id }
+        val context = currentCoroutineContext()
+        return decodeVisible(source.records(top, bottom, loaded) { context.ensureActive() })
     }
-    @Synchronized internal fun regionPending(id: String, top: Float, bottom: Float, loaded: Set<Long>): Boolean =
-        spatialSource?.takeIf { it.manifest.info.id == id }?.pending(top, bottom, loaded) == true
+    internal fun regionPending(id: String, top: Float, bottom: Float, loaded: Set<Long>): Boolean {
+        val source = synchronized(this) { spatialSource?.takeIf { it.manifest.info.id == id } }
+        return source?.pending(top, bottom, loaded) == true
+    }
+
+    private suspend fun decodeVisible(records: List<Pair<StrokeRef, ByteArray>>): List<OrderedEdits.Entry<EditorStroke>> = coroutineScope {
+        if (records.isEmpty()) return@coroutineScope emptyList()
+        // Each worker owns its decoded strokes until the ordered results reach the editor.
+        val batchSize = maxOf(32, (records.size - 1) / VISIBLE_DECODE_WORKERS + 1)
+        records.chunked(batchSize).map { batch ->
+            async(visibleDecodeDispatcher) {
+                batch.map { (ref, bytes) ->
+                    ensureActive()
+                    val stroke = decodeStroke(ref.storageId, bytes)
+                    // The main thread needs the bounds to insert each stroke in the spatial index.
+                    stroke.bounds
+                    OrderedEdits.Entry(ref.id, stroke)
+                }
+            }
+        }.awaitAll().flatten()
+    }
     internal fun loadNextRegion(id: String, top: Float, bottom: Float, loaded: Set<Long>,
         checkpoint: () -> Unit): List<OrderedEdits.Entry<EditorStroke>> {
         val source = synchronized(this) { checkNotNull(spatialSource?.takeIf { it.manifest.info.id == id }) }
@@ -200,6 +232,9 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         }
     }
     companion object {
+        private const val VISIBLE_DECODE_WORKERS = 4
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private val visibleDecodeDispatcher = Dispatchers.Default.limitedParallelism(VISIBLE_DECODE_WORKERS)
         fun encodeStroke(stroke: EditorStroke): ByteArray {
             stroke.image?.let { return it.encode() }
             val ink = stroke.ink
