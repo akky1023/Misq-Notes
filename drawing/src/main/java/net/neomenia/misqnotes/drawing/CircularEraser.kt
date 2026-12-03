@@ -11,6 +11,9 @@ object CircularEraser {
     private const val MAX_CACHED_MESHES = 4
     private const val MAX_OUTLINES = 64
     private const val EDGES_PER_BLOCK = 32
+    private const val MAX_DIAGONAL_COORDINATE = 1e18f
+    private const val SQRT_TWO = 1.4142135623730951
+    private val diagonalAxes = ImmutableAffineTransform(1f, 1f, 0f, -1f, 1f, 0f)
     private data class Outline(val group: Int, val index: Int, val count: Int)
     private data class CachedOutline(val coordinates: FloatArray, val blocks: FloatArray)
     private data class CachedMesh(
@@ -33,7 +36,11 @@ object CircularEraser {
             !ImmutableBox.fromTwoPoints(ImmutableVec(left, top), ImmutableVec(right, bottom))
                 .intersects(mesh, AffineTransform.IDENTITY)) return false
         val radiusSquared = radius * radius
-        cachedOutlines(mesh)?.let { outlines ->
+        val outlines = findCachedOutlines(mesh) ?: run {
+            if (bounded && missesDiagonalBounds(mesh, x0, y0, x1, y1, extent)) return false
+            prepareOutlines(mesh)
+        }
+        if (outlines != null) {
             for ((coordinates, blocks) in outlines) {
                 for (box in blocks.indices step 4) {
                     if (bounded && (blocks[box] > right || blocks[box + 1] > bottom ||
@@ -67,11 +74,31 @@ object CircularEraser {
         return false
     }
 
-    private fun cachedOutlines(mesh: PartitionedMesh): List<CachedOutline>? {
-        synchronized(outlineCache) {
-            val cached = outlineCache.indexOfFirst { it.mesh.get() === mesh }
-            if (cached >= 0) return outlineCache.removeAt(cached).also { outlineCache.add(it) }.outlines
-        }
+    private fun missesDiagonalBounds(mesh: PartitionedMesh, x0: Float, y0: Float, x1: Float, y1: Float, radius: Float): Boolean {
+        val bounds = mesh.computeBoundingBox() ?: return false
+        val scale = maxOf(1f, abs(x0), abs(y0), abs(x1), abs(y1), radius,
+            abs(bounds.xMin), abs(bounds.yMin), abs(bounds.xMax), abs(bounds.yMax))
+        if (!scale.isFinite() || scale > MAX_DIAGONAL_COORDINATE) return false
+        // The integer transform projects onto (x+y, y-x), so a circle projects to
+        // radius * sqrt(2) on each axis. Allow for float rounding inside Ink's transform.
+        val rounding = 32.0 * Math.ulp(scale)
+        if (radius <= rounding) return false
+        val extent = radius * SQRT_TWO + rounding
+        val u0 = x0.toDouble() + y0; val u1 = x1.toDouble() + y1
+        val v0 = y0.toDouble() - x0; val v1 = y1.toDouble() - x1
+        val minimum = ImmutableVec(Math.nextDown((minOf(u0, u1) - extent).toFloat()),
+            Math.nextDown((minOf(v0, v1) - extent).toFloat()))
+        val maximum = ImmutableVec(Math.nextUp((maxOf(u0, u1) + extent).toFloat()),
+            Math.nextUp((maxOf(v0, v1) + extent).toFloat()))
+        return !ImmutableBox.fromTwoPoints(minimum, maximum).intersects(mesh, diagonalAxes)
+    }
+
+    private fun findCachedOutlines(mesh: PartitionedMesh): List<CachedOutline>? = synchronized(outlineCache) {
+        val index = outlineCache.indexOfFirst { it.mesh.get() === mesh }
+        if (index < 0) null else outlineCache.removeAt(index).also { outlineCache.add(it) }.outlines
+    }
+
+    private fun prepareOutlines(mesh: PartitionedMesh): List<CachedOutline>? {
         val outlines = mutableListOf<Outline>()
         var vertices = 0
         for (group in 0 until mesh.getRenderGroupCount()) for (index in 0 until mesh.getOutlineCount(group)) {
