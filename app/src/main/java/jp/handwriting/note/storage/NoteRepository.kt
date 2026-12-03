@@ -38,7 +38,8 @@ import kotlinx.coroutines.sync.withLock
 data class NoteSnapshot(val manifest: NoteManifest, val entries: List<OrderedEdits.Entry<EditorStroke>>,
     val loadedIds: Set<Long>? = null, val addedSince: Long = Long.MAX_VALUE)
 data class LoadedNote(val manifest: NoteManifest, val entries: List<OrderedEdits.Entry<EditorStroke>>, val recovered: Boolean,
-    val partial: Boolean = false, val contentBottom: Float = 0f, val immutableRevisionId: String? = null)
+    val partial: Boolean = false, val contentBottom: Float = 0f, val immutableRevisionId: String? = null,
+    internal val strokeContentId: String? = null)
 
 class NoteRepository internal constructor(private val files: NoteFiles,
     private val persist: (() -> Unit) -> Unit = { it() }) {
@@ -57,7 +58,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     private var recent: LoadedNote? = null
     private var spatialSource: SpatialNoteSource? = null
     private val opening = Mutex()
-    private data class ViewportKey(val revisionId: String, val position: ViewPosition, val bottom: Float)
+    private data class ViewportKey(val noteId: String, val strokeContentId: String, val position: ViewPosition, val bottom: Float)
     private data class DecodedViewport(val key: ViewportKey, val entries: List<OrderedEdits.Entry<EditorStroke>>)
     private var lastDecodedViewport: DecodedViewport? = null
     fun list(): List<NoteSummary> = listWithDeleted().notes
@@ -173,18 +174,25 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         val viewport = position ?: manifest.info.position
         val top = viewport.top
         val bottom = top + Viewport.WIDTH * aspect / viewport.zoom
-        val key = ViewportKey(source.revisionId, viewport, bottom)
-        val cached = lastDecodedViewport?.takeIf { it.key == key }
+        val key = ViewportKey(id, source.strokeContentId, viewport, bottom)
+        val previous = lastDecodedViewport?.takeIf { it.key == key }
         lastDecodedViewport = null
         val context = currentCoroutineContext()
         // Even a cache hit must verify the current on-disk pack and each requested body.
         val records = source.records(top, bottom, emptySet()) { context.ensureActive() }
+        val cached = previous?.takeIf { decoded ->
+            decoded.entries.size == records.size && records.indices.all { index ->
+                val ref = records[index].first
+                val entry = decoded.entries[index]
+                ref.id == entry.id && ref.storageId == entry.value.storageId
+            }
+        }
         val entries = cached?.entries ?: decodeVisible(records)
         context.ensureActive()
         if (cached != null || canRetainViewport(entries)) lastDecodedViewport = cached ?: DecodedViewport(key, entries)
         synchronized(this) { spatialSource = source }
         LoadedNote(manifest, entries, source.recovered, partial = entries.size < manifest.strokes.size,
-            contentBottom = source.bottom, immutableRevisionId = source.revisionId)
+            contentBottom = source.bottom, immutableRevisionId = source.revisionId, strokeContentId = source.strokeContentId)
     }
 
     private fun canRetainViewport(entries: List<OrderedEdits.Entry<EditorStroke>>): Boolean {

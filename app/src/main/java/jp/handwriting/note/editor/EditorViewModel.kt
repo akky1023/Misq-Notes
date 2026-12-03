@@ -212,7 +212,7 @@ class EditorViewModel : ViewModel() {
     var onCanvasChange: (() -> Unit)? = null
     internal var detachedStrokeTiles: StrokeTileCache.CompletedTiles? = null
     internal var captureClosedStrokeTiles: ((String, String) -> StrokeTileCache.ClosedTiles?)? = null
-    internal var openStrokeRevision: String? = null
+    internal var openStrokeContentId: String? = null
         private set
     private var openEditsRevision = -1L
     private var closedStrokeTiles: StrokeTileCache.ClosedTiles? = null
@@ -230,7 +230,7 @@ class EditorViewModel : ViewModel() {
     private fun cacheClosedStrokeTiles() {
         takeClosedStrokeTiles()
         val id = mutableWorkspace.value.current?.id ?: return
-        val revision = openStrokeRevision ?: return
+        val revision = openStrokeContentId ?: return
         if (edits.revision != openEditsRevision || mutableWorkspace.value.recovered) return
         val tiles = captureClosedStrokeTiles?.invoke(id, revision) ?: return
         closedStrokeTiles = tiles
@@ -711,7 +711,7 @@ class EditorViewModel : ViewModel() {
         mutableUi.value = EditorUi(color = penColor, size = penSize)
         refreshBrushes()
         edits.restore(note.entries, note.manifest.nextId)
-        openStrokeRevision = note.immutableRevisionId
+        openStrokeContentId = note.strokeContentId
         openEditsRevision = edits.revision
         lastRevision = edits.revision
         mutableWorkspace.value = mutableWorkspace.value.copy(current = note.manifest.info, working = false, error = null, recovered = note.recovered)
@@ -748,7 +748,7 @@ class EditorViewModel : ViewModel() {
                     notebookStorage?.keepOpen(null)
                 }
                 cacheClosedStrokeTiles()
-                openStrokeRevision = null
+                openStrokeContentId = null
                 restoring = true
                 mutableWorkspace.value = mutableWorkspace.value.copy(current = null, recovered = false)
                 regionJob?.cancel()

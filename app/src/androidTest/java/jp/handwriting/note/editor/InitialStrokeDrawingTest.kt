@@ -248,14 +248,17 @@ class InitialStrokeDrawingTest {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("measureDiskOpening") == "true")
         val trials = (args.getString("trials") ?: "3").toInt().also { require(it in 1..10) }
+        val rename = args.getString("renameBeforeDiskOpening") == "true"
+        val expectDiskHit = !rename || args.getString("expectDiskHitAfterRename")?.toBooleanStrict() != false
         withDenseNote { directory, id ->
             val cache = directory.resolve("tile-cache").also { check(it.mkdir()) }
             runInitialOpen(directory, id, prepare = true, measureTiles = true, closeAfterFrame = true, diskDirectory = cache)
+            if (rename) NoteRepository(NoteFiles.open(directory.resolve("notes"))).rename(id, "Renamed after capturing tiles")
             repeat(trials) { trial ->
                 for (useDisk in listOf(trial % 2 != 0, trial % 2 == 0)) {
                     val result = runInitialOpen(directory, id, prepare = true, measureTiles = true,
                         diskDirectory = cache, readDisk = useDisk, expectedPreparation = if (useDisk) null else true)
-                    assertEquals(useDisk, result.diskTileHit)
+                    assertEquals(useDisk && expectDiskHit, result.diskTileHit)
                     ins.sendStatus(0, Bundle().apply { putString("stream", "\nPERF dense-disk-open disk=$useDisk trial=$trial " +
                         "readyUs=${result.ready / 1000} firstFrameUs=${result.firstFrame / 1000} tileFrameUs=${result.tileFrame / 1000}\n") })
                 }

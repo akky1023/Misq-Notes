@@ -308,7 +308,7 @@ class InkCanvasView(
         initialInkJob = scope.launch {
             try {
                 val disk = model.closedTileDisk
-                val revision = model.openStrokeRevision
+                val revision = model.openStrokeContentId
                 if (!initialInkDiskTried && disk != null && revision != null && !model.workspace.value.recovered) {
                     initialInkDiskTried = true
                     val resolution = tileCache.resolutionFor(viewport.position, viewport.width, viewport.height)
@@ -371,7 +371,7 @@ class InkCanvasView(
             } else null
             val noteId = model.workspace.value.current?.id
             val restored = noteId != null && cacheOwner && model.selectionBounds == null && tileCache.restoreAfterReopen(
-                model.takeClosedStrokeTiles(), noteId, model.openStrokeRevision, model.viewport.position, width, height, visible)
+                model.takeClosedStrokeTiles(), noteId, model.openStrokeContentId, model.viewport.position, width, height, visible)
             val initial = prepareInitialFrame(noteId, visible, useTileCache && canvas.isHardwareAccelerated && detachedTiles == null && !restored)
             fun drawStroke(target: Canvas, entry: EditorStroke, selected: Boolean) {
                 target.save()
@@ -390,7 +390,7 @@ class InkCanvasView(
             val pictures = initial?.pictures
             val diskRestored = initial?.closedTiles?.let { cached ->
                 initial.closedTiles = null
-                tileCache.restoreAfterReopen(cached, noteId, model.openStrokeRevision, model.viewport.position, width, height, visible)
+                tileCache.restoreAfterReopen(cached, noteId, model.openStrokeContentId, model.viewport.position, width, height, visible)
             } == true
             if (diskRestored) restoredInitialDiskTiles = true
             if (initialInkPreparing && pictures == null && !diskRestored) {

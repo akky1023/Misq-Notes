@@ -109,8 +109,8 @@ class Format3IntegrationTest {
             }
         }
     }
-    @Test fun reopeningReusesDecodedInkOnlyForTheVerifiedRevisionAndViewport() = runBlocking {
-        fixture(secondStrokeY = 350f) { _, storage, manifest, _ ->
+    @Test fun reopeningReusesDecodedInkOnlyForTheVerifiedContentAndViewport() = runBlocking {
+        fixture(secondStrokeY = 350f) { _, storage, manifest, strokes ->
             val files = storage.noteFiles()
             val repository = NoteRepository(files)
             val id = manifest.info.id
@@ -127,10 +127,24 @@ class Format3IntegrationTest {
 
             repository.rename(id, "changed revision")
             val renamed = repository.loadVisible(id, 1f, shifted)
-            assertNotSame(moved.entries.single().value, renamed.entries.single().value)
+            assertSame(moved.entries.single().value, renamed.entries.single().value)
             assertNotEquals(moved.immutableRevisionId, renamed.immutableRevisionId)
+            assertEquals("changed revision", renamed.manifest.info.title)
 
             val store = files.format3.store
+            store.installEdit { store.saveThumbnail(checkNotNull(store.current(id)), byteArrayOf(1)) }
+            val previewed = repository.loadVisible(id, 1f, shifted)
+            assertSame(renamed.entries.single().value, previewed.entries.single().value)
+            assertNotEquals(renamed.immutableRevisionId, previewed.immutableRevisionId)
+
+            val changed = OrderedEdits.Entry(1L, strokes.first().value.translated(1f, 0f))
+            val ref = StrokeRef(changed.id, changed.value.storageId)
+            repository.save(NoteSnapshot(NoteManifest(previewed.manifest.info, listOf(ref), manifest.nextId),
+                listOf(changed), loadedIds = setOf(changed.id)))
+            val edited = repository.loadVisible(id, 1f, shifted)
+            assertNotSame(previewed.entries.single().value, edited.entries.single().value)
+            assertEquals(ref, edited.entries.single().let { StrokeRef(it.id, it.value.storageId) })
+
             val root = checkNotNull(store.current(id))
             val pack = store.find(root, setOf(1L)).getValue(1L).body.objectId
             java.io.RandomAccessFile(File(store.directory, "objects/$pack"), "rw").use { file ->
