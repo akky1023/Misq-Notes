@@ -21,6 +21,7 @@ import java.security.DigestInputStream
 import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.floor
 
 /** One replaceable frame of derived pixels in this app's cache directory. */
 internal class ClosedStrokeTileDisk(private val directory: File) {
@@ -87,7 +88,27 @@ internal class ClosedStrokeTileDisk(private val directory: File) {
     }
 
     suspend fun read(noteId: String, revision: String, position: ViewPosition, width: Int, height: Int,
-        resolution: Float, strokes: List<StrokeTileCache.StrokeIdentity>): StrokeTileCache.ClosedTiles? = withContext(Dispatchers.IO) {
+        resolution: Float, strokes: List<StrokeTileCache.StrokeIdentity>): StrokeTileCache.ClosedTiles? =
+        readFrame(noteId, revision, position, strokes, restrictTilesToViewport = false) { storedWidth, storedHeight, storedResolution ->
+            storedWidth == width && storedHeight == height && storedResolution == resolution
+        }
+
+    suspend fun readPreview(noteId: String, revision: String, position: ViewPosition, verifiedBottom: Float,
+        strokes: List<StrokeTileCache.StrokeIdentity>): StrokeTileCache.ClosedTiles? =
+        readFrame(noteId, revision, position, strokes, restrictTilesToViewport = true) { width, height, resolution ->
+            if (width !in 1..MAX_PREVIEW_DIMENSION || height !in 1..MAX_PREVIEW_DIMENSION || !verifiedBottom.isFinite()) {
+                false
+            } else {
+                val scale = width / Viewport.WIDTH * position.zoom
+                val requiredBottom = position.top + height / scale
+                requiredBottom.isFinite() && requiredBottom <= verifiedBottom &&
+                    resolution == StrokeTileCache.previewResolutionFor(position, width, height)
+            }
+        }
+
+    private suspend fun readFrame(noteId: String, revision: String, position: ViewPosition,
+        strokes: List<StrokeTileCache.StrokeIdentity>, restrictTilesToViewport: Boolean,
+        acceptsDimensions: (Int, Int, Float) -> Boolean): StrokeTileCache.ClosedTiles? = withContext(Dispatchers.IO) {
         if (strokes.size !in 1..MAX_STROKES || file.length() !in PIXEL_BYTES.toLong()..MAX_FILE_BYTES) return@withContext null
         val bitmaps = mutableListOf<Bitmap>()
         var valid = false
@@ -97,9 +118,19 @@ internal class ClosedStrokeTileDisk(private val directory: File) {
                 val input = DataInputStream(checked)
                 if (input.readInt() != VERSION || input.readInt() != BuildConfig.VERSION_CODE || input.readUTF() != Build.FINGERPRINT ||
                     input.readIdentifier() != noteId || input.readIdentifier() != revision || input.readFloat() != position.zoom ||
-                    input.readFloat() != position.left || input.readFloat() != position.top || input.readInt() != width ||
-                    input.readInt() != height) return@withContext null
-                if (input.readFloat() != resolution || input.readInt() != strokes.size) return@withContext null
+                    input.readFloat() != position.left || input.readFloat() != position.top) return@withContext null
+                val width = input.readInt()
+                val height = input.readInt()
+                val resolution = input.readFloat()
+                if (!acceptsDimensions(width, height, resolution) || input.readInt() != strokes.size) return@withContext null
+                val viewportTiles = if (restrictTilesToViewport) {
+                    val scale = width / Viewport.WIDTH * position.zoom
+                    val cell = StrokeTileCache.SIZE / resolution
+                    val lastX = floor((position.left + width / scale) / cell).toInt()
+                    val lastY = floor((position.top + height / scale) / cell).toInt()
+                    if (lastX == Int.MAX_VALUE || lastY == Int.MAX_VALUE) return@withContext null
+                    (floor(position.left / cell).toInt()..lastX) to (floor(position.top / cell).toInt()..lastY)
+                } else null
                 for (stroke in strokes) {
                     if (input.readLong() != stroke.id || input.readIdentifier() != stroke.storageId) return@withContext null
                 }
@@ -112,6 +143,7 @@ internal class ClosedStrokeTileDisk(private val directory: File) {
                     val x = input.readInt(); val y = input.readInt()
                     val size = input.readInt()
                     if (!keys.add(x to y) || size !in 1..strokes.size) return@withContext null
+                    if (viewportTiles != null && (x !in viewportTiles.first || y !in viewportTiles.second)) return@withContext null
                     var previous = -1
                     val ids = List(size) {
                         val at = input.readInt()
@@ -156,6 +188,7 @@ internal class ClosedStrokeTileDisk(private val directory: File) {
         // Increment when the renderer, bitmap composition or cache format changes.
         const val VERSION = 3
         const val MAX_STROKES = StrokeTileCache.MAX_REOPEN_STROKES
+        const val MAX_PREVIEW_DIMENSION = 32_768
         const val TILE_SIZE = StrokeTileCache.SIZE + 2 * StrokeTileCache.PAD
         const val PIXEL_BYTES = TILE_SIZE * TILE_SIZE * 4
         const val MAX_FILE_BYTES = 20L * 1024 * 1024

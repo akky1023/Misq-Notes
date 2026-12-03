@@ -32,6 +32,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -164,7 +165,16 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         recent = null
     }
 
-    internal suspend fun loadVisible(id: String, aspect: Float, position: ViewPosition? = null): LoadedNote = opening.withLock {
+    internal suspend fun loadVisible(id: String, aspect: Float, position: ViewPosition? = null): LoadedNote =
+        loadVisible(id, aspect, position, null, null)
+
+    internal suspend fun loadVisible(
+        id: String,
+        aspect: Float,
+        position: ViewPosition?,
+        viewportSize: Pair<Float, Float>?,
+        onVerified: (suspend (NoteInfo, ViewPosition, Float, List<ImmutableNoteStore.VerifiedStroke>) -> Unit)?,
+    ): LoadedNote = opening.withLock {
         val previous = decodedViewports.remove(id)
         val source = synchronized(this) {
             spatialSource = null
@@ -173,12 +183,22 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         val manifest = source.manifest
         val viewport = position ?: manifest.info.position
         val top = viewport.top
-        val bottom = top + Viewport.WIDTH * aspect / viewport.zoom
+        val bottom = if (viewportSize == null) top + Viewport.WIDTH * aspect / viewport.zoom
+            else top + viewportSize.second / (viewportSize.first / Viewport.WIDTH * viewport.zoom)
         val context = currentCoroutineContext()
         // Even a cache hit must verify the current on-disk pack and each requested body.
         val records = source.records(top, bottom, emptySet()) { context.ensureActive() }
-        val entries = if (previous == null) decodeVisible(records, openingViewport = true)
-            else reuseDecodedViewport(records, previous)
+        val entries = if (previous == null) coroutineScope {
+            val preview = if (onVerified != null && !source.recovered && records.any(::isDenseInk)) {
+                launch { onVerified(manifest.info, viewport, bottom, records) }
+            } else null
+            try {
+                decodeVisible(records, openingViewport = true)
+            } finally {
+                // A late cache read should not delay the editable frame.
+                preview?.cancel()
+            }
+        } else reuseDecodedViewport(records, previous)
         context.ensureActive()
         retainDecodedViewport(id, entries)
         synchronized(this) { spatialSource = source }
@@ -256,8 +276,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
             stroke.bounds
             return OrderedEdits.Entry(ref.id, stroke)
         }
-        val dense = records.any { (_, bytes) -> bytes.size >= DENSE_INK_BYTES &&
-            java.nio.ByteBuffer.wrap(bytes).int == INK_HEADER }
+        val dense = records.any(::isDenseInk)
         // Keep the wider worker pool for expensive foreground opens. Prefetch
         // keeps its smaller batches so it competes less with pen input.
         val workers = if (openingViewport && dense) openingDecodeWorkers else VISIBLE_DECODE_WORKERS
@@ -392,6 +411,9 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         private val openingDecodeWorkers = if (Runtime.getRuntime().availableProcessors() >= 8) 6 else VISIBLE_DECODE_WORKERS
         @OptIn(ExperimentalCoroutinesApi::class)
         private val visibleDecodeDispatcher = Dispatchers.Default.limitedParallelism(openingDecodeWorkers)
+        private fun isDenseInk(record: ImmutableNoteStore.VerifiedStroke): Boolean =
+            record.bytes.size >= DENSE_INK_BYTES && java.nio.ByteBuffer.wrap(record.bytes).int == INK_HEADER
+
         fun encodeStroke(stroke: EditorStroke): ByteArray {
             stroke.image?.let { return it.encode() }
             val ink = stroke.ink

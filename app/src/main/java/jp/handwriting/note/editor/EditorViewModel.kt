@@ -102,6 +102,9 @@ class EditorViewModel : ViewModel() {
     val ui = mutableUi.asStateFlow()
     private val mutableWorkspace = MutableStateFlow(WorkspaceUi(working = true, initializing = true))
     val workspace = mutableWorkspace.asStateFlow()
+    private val mutableOpeningNotePreview = MutableStateFlow<OpeningNotePreview?>(null)
+    internal val openingNotePreview = mutableOpeningNotePreview.asStateFlow()
+    internal var openingDiskTiles: StrokeTileCache.ClosedTiles? = null
     private val mutablePalette = MutableStateFlow(PaletteUi())
     internal val palette = mutablePalette.asStateFlow()
     private var paletteSaves: SaveQueue<SavedPalettes>? = null
@@ -165,7 +168,7 @@ class EditorViewModel : ViewModel() {
     private var regionTop = Float.NaN
     private var regionBottom = Float.NaN
     private var hydratingAll = false
-    private var initialAspect = 2f
+    private var initialViewportSize = 1f to 2f
     private var saves: SaveQueue<PendingSave>? = null
     private var previewSaves: SaveQueue<String>? = null
     private var viewPositions: NoteViewPositions? = null
@@ -188,7 +191,9 @@ class EditorViewModel : ViewModel() {
     private var mergeToken = 0L
     private var mergeCache: File? = null
     internal fun configureStorage(context: android.content.Context, directory: File = context.filesDir, cache: File = context.cacheDir) {
-        initialAspect = context.resources.displayMetrics.let { it.heightPixels.toFloat() / it.widthPixels.coerceAtLeast(1) }
+        initialViewportSize = context.resources.displayMetrics.let {
+            it.widthPixels.coerceAtLeast(1).toFloat() to it.heightPixels.coerceAtLeast(1).toFloat()
+        }
         mergeCache = File(cache, "merge-reviews")
         closedTileDisk = ClosedStrokeTileDisk(cache)
         if (notebookStorage == null) {
@@ -688,21 +693,36 @@ class EditorViewModel : ViewModel() {
     }
     fun openNote(id: String) {
         if (mutableWorkspace.value.working || repository == null) return
+        openingDiskTiles = null
         if (initialGeometry.noteId != id) initialGeometry = InitialGeometry(id, emptyMap())
         stopBackgroundLoading(); regionJob?.cancel()
         beginWork(R.string.loading_note)
-        val aspect = if (viewport.width > 1f) viewport.height / viewport.width else initialAspect
+        val viewportSize = if (viewport.width > 1f) viewport.width to viewport.height else initialViewportSize
+        val aspect = viewportSize.second / viewportSize.first
+        val disk = closedTileDisk
         viewModelScope.launch {
             try {
                 val (loaded, position) = withContext(Dispatchers.IO) {
                     val position = viewPositions?.read(id)
                     notebookStorage?.keepOpen(id)
-                    repository!!.loadVisible(id, aspect, position) to position
+                    val loaded = repository!!.loadVisible(id, aspect, position, viewportSize, if (disk == null) null else {
+                        info, viewport, bottom, records ->
+                        val key = StrokeTileCache.verifiedContentId(records)
+                        if (key != null) {
+                            val identities = records.map { StrokeTileCache.StrokeIdentity(it.ref.id, it.ref.storageId) }
+                            val frame = disk.readPreview(id, key, viewport, bottom, identities)
+                            if (frame != null) mutableOpeningNotePreview.value = OpeningNotePreview(info.paper, frame)
+                        }
+                    })
+                    loaded to position
                 }
+                openingDiskTiles = mutableOpeningNotePreview.value?.frame
                 workMessage(R.string.operation_preparing_note)
                 enter(loaded, position)
             }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (e: Exception) { fail(e) }
+            finally { mutableOpeningNotePreview.value = null }
         }
     }
     private fun enter(note: LoadedNote, position: ViewPosition? = null) {
@@ -740,6 +760,7 @@ class EditorViewModel : ViewModel() {
     }
     fun closeNote() {
         if (mutableWorkspace.value.working) return
+        openingDiskTiles = null
         detachedStrokeTiles = null
         saveViewportPosition()
         closing = true
@@ -823,6 +844,7 @@ class EditorViewModel : ViewModel() {
     }
     fun retry() {
         if (mutableWorkspace.value.current != null) retrySave()
+        else if (mutableWorkspace.value.working) return
         else if (repository == null) storageDirectory?.let(::start)
         else {
             beginWork()

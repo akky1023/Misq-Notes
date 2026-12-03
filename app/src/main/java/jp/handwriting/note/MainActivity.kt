@@ -61,13 +61,15 @@ open class MainActivity : ComponentActivity(), InputManager.InputDeviceListener 
         setContent {
             val workspace by model.workspace.collectAsStateWithLifecycle()
             val library by model.library.collectAsStateWithLifecycle()
+            val openingPreview by model.openingNotePreview.collectAsStateWithLifecycle()
             ReportDrawnWhen { !workspace.working }
             DisposableEffect(workspace.current != null, library.value.suppressPenGestures) {
                 if (workspace.current == null) resetPenNavigation()
                 updatePenGestureExclusion()
                 onDispose { window.decorView.systemGestureExclusionRects = emptyList() }
             }
-            DisposableEffect(workspace.current != null) {
+            val editorBars = workspace.current != null || (workspace.working && openingPreview != null)
+            DisposableEffect(editorBars) {
                 updateStatusBar()
                 onDispose { WindowCompat.getInsetsController(window, window.decorView).show(WindowInsetsCompat.Type.statusBars()) }
             }
@@ -109,7 +111,9 @@ open class MainActivity : ComponentActivity(), InputManager.InputDeviceListener 
     private fun updateStatusBar() {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        if (model.workspace.value.current != null) controller.hide(WindowInsetsCompat.Type.statusBars())
+        val workspace = model.workspace.value
+        if (workspace.current != null || (workspace.working && model.openingNotePreview.value != null))
+            controller.hide(WindowInsetsCompat.Type.statusBars())
         else controller.show(WindowInsetsCompat.Type.statusBars())
     }
     private fun trackPenNavigation(event: MotionEvent) {

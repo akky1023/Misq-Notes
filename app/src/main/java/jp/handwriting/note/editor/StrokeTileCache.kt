@@ -11,6 +11,7 @@ import androidx.core.graphics.withSave
 import androidx.core.graphics.createBitmap
 import kotlinx.coroutines.*
 import jp.handwriting.note.storage.ContentHash
+import jp.handwriting.note.storage.ImmutableNoteStore
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import kotlin.math.floor
@@ -19,7 +20,7 @@ import kotlin.math.floor
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class StrokeTileCache(
     private val invalidate: () -> Unit,
-    private val maxBytes: Long = minOf(80L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 3),
+    private val maxBytes: Long = defaultMaxBytes(),
 ) {
     init { require(maxBytes >= 8L * 1024 * 1024) }
     companion object {
@@ -28,19 +29,56 @@ internal class StrokeTileCache(
         internal const val MAX_REOPEN_STROKES = 4096
 
         /** Only strokes restored from verified bodies may identify saved pixels. */
-        internal fun visibleContentId(entries: List<Pair<Long, EditorStroke>>): String? {
+        internal fun visibleContentId(entries: List<Pair<Long, EditorStroke>>): String? =
+            contentId(entries, { it.first }, { it.second.storageId }, { it.second.verifiedBodyHash })
+
+        internal fun verifiedContentId(records: List<ImmutableNoteStore.VerifiedStroke>): String? =
+            contentId(records, { it.ref.id }, { it.ref.storageId }, { it.bodyHash })
+
+        private inline fun <T> contentId(entries: List<T>, id: (T) -> Long, storageId: (T) -> String, hash: (T) -> String?): String? {
             if (entries.size !in 1..MAX_REOPEN_STROKES) return null
             val digest = MessageDigest.getInstance("SHA-256")
             val idBytes = ByteBuffer.allocate(Long.SIZE_BYTES)
-            for ((id, stroke) in entries) {
-                val hash = stroke.verifiedBodyHash ?: return null
+            var previousId = 0L
+            for (entry in entries) {
+                val strokeId = id(entry)
+                val storedId = storageId(entry)
+                val bodyHash = hash(entry) ?: return null
+                if (strokeId <= previousId || storedId.length != 36 || bodyHash.length != 64) return null
+                previousId = strokeId
                 // The verified storage ID and body SHA are fixed-length ASCII fields.
-                idBytes.putLong(0, id)
+                idBytes.putLong(0, strokeId)
                 digest.update(idBytes.array())
-                digest.update(stroke.storageId.toByteArray(Charsets.US_ASCII))
-                digest.update(hash.toByteArray(Charsets.US_ASCII))
+                digest.update(storedId.toByteArray(Charsets.US_ASCII))
+                digest.update(bodyHash.toByteArray(Charsets.US_ASCII))
             }
             return ContentHash.hex(digest.digest())
+        }
+
+        private fun defaultMaxBytes(): Long = minOf(80L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 3)
+
+        internal fun previewResolutionFor(position: ViewPosition, width: Int, height: Int): Float =
+            resolutionFor(position, width, height, defaultMaxBytes())
+
+        private fun resolutionFor(position: ViewPosition, width: Int, height: Int, maxBytes: Long): Float {
+            val scale = width / Viewport.WIDTH * position.zoom
+            fun estimate(factor: Double) = (width * factor + 2 * SIZE) * (height * factor + 2 * SIZE) * 4
+            if (estimate(1.0) <= maxBytes * .75) return scale
+            var low = 0.0; var high = 1.0
+            repeat(20) {
+                val middle = (low + high) / 2
+                if (estimate(middle) <= maxBytes * .75) low = middle else high = middle
+            }
+            return scale * low.toFloat()
+        }
+
+        private inline fun Canvas.drawClippedTile(bitmap: Bitmap, left: Float, top: Float, right: Float, bottom: Float,
+            border: Float, paint: Paint, drawOver: Canvas.() -> Unit = {}) {
+            withSave {
+                clipRect(left, top, right, bottom)
+                drawBitmap(bitmap, null, RectF(left - border, top - border, right + border, bottom + border), paint)
+                drawOver()
+            }
         }
     }
     private data class Key(val x: Int, val y: Int)
@@ -52,7 +90,23 @@ internal class StrokeTileCache(
     internal class ClosedTiles(
         val noteId: String, val revision: String, val position: ViewPosition, val width: Int, val height: Int,
         val resolution: Float, val strokes: List<StrokeIdentity>, val tiles: List<ClosedTile>,
-    )
+    ) {
+        private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+        /** Draw only the saved ink. The caller owns the paper and the viewport dimension check. */
+        fun draw(canvas: Canvas) {
+            val scale = width / Viewport.WIDTH * position.zoom
+            val cell = SIZE / resolution
+            val border = PAD * scale / resolution
+            for (tile in tiles) {
+                val left = (tile.x * cell - position.left) * scale
+                val top = (tile.y * cell - position.top) * scale
+                val right = ((tile.x + 1) * cell - position.left) * scale
+                val bottom = ((tile.y + 1) * cell - position.top) * scale
+                canvas.drawClippedTile(tile.bitmap, left, top, right, bottom, border, paint)
+            }
+        }
+    }
     internal sealed interface CompletedTiles
     private class StoredTiles(
         val noteId: String, val resolution: Float, val bytes: Long,
@@ -223,9 +277,7 @@ internal class StrokeTileCache(
             val overlayFrom = appendFrom?.takeIf { resolution == scale }
             if (tile != null && (unchanged || overlayFrom != null)) {
                 val border = PAD * scale / resolution
-                canvas.withSave {
-                    clipRect(left, top, right, bottom)
-                    drawBitmap(tile.bitmap, null, RectF(left-border, top-border, right+border, bottom+border), paint)
+                canvas.drawClippedTile(tile.bitmap, left, top, right, bottom, border, paint) {
                     if (overlayFrom != null) {
                         for (i in overlayFrom until items.size) {
                             val item = items[i]
@@ -243,14 +295,8 @@ internal class StrokeTileCache(
         if (fallbackTiles != 0) canvas.withSave { clipPath(missing); fallback(this) }
     }
 
-    fun resolutionFor(position: ViewPosition, width: Int, height: Int): Float {
-        val scale = width / Viewport.WIDTH * position.zoom
-        fun estimate(factor: Double) = (width*factor+2*SIZE)*(height*factor+2*SIZE)*4
-        if (estimate(1.0) <= maxBytes * .75) return scale
-        var low = 0.0; var high = 1.0
-        repeat(20) { val middle=(low+high)/2; if (estimate(middle)<=maxBytes*.75) low=middle else high=middle }
-        return scale * low.toFloat()
-    }
+    fun resolutionFor(position: ViewPosition, width: Int, height: Int): Float =
+        resolutionFor(position, width, height, maxBytes)
 
     private fun remove(key: Key) { tiles.remove(key)?.let { bytes -= it.bitmap.allocationByteCount } }
 

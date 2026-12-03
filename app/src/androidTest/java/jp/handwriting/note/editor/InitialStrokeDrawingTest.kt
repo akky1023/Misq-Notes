@@ -334,6 +334,7 @@ class InitialStrokeDrawingTest {
         assumeTrue(args.getString("measureDiskOpening") == "true")
         val trials = (args.getString("trials") ?: "3").toInt().also { require(it in 1..10) }
         val rename = args.getString("renameBeforeDiskOpening") == "true"
+        val measureOpeningPreview = args.getString("measureOpeningPreview") == "true"
         val edit = args.getString("editBeforeDiskOpening")
         require(edit == null || edit == "visible" || edit == "distant")
         val expectDiskHit = args.getString("expectDiskHitAfterEdit")?.toBooleanStrict()
@@ -354,14 +355,25 @@ class InitialStrokeDrawingTest {
                         listOf(OrderedEdits.Entry(ref.id, ink)), loadedIds = setOf(ref.id)))
                 }
             }
+            var earlyFrames = 0
             repeat(trials) { trial ->
                 for (useDisk in listOf(trial % 2 != 0, trial % 2 == 0)) {
                     val result = runInitialOpen(directory, id, prepare = true, measureTiles = true,
-                        diskDirectory = cache, readDisk = useDisk, expectedPreparation = if (useDisk) null else true)
+                        diskDirectory = cache, readDisk = useDisk, expectedPreparation = if (useDisk) null else true,
+                        measureOpeningPreview = measureOpeningPreview)
                     assertEquals(useDisk && expectDiskHit, result.diskTileHit)
+                    if (measureOpeningPreview) {
+                        val expectPreview = useDisk && expectDiskHit
+                        if (!expectPreview) assertEquals("An unverified frame must never be presented", 0L, result.previewFrame)
+                        if (result.previewFrame in 1 until result.ready) earlyFrames++
+                    }
                     ins.sendStatus(0, Bundle().apply { putString("stream", "\nPERF dense-disk-open disk=$useDisk trial=$trial " +
-                        "readyUs=${result.ready / 1000} firstFrameUs=${result.firstFrame / 1000} tileFrameUs=${result.tileFrame / 1000}\n") })
+                        "readyUs=${result.ready / 1000} firstFrameUs=${result.firstFrame / 1000} " +
+                        "tileFrameUs=${result.tileFrame / 1000} previewFrameUs=${result.previewFrame / 1000}\n") })
                 }
+            }
+            if (measureOpeningPreview && expectDiskHit) {
+                assertTrue("At least one trial must present a verified frame before the editor is ready", earlyFrames > 0)
             }
         }
     }
@@ -415,6 +427,7 @@ class InitialStrokeDrawingTest {
         val reusedGeometry: Int,
         val prepared: Boolean,
         val diskTileHit: Boolean,
+        val previewFrame: Long,
     )
 
     private fun runInitialOpen(
@@ -431,6 +444,7 @@ class InitialStrokeDrawingTest {
         diskDirectory: File? = null,
         readDisk: Boolean = true,
         useInitialPrefix: Boolean = true,
+        measureOpeningPreview: Boolean = false,
     ): OpenResult {
         val store = sharedStore ?: ViewModelStore()
         try {
@@ -451,6 +465,7 @@ class InitialStrokeDrawingTest {
             var reusedGeometry = 0
             var pendingObserved = false
             var diskTileHit = false
+            var previewLatency = 0L
             ActivityScenario.launch(PerformanceActivity::class.java).use { scenario ->
                 lateinit var view: InkCanvasView
                 if (sharedStore != null || diskDirectory != null) {
@@ -485,6 +500,21 @@ class InitialStrokeDrawingTest {
                         }
                     }
                     handler.post(timer)
+                    if (measureOpeningPreview) activity.lifecycleScope.launch {
+                        val preview = checkNotNull(model.openingNotePreview.first { it != null })
+                        if (!model.workspace.value.working || model.workspace.value.current != null) return@launch
+                        assertTrue(model.edits.snapshot().isEmpty())
+                        var previewDrawn = false
+                        val previewView = object : View(activity) {
+                            override fun onDraw(canvas: Canvas) {
+                                previewDrawn = preview.draw(canvas, width, height)
+                            }
+                        }
+                        activity.setContentView(previewView)
+                        previewView.viewTreeObserver.registerFrameCommitCallback {
+                            if (previewDrawn) previewLatency = SystemClock.elapsedRealtimeNanos() - started
+                        }
+                    }
                     activity.lifecycleScope.launch {
                         model.workspace.first { it.current?.id == id && !it.working }
                         ready = SystemClock.elapsedRealtimeNanos() - started
@@ -538,7 +568,7 @@ class InitialStrokeDrawingTest {
             }
             val samples = heartbeat.sorted()
             return OpenResult(ready, firstInk, latency, samples[(samples.lastIndex * .95).toInt()], samples.last(),
-                tileLatency, reusedGeometry, pendingObserved, diskTileHit)
+                tileLatency, reusedGeometry, pendingObserved, diskTileHit, previewLatency)
         } finally { if (sharedStore == null) ins.runOnMainSync { store.clear() } }
     }
 

@@ -379,8 +379,15 @@ class InkCanvasView(
             val closed = if (noteId != null && cacheOwner && model.selectionBounds == null && !model.workspace.value.recovered) {
                 model.takeClosedStrokeTiles()
             } else null
-            val restored = closed != null && tileCache.restoreAfterReopen(
-                closed, noteId, StrokeTileCache.visibleContentId(visible), model.viewport.position, width, height, visible)
+            val openingTiles = if (noteId != null && cacheOwner && !model.workspace.value.recovered) {
+                model.openingDiskTiles.also { model.openingDiskTiles = null }
+            } else null
+            val revision = if (closed != null || openingTiles != null) StrokeTileCache.visibleContentId(visible) else null
+            val openingRestored = openingTiles != null && model.selectionBounds == null && tileCache.restoreAfterReopen(
+                openingTiles, noteId, revision, model.viewport.position, width, height, visible)
+            if (openingRestored) restoredInitialDiskTiles = true
+            val restored = openingRestored || (closed != null && tileCache.restoreAfterReopen(
+                closed, noteId, revision, model.viewport.position, width, height, visible))
             val initial = prepareInitialFrame(noteId, visible, useTileCache && canvas.isHardwareAccelerated && detachedTiles == null && !restored)
             fun drawStroke(target: Canvas, entry: EditorStroke, selected: Boolean) {
                 target.save()

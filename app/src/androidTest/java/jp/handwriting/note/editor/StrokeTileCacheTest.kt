@@ -246,6 +246,24 @@ class StrokeTileCacheTest {
             }
             assertNull(read("changed revision"))
             assertNull(read(width = 511))
+            val scale = frame.width / Viewport.WIDTH * frame.position.zoom
+            val visibleBottom = frame.position.top + frame.height / scale
+            suspend fun preview(bottom: Float = visibleBottom) =
+                disk.readPreview(frame.noteId, frame.revision, frame.position, bottom, frame.strokes)
+            assertNull(preview(Math.nextDown(visibleBottom)))
+            val savedPreview = checkNotNull(preview())
+            assertEquals(frame.tiles.size, savedPreview.tiles.size)
+            val previewImage = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
+            val savedImage = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
+            try {
+                savedPreview.draw(Canvas(previewImage))
+                frame.draw(Canvas(savedImage))
+                assertTrue(savedImage.sameAs(previewImage))
+            } finally {
+                previewImage.recycle()
+                savedImage.recycle()
+                savedPreview.tiles.forEach { it.bitmap.recycle() }
+            }
             val file = directory.listFiles()!!.single()
             java.io.RandomAccessFile(file, "rw").use { corrupt ->
                 val location = corrupt.length() - 33
@@ -255,6 +273,7 @@ class StrokeTileCacheTest {
                 corrupt.write(original xor 1)
             }
             assertNull(read())
+            assertNull(preview())
             disk.clear()
             assertFalse(file.exists())
         } finally { scene.close(); directory.deleteRecursively() }
