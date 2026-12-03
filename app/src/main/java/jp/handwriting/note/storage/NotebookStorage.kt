@@ -8,6 +8,8 @@ import jp.handwriting.note.R
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 
 internal data class SettingsVersion(val id: String, val local: Boolean, val folders: Int, val locations: Int)
@@ -24,6 +26,12 @@ internal class NotebookStorage(private val context: Context, private val directo
     @Volatile private var active: String? = null
     private var version = 0L
     private var connection: Job? = null
+    private class DestinationSync {
+        var incoming: IncomingResult? = null
+    }
+    private data class IncomingResult(val version: Long, val checkedIncoming: Boolean, val error: String?)
+    private var destinationSync: DestinationSync? = null
+    private val destinationChanges = Mutex()
     private val externalMode = MutableStateFlow(false)
     private val connectionState = MutableStateFlow(SaveState())
     var beforeExternalSave: suspend () -> Unit = {}
@@ -36,7 +44,7 @@ internal class NotebookStorage(private val context: Context, private val directo
     @Synchronized fun settingsSaved() { localSettingsEdited = false }
     private val queue = SaveQueue(scope, batchMillis = 750L) { _: Unit ->
         beforeExternalSave()
-        withContext(Dispatchers.IO) { syncFormat3(incoming = false) }
+        withContext(Dispatchers.IO) { saveToExternal() }
     }
     val syncState = combine(queue.state, connectionState, externalMode) { save, connect, external ->
         if (!external) SaveState() else save.copy(saving = save.saving || connect.saving, error = connect.error ?: save.error)
@@ -68,14 +76,21 @@ internal class NotebookStorage(private val context: Context, private val directo
         return uri != null
     }
     suspend fun initializeRemote() {
-        var failure: String? = null
-        try {
+        val failure = try {
             withContext(Dispatchers.IO) { syncFormat3(incoming = true) }
+            null
         } catch (error: CancellationException) { throw error }
-        catch (error: Exception) { failure = error.localizedMessage }
-        try { onRemoteUpdate() }
+        catch (error: Exception) { error.localizedMessage }
+        finishRemoteUpdate(failure)
+    }
+
+    private suspend fun finishRemoteUpdate(syncError: String?) {
+        val failure = try {
+            onRemoteUpdate()
+            syncError
+        }
         catch (error: CancellationException) { throw error }
-        catch (error: Exception) { failure = failure ?: error.localizedMessage }
+        catch (error: Exception) { syncError ?: error.localizedMessage }
         connectionState.value = SaveState(error = failure)
     }
     @Synchronized fun <T> write(block: () -> T): T {
@@ -121,7 +136,7 @@ internal class NotebookStorage(private val context: Context, private val directo
         }
     }
     @android.annotation.SuppressLint("UseKtx")
-    suspend fun change(tree: Uri?) {
+    suspend fun change(tree: Uri?): Unit = destinationChanges.withLock {
         checkNotNull(format3) { AppMessages.text(R.string.storage_legacy_unsupported) }
         if (tree != null) {
             val modern = PackedDocumentFiles(context.contentResolver, tree, "misq-v3").names()
@@ -144,12 +159,52 @@ internal class NotebookStorage(private val context: Context, private val directo
         } }
         val preferences = context.getSharedPreferences("note-storage", Context.MODE_PRIVATE)
         check(preferences.edit().putString("format3-tree", tree?.toString()).putString("format3-label", tree?.toString()).commit())
-        format3Uri = tree; format3Transport = null; externalMode.value = tree != null
-        if (tree != null) {
-            write {}; check(awaitSync()) { AppMessages.text(R.string.wait_note) }
-            initializeRemote(); check(connectionState.value.error == null) { checkNotNull(connectionState.value.error) }
+        val selection = tree?.let { DestinationSync() }
+        try {
+            synchronized(this) {
+                format3Uri = tree
+                format3Transport = null
+                externalMode.value = tree != null
+                destinationSync = selection
+                if (selection != null) write {}
+            }
+            if (selection != null) {
+                check(awaitSync()) { AppMessages.text(R.string.wait_note) }
+                val result = synchronized(this) {
+                    selection.incoming?.takeIf { it.version == version && (it.checkedIncoming || active != null) }
+                }
+                if (result == null) initializeRemote() else finishRemoteUpdate(result.error)
+                check(connectionState.value.error == null) { checkNotNull(connectionState.value.error) }
+            }
+        } finally {
+            synchronized(this) { destinationSync = null }
         }
     }
+
+    private fun saveToExternal() {
+        val selection = synchronized(this) { destinationSync?.takeIf { it.incoming == null } }
+        if (selection == null) {
+            syncFormat3(incoming = false)
+            return
+        }
+        var result: IncomingResult? = null
+        try {
+            syncFormat3(incoming = true) { publishedVersion, checkedIncoming ->
+                clearPending(publishedVersion)
+                result = IncomingResult(publishedVersion, checkedIncoming, null)
+            }
+        } catch (error: CancellationException) { throw error }
+        catch (error: Exception) {
+            val published = result ?: throw error
+            result = published.copy(error = error.localizedMessage)
+        }
+        synchronized(this) { selection.incoming = result }
+    }
+
+    @Synchronized private fun clearPending(captured: Long) {
+        if (captured == version) pending.delete()
+    }
+
     private fun format3Settings(): ByteArray {
         val library = LibraryPreferencesFile(File(directory, "library.hwp")).read()
         val folders = LibraryJson.envelope(NotebookFolders.encode(library))
@@ -170,7 +225,7 @@ internal class NotebookStorage(private val context: Context, private val directo
         SavedColors(File(directory, "palette.hwp")).write(presets.palettes)
         val tools = ToolPreferencesFile(File(directory, "tools.hwp")); tools.write(presets.applyTo(tools.read()))
     }
-    private fun syncFormat3(incoming: Boolean) {
+    private fun syncFormat3(incoming: Boolean, afterPublication: ((Long, Boolean) -> Unit)? = null) {
         val library: Format3Library; val store: ImmutableNoteStore; val roots: List<ImmutableNoteStore.Root>; val captured: Long
         synchronized(this) {
             library = checkNotNull(format3); store = library.store
@@ -191,7 +246,9 @@ internal class NotebookStorage(private val context: Context, private val directo
         if (!incoming) transport.publishAll(roots)
         else transport.withInventorySnapshot {
             roots.forEach { transport.publish(it) }
-            if (active == null) {
+            val checkedIncoming = active == null
+            afterPublication?.invoke(captured, checkedIncoming)
+            if (checkedIncoming) {
                 val localHeads = roots.associateBy { it.info.id }
                 val noteIds = transport.noteIds()
                 val received = noteIds.associateWith(transport::heads)
@@ -241,7 +298,7 @@ internal class NotebookStorage(private val context: Context, private val directo
                 }
             }
         }
-        synchronized(this) { if (captured == version) pending.delete() }
+        clearPending(captured)
     }
     @Synchronized fun resolveSettingsVersion(id: String) {
         val library = checkNotNull(format3); val store = library.store

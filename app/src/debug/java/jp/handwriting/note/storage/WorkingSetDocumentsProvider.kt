@@ -12,12 +12,16 @@ import android.provider.DocumentsContract.Root
 import android.provider.DocumentsProvider
 import java.io.File
 import java.io.FileNotFoundException
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Disposable debug-only provider. No access to the user's selected folder or production files. */
 class WorkingSetDocumentsProvider : DocumentsProvider() {
     private val root get() = File(context!!.cacheDir, "working-set-provider").canonicalFile.also { it.mkdirs() }
     private var failWrites = false
     private var failReads = false
+    private val countedFormat3Folders = ConcurrentHashMap<String, AtomicInteger>()
     @Volatile private var writeGate: java.util.concurrent.CountDownLatch? = null
     @Volatile private var writeWaiting = false
     @Volatile private var readGate: java.util.concurrent.CountDownLatch? = null
@@ -67,6 +71,7 @@ class WorkingSetDocumentsProvider : DocumentsProvider() {
         return DocumentsContract.Path(if (parentDocumentId == null) "test" else null, path.asReversed())
     }
     override fun queryChildDocuments(parentDocumentId: String, projection: Array<out String>?, sortOrder: String?): Cursor {
+        countedFormat3Folders[parentDocumentId]?.incrementAndGet()
         val parent = file(parentDocumentId)
         val config = File(parent, ".virtual-object-count")
         if (config.isFile) {
@@ -128,6 +133,18 @@ class WorkingSetDocumentsProvider : DocumentsProvider() {
         return ParcelFileDescriptor.open(file(documentId), ParcelFileDescriptor.parseMode(mode))
     }
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+        if (method == "test-count-format3-queries") {
+            val id = checkNotNull(arg)
+            require(UUID.fromString(id).toString() == id)
+            val folder = "$id/misq-v3"
+            return Bundle().apply {
+                putInt("count", when (extras?.getString("mode")) {
+                    "start" -> { countedFormat3Folders[folder] = AtomicInteger(); 0 }
+                    "stop" -> countedFormat3Folders.remove(folder)?.get() ?: 0
+                    else -> countedFormat3Folders[folder]?.get() ?: 0
+                })
+            }
+        }
         if (method == "test-fail-writes") { failWrites = extras!!.getBoolean("fail"); return Bundle() }
         if (method == "test-fail-reads") { failReads = extras!!.getBoolean("fail"); return Bundle() }
         if (method == "test-hold-reads") {
