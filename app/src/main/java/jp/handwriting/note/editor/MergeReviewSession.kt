@@ -129,9 +129,7 @@ internal class MergeReviewSession private constructor(val conflicts: List<NoteCo
             val bounds = box(value) ?: continue
             bottom = maxOf(bottom, bounds.bottom + 24f)
             val ink = stroke(value).inkOrNull ?: continue
-            if (SingleStrokeStar.matches(List(ink.inputs.size) { index ->
-                val point = ink.inputs[index]; SingleStrokeStar.Point(point.x, point.y)
-            })) {
+            if (SingleStrokeStar.matches(ink.inputs)) {
                 stars += bounds; starIds += value.blob
             }
         }

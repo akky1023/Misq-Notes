@@ -94,9 +94,7 @@ internal fun NotePreview(model: EditorViewModel, modifier: Modifier = Modifier, 
                         val ink = stroke.inkOrNull
                         val bounds = stroke.bounds
                         starCache[stroke.storageId] = if (ink != null && bounds != null &&
-                            SingleStrokeStar.matches(List(ink.inputs.size) { i ->
-                                val p = ink.inputs[i]; SingleStrokeStar.Point(p.x, p.y)
-                            })) StrokeIndex.Bounds(bounds.xMin, bounds.yMin, bounds.xMax, bounds.yMax) else null
+                            SingleStrokeStar.matches(ink.inputs)) StrokeIndex.Bounds(bounds.xMin, bounds.yMin, bounds.xMax, bounds.yMax) else null
                         if (starCache[stroke.storageId] != null) found = true
                     }
                 }

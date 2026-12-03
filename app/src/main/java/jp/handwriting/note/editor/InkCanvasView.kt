@@ -131,9 +131,7 @@ class InkCanvasView(
                     pending.map { entry ->
                         ensureActive()
                         val ink = entry.second.inkOrNull
-                        val star = ink != null && SingleStrokeStar.matches(List(ink.inputs.size) { i ->
-                            val p = ink.inputs[i]; SingleStrokeStar.Point(p.x, p.y)
-                        })
+                        val star = ink != null && SingleStrokeStar.matches(ink.inputs)
                         entry to star
                     }
                 }
@@ -156,9 +154,8 @@ class InkCanvasView(
         val stroke = source.inkOrNull ?: return
         prefetchScope?.launch {
             val orange = withContext(Dispatchers.Default) {
-                if (!SingleStrokeStar.matches(List(stroke.inputs.size) { i ->
-                    val p = stroke.inputs[i]; SingleStrokeStar.Point(p.x, p.y)
-                })) null else stroke.copy(stroke.brush.copyWithColorIntArgb(0xFFFF9800.toInt()))
+                if (!SingleStrokeStar.matches(stroke.inputs)) null
+                else stroke.copy(stroke.brush.copyWithColorIntArgb(0xFFFF9800.toInt()))
             } ?: return@launch
             if (isAttachedToWindow && model.workspace.value.current?.id == noteId &&
                 model.visibleStrokeEntries().any { it.second === source }) {

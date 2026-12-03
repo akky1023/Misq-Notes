@@ -1,5 +1,7 @@
 package jp.handwriting.note.editor
 
+import androidx.ink.strokes.StrokeInput
+import androidx.ink.strokes.StrokeInputBatch
 import kotlin.math.*
 
 /** Matches a complete pentagram within one pen-down/pen-up stroke, never a group of strokes. */
@@ -11,17 +13,48 @@ internal object SingleStrokeStar {
         Point(cos(angle).toFloat(), sin(angle).toFloat())
     }))
 
-    fun matches(points: List<Point>): Boolean {
-        if (points.size < 6 || points.any { !it.x.isFinite() || !it.y.isFinite() }) return false
-        val width = points.maxOf { it.x } - points.minOf { it.x }
-        val height = points.maxOf { it.y } - points.minOf { it.y }
+    fun matches(points: List<Point>): Boolean = matches(points.size, { points[it].x }, { points[it].y })
+
+    fun matches(inputs: StrokeInputBatch): Boolean {
+        val count = inputs.size
+        if (count < 6) return false
+        val coordinates = FloatArray(count * 2)
+        val input = StrokeInput()
+        for (i in 0 until count) {
+            inputs.populate(i, input)
+            coordinates[2 * i] = input.x
+            coordinates[2 * i + 1] = input.y
+        }
+        return matches(count, { coordinates[2 * it] }, { coordinates[2 * it + 1] })
+    }
+
+    private inline fun matches(count: Int, xAt: (Int) -> Float, yAt: (Int) -> Float): Boolean {
+        if (count < 6) return false
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        for (i in 0 until count) {
+            val x = xAt(i)
+            val y = yAt(i)
+            if (!x.isFinite() || !y.isFinite()) return false
+            minX = minOf(minX, x)
+            minY = minOf(minY, y)
+            maxX = maxOf(maxX, x)
+            maxY = maxOf(maxY, y)
+        }
+        val width = maxX - minX
+        val height = maxY - minY
         if (width < 3f || height < 3f || width / height !in 0.35f..2.8f) return false
         val diagonal = hypot(width, height)
-        if (distance(points.first(), points.last()) > diagonal * 0.35f) return false
+        if (hypot(xAt(0) - xAt(count - 1), yAt(0) - yAt(count - 1)) > diagonal * 0.35f) return false
         var length = 0f
-        for (i in 1 until points.size) length += distance(points[i - 1], points[i])
+        for (i in 1 until count) {
+            length += hypot(xAt(i - 1) - xAt(i), yAt(i - 1) - yAt(i))
+            if (i % SAMPLES == 0 && length / diagonal > 4.8f) return false
+        }
         if (length / diagonal !in 2.8f..4.8f) return false
-        val scaled = points.map { Point(it.x / width, it.y / height) }
+        val scaled = List(count) { Point(xAt(it) / width, yAt(it) / height) }
         val candidate = normalize(resample(scaled + scaled.first()))
         // Fit translation, scale, starting vertex, direction and rotation. Sampling bounds the fit cost.
         var correlation = 0.0
