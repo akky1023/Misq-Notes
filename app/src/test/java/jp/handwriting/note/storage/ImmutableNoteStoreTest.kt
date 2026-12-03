@@ -190,6 +190,22 @@ class ImmutableNoteStoreTest {
         file.writeBytes(original)
         assertEquals(listOf(refs[1]), store.visible(root, 200f, 210f, emptySet()).map { it.first })
     }
+    @Test fun verifiesVisibleRowsWithoutAliasingDuplicateIdsAcrossPages() {
+        val store = ImmutableNoteStore(temp.newFolder())
+        val base = store.create(NoteInfo(UUID.randomUUID().toString(), "Rows", 0, 0))
+        val first = StrokeRef(1L, UUID.randomUUID().toString())
+        fun row(ref: StrokeRef, y: Float, value: Byte) = store.edit(base, base.info, 3L, emptySet(),
+            listOf(ref to (StrokePlacement(y, y, y + 10f) to byteArrayOf(value)))).pages.single()
+        val early = row(first, 100f, 1)
+        val repeatedStorage = row(StrokeRef(2L, first.storageId), 1100f, 2)
+        val repeatedId = row(StrokeRef(1L, UUID.randomUUID().toString()), 1100f, 3)
+        for (page in listOf(repeatedStorage, repeatedId)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                store.verifiedVisible(base.copy(pages = listOf(early, page)), 0f, 2000f, emptySet(), checkpoint = {})
+            }
+        }
+    }
+
     private fun source(): MisqFile {
         val notes = MisqTestFiles(temp.newFolder()); val empty = notes.create("source")
         val refs = (1L..3L).map { StrokeRef(it, UUID.randomUUID().toString()) }

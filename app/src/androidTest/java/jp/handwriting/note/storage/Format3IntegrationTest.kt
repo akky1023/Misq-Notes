@@ -169,6 +169,42 @@ class Format3IntegrationTest {
             assertTrue("Corrupt pack must fail even with cached ink", failure is IllegalArgumentException)
         }
     }
+    @Test fun reopeningChecksBodyContentEvenWhenTheStorageIdMatches() = runBlocking {
+        fixture(secondStrokeY = 350f) { folder, storage, manifest, strokes ->
+            val files = storage.noteFiles()
+            val repository = NoteRepository(files)
+            val first = repository.loadVisible(manifest.info.id, 1f)
+            assertEquals(listOf(1L, 2L), first.entries.map { it.id })
+
+            val remote = ImmutableNoteStore(File(folder, "repacked-peer"))
+            val base = remote.create(manifest.info)
+            val original = strokes[1].value
+            val newColor = 0xFFDE3100.toInt()
+            val replacement = EditorStroke(original.ink.copy(original.ink.brush.copyWithColorIntArgb(newColor)),
+                original.storageId)
+            val repacked = remote.edit(base, manifest.info, manifest.nextId, emptySet(),
+                strokes.map { entry ->
+                    val stroke = if (entry.id == 2L) replacement else entry.value
+                    StrokeRef(entry.id, stroke.storageId) to (stroke.placement to NoteRepository.encodeStroke(stroke))
+                })
+            val local = files.format3.store
+            val previous = checkNotNull(local.current(manifest.info.id))
+            assertNotEquals(local.find(previous, setOf(1L)).getValue(1).body.objectId,
+                remote.find(repacked, setOf(1L)).getValue(1).body.objectId)
+            remote.closure(repacked).forEach { objectId ->
+                remote.openObject(objectId).use { local.importObject(objectId, it) }
+            }
+            local.install(repacked)
+
+            val reopened = repository.loadVisible(manifest.info.id, 1f)
+            assertNotEquals(first.strokeContentId, reopened.strokeContentId)
+            assertSame(first.entries[0].value, reopened.entries[0].value)
+            assertEquals(first.entries[1].value.storageId, reopened.entries[1].value.storageId)
+            assertNotSame(first.entries[1].value, reopened.entries[1].value)
+            assertEquals(newColor, reopened.entries[1].value.ink.brush.colorIntArgb)
+        }
+    }
+
     @Test fun partialNoteSupportsContinuousSwipePinchAndLoadsFinalViewport() = runBlocking {
         fixture { folder, storage, manifest, _ ->
             val models = ViewModelStore()

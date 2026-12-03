@@ -60,8 +60,8 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     private val opening = Mutex()
     private data class DecodedViewport(
         val noteId: String,
-        val strokeContentId: String,
         val entries: List<OrderedEdits.Entry<EditorStroke>>,
+        val bodyHashes: List<String>,
     )
     private var lastDecodedViewport: DecodedViewport? = null
     fun list(): List<NoteSummary> = listWithDeleted().notes
@@ -178,28 +178,30 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         val top = viewport.top
         val bottom = top + Viewport.WIDTH * aspect / viewport.zoom
         val contentId = source.strokeContentId
-        val previous = lastDecodedViewport?.takeIf { it.noteId == id && it.strokeContentId == contentId }
+        val previous = lastDecodedViewport?.takeIf { it.noteId == id }
         lastDecodedViewport = null
         val context = currentCoroutineContext()
         // Even a cache hit must verify the current on-disk pack and each requested body.
         val records = source.records(top, bottom, emptySet()) { context.ensureActive() }
-        val entries = if (previous == null) decodeVisible(records) else reuseDecodedViewport(records, previous.entries)
+        val entries = if (previous == null) decodeVisible(records) else reuseDecodedViewport(records, previous)
         context.ensureActive()
-        if (canRetainViewport(entries)) lastDecodedViewport = DecodedViewport(id, contentId, entries)
+        if (canRetainViewport(entries)) lastDecodedViewport = DecodedViewport(id, entries, records.map { it.bodyHash })
         synchronized(this) { spatialSource = source }
         LoadedNote(manifest, entries, source.recovered, partial = entries.size < manifest.strokes.size,
             contentBottom = source.bottom, immutableRevisionId = source.revisionId, strokeContentId = contentId)
     }
 
     private suspend fun reuseDecodedViewport(
-        records: List<Pair<StrokeRef, ByteArray>>,
-        previous: List<OrderedEdits.Entry<EditorStroke>>,
+        records: List<ImmutableNoteStore.VerifiedStroke>,
+        previous: DecodedViewport,
     ): List<OrderedEdits.Entry<EditorStroke>> {
         // Both lists are ordered by stroke ID. A changed viewport can overlap part of the last one.
         var before = 0
-        val matching = records.map { (ref, _) ->
-            while (before < previous.size && previous[before].id < ref.id) before++
-            previous.getOrNull(before)?.takeIf { it.id == ref.id && it.value.storageId == ref.storageId }
+        val matching = records.map { (ref, _, bodyHash) ->
+            while (before < previous.entries.size && previous.entries[before].id < ref.id) before++
+            previous.entries.getOrNull(before)?.takeIf {
+                it.id == ref.id && it.value.storageId == ref.storageId && previous.bodyHashes[before] == bodyHash
+            }
         }
         val missing = records.filterIndexed { index, _ -> matching[index] == null }
         val decoded = decodeVisible(missing).iterator()
@@ -235,11 +237,11 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     }
 
     private suspend fun decodeVisible(
-        records: List<Pair<StrokeRef, ByteArray>>,
+        records: List<ImmutableNoteStore.VerifiedStroke>,
         checkpoint: () -> Unit = {},
     ): List<OrderedEdits.Entry<EditorStroke>> = coroutineScope {
         if (records.isEmpty()) return@coroutineScope emptyList()
-        suspend fun decode(record: Pair<StrokeRef, ByteArray>): OrderedEdits.Entry<EditorStroke> {
+        suspend fun decode(record: ImmutableNoteStore.VerifiedStroke): OrderedEdits.Entry<EditorStroke> {
             currentCoroutineContext().ensureActive()
             checkpoint()
             val (ref, bytes) = record
@@ -252,13 +254,13 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         val dense = records.any { (_, bytes) -> bytes.size >= DENSE_INK_BYTES &&
             java.nio.ByteBuffer.wrap(bytes).int == INK_HEADER }
         val batches = records.chunked(if (dense) balancedBatchSize else maxOf(32, balancedBatchSize))
-        val batchWeights = if (dense) batches.map { batch -> batch.sumOf { it.second.size.toLong() } } else emptyList()
+        val batchWeights = if (dense) batches.map { batch -> batch.sumOf { it.bytes.size.toLong() } } else emptyList()
         // Fixed batches avoid per-stroke scheduling when their estimated costs are comparable.
         val redistribute = batchWeights.isNotEmpty() && batchWeights.max() * batchWeights.size * 2 > batchWeights.sum() * 3
         val entries = if (redistribute) {
             // Long strokes often have consecutive IDs. Start larger bodies first and let each
             // worker take another record as it finishes, then return entries in their saved order.
-            val work = records.indices.sortedByDescending { records[it].second.size }
+            val work = records.indices.sortedByDescending { records[it].bytes.size }
             val next = AtomicInteger()
             val decoded = arrayOfNulls<OrderedEdits.Entry<EditorStroke>>(records.size)
             List(minOf(VISIBLE_DECODE_WORKERS, records.size)) {

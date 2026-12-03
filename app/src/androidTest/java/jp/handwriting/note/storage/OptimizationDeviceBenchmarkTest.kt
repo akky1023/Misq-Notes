@@ -80,6 +80,7 @@ class OptimizationDeviceBenchmarkTest {
         val trials = (args.getString("reopenTrials") ?: "3").toInt().also { require(it in 1..10) }
         val rename = args.getString("renameBeforeRepeatDecode") == "true"
         val shift = args.getString("shiftBeforeRepeatDecode") == "true"
+        val edit = args.getString("editBeforeRepeatDecode") == "true"
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         check(context.packageName == "net.neomenia.misqnotes.probe")
@@ -95,13 +96,24 @@ class OptimizationDeviceBenchmarkTest {
                 val firstMs = (System.nanoTime() - firstStart) / 1_000_000.0
                 val title = "Renamed viewport $trial"
                 if (rename) repository.rename(base.info.id, title)
+                val currentRefs = if (edit) {
+                    val original = first.entries.first()
+                    val changed = OrderedEdits.Entry(original.id, original.value.translated(1f, 0f))
+                    val ref = StrokeRef(changed.id, changed.value.storageId)
+                    val info = if (rename) first.manifest.info.copy(title = title) else first.manifest.info
+                    repository.save(NoteSnapshot(NoteManifest(info, listOf(ref), base.nextId),
+                        listOf(changed), loadedIds = setOf(ref.id)))
+                    listOf(ref) + refs.drop(1)
+                } else refs
                 val repeatStart = System.nanoTime()
                 val position = if (shift) ViewPosition(top = 60f) else null
                 val reopened = repository.loadVisible(base.info.id, 1f, position)
                 val repeatMs = (System.nanoTime() - repeatStart) / 1_000_000.0
                 if (rename) assertEquals(title, reopened.manifest.info.title)
-                assertEquals(refs, first.entries.map { StrokeRef(it.id, it.value.storageId) })
-                assertEquals(if (shift) refs.drop(12) else refs, reopened.entries.map { StrokeRef(it.id, it.value.storageId) })
+                assertEquals(refs.map { it.id }, first.entries.map { it.id })
+                val firstRefs = first.entries.map { StrokeRef(it.id, it.value.storageId) }
+                if (edit) assertEquals(refs.drop(1), firstRefs.drop(1)) else assertEquals(refs, firstRefs)
+                assertEquals(if (shift) currentRefs.drop(12) else currentRefs, reopened.entries.map { StrokeRef(it.id, it.value.storageId) })
                 val earlier = first.entries.associateBy { it.id }
                 val reused = reopened.entries.count { earlier[it.id]?.value === it.value }
                 instrumentation.sendStatus(0, Bundle().apply {
