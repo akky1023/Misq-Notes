@@ -14,6 +14,7 @@ import net.neomenia.misqnotes.drawing.PressureCurve
 import net.neomenia.misqnotes.drawing.PressureBasis
 import java.io.*
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Matrix
 import androidx.core.graphics.createBitmap
@@ -22,6 +23,7 @@ import jp.handwriting.note.editor.ViewPosition
 import jp.handwriting.note.editor.Viewport
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -120,6 +122,22 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         if (files.thumbnailIsCurrent(id)) return files.storedThumbnail(id) ?: files.thumbnail(id)
         return immutablePreview(id)
     }
+    internal fun previewBitmap(id: String): Bitmap? {
+        val store = files.format3.store
+        val root = store.current(id)?.takeUnless { it.deleted } ?: return null
+        if (root.thumbnail == null || root.thumbnailKey != store.previewKey(root)) {
+            return BitmapFactory.decodeFile(immutablePreview(id).path)
+        }
+        val decoded = try {
+            store.thumbnail(root)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+        // Keep the existing repair/error path when the committed PNG cannot be displayed.
+        return decoded ?: BitmapFactory.decodeFile(preview(id).path)
+    }
     private fun immutablePreview(id: String): File {
         val source = synchronized(this) { files.spatial(id) } ?: return files.thumbnail(id)
         // Provider reads and native outline generation never hold the editor's save lock.
@@ -213,6 +231,14 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         return records.map { (ref, bytes) -> checkpoint(); OrderedEdits.Entry(ref.id, decodeStroke(ref.storageId, bytes)) }.sortedBy { it.id }
     }
 
+    internal suspend fun loadForExport(id: String): LoadedNote {
+        val source = synchronized(this) { checkNotNull(files.spatial(id)) }
+        val context = currentCoroutineContext()
+        val records = source.allRecords { context.ensureActive() }
+        val entries = decodeVisible(records)
+        return LoadedNote(source.manifest, entries, source.recovered, immutableRevisionId = source.revisionId)
+    }
+
     @Synchronized fun load(id: String): LoadedNote {
         val current = files.read(id)
         recent?.takeIf { it.manifest == current.manifest }?.let { return it.copy(recovered = it.recovered || current.recovered) }
@@ -231,14 +257,6 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         val target = files.thumbnail(info.id)
         synchronized(this) {
             if (files.format3.store.current(info.id)?.id != expectedRevision) return
-    internal suspend fun loadForExport(id: String): LoadedNote {
-        val source = synchronized(this) { checkNotNull(files.spatial(id)) }
-        val context = currentCoroutineContext()
-        val records = source.allRecords { context.ensureActive() }
-        val entries = decodeVisible(records)
-        return LoadedNote(source.manifest, entries, source.recovered, immutableRevisionId = source.revisionId)
-    }
-
             if (target.exists()) {
                 val current = files.thumbnailIsCurrent(info.id)
                 val previousKey = thumbnailKeys[info.id]

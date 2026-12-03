@@ -121,10 +121,13 @@ class Format3OnlyStorageTest {
                 val original = NoteFiles.readEnvelope(damaged)
                 damaged.copyTo(backup, overwrite = true)
                 damaged.writeBytes(byteArrayOf(7))
+                checkNotNull(files.format3.store.current(damaged.name))
+                assertTrue(storage.recovered)
                 storage.initializeRemote()
                 assertTrue(storage.awaitSync())
                 assertArrayEquals(original, NoteFiles.readEnvelope(damaged))
                 assertFalse(files.format3.store.recovered(damaged.name))
+                assertFalse(storage.recovered)
             } finally {
                 DocumentsContract.deleteDocument(context.contentResolver, DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree)))
                 runCatching { context.contentResolver.releasePersistableUriPermission(tree, grant) }

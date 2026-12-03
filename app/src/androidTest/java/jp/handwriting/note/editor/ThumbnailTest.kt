@@ -9,6 +9,7 @@ import androidx.ink.strokes.Stroke
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import jp.handwriting.note.storage.*
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.UUID
 import org.junit.Assert.*
@@ -17,6 +18,50 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class ThumbnailTest {
+    @Test fun bitmapPreviewVerifiesCommittedPngAndRebuildsStalePreview() {
+        val directory = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "thumbnail-${UUID.randomUUID()}")
+        try {
+            val files = NoteFiles.open(directory)
+            val repo = NoteRepository(files)
+            val note = repo.create("preview", NotePaper(0xFF102030.toInt()))
+            val id = note.info.id
+            val target = repo.preview(id)
+            val png = target.readBytes()
+            val committed = checkNotNull(BitmapFactory.decodeFile(target.path))
+            try {
+                val invalid = byteArrayOf(1, 2, 3)
+                target.writeBytes(invalid)
+                val fast = checkNotNull(repo.previewBitmap(id))
+                try { assertTrue(committed.sameAs(fast)) } finally { fast.recycle() }
+                assertArrayEquals(invalid, target.readBytes())
+                assertArrayEquals(png, repo.preview(id).readBytes())
+
+                val store = files.format3.store
+                val objectId = checkNotNull(store.current(id)?.thumbnail)
+                val objectFile = File(store.directory, "objects/$objectId")
+                assertTrue(objectFile.delete())
+                store.fetch = { requested ->
+                    assertEquals(objectId, requested)
+                    ByteArrayInputStream(png)
+                }
+                val fetched = checkNotNull(repo.previewBitmap(id))
+                try { assertTrue(committed.sameAs(fetched)) } finally { fetched.recycle() }
+                assertArrayEquals(png, objectFile.readBytes())
+                store.fetch = null
+
+                objectFile.writeBytes(invalid)
+                assertTrue(runCatching { repo.previewBitmap(id) }.isFailure)
+                objectFile.writeBytes(png)
+                val updatedPaper = NotePaper(0xFF405060.toInt())
+                repo.save(NoteSnapshot(note.copy(info = note.info.copy(paper = updatedPaper)), emptyList()))
+                assertFalse(files.thumbnailIsCurrent(id))
+                val updated = checkNotNull(repo.previewBitmap(id))
+                try { assertEquals(updatedPaper.color, updated.getPixel(16, 16)) } finally { updated.recycle() }
+                assertTrue(files.thumbnailIsCurrent(id))
+            } finally { committed.recycle() }
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun previewIncludesOnlyTheFirstThousandLogicalPixelsAndUpdatesPaper() {
         val root = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "thumbnail-${UUID.randomUUID()}")
         try {

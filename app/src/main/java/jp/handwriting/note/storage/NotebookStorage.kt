@@ -44,7 +44,7 @@ internal class NotebookStorage(private val context: Context, private val directo
     val uri: Uri? get() = format3Uri
     val label: String get() = if (uri == null) AppMessages.text(R.string.storage_default)
         else context.getSharedPreferences("note-storage", Context.MODE_PRIVATE).getString("format3-label", null) ?: AppMessages.text(R.string.storage_selected)
-    val recovered get() = format3?.store?.let { store -> store.ids().any(store::recovered) } == true
+    val recovered get() = format3?.store?.hasRecoveredHead() == true
     var blockedByRemoteChange = false
         private set
 

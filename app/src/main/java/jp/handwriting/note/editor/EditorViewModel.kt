@@ -978,7 +978,7 @@ class EditorViewModel : ViewModel() {
     internal fun theme(mode: jp.handwriting.note.storage.AppThemeMode) = updateLibrary(mutableLibrary.value.value.copy(theme = mode))
     internal fun amoled(enabled: Boolean) = updateLibrary(mutableLibrary.value.value.copy(amoled = enabled))
     internal suspend fun thumbnail(id: String): android.graphics.Bitmap? = withContext(Dispatchers.IO) {
-        runCatching { repository?.preview(id)?.let { android.graphics.BitmapFactory.decodeFile(it.path) } }.getOrNull()
+        runCatching { repository?.previewBitmap(id) }.getOrNull()
     }
     internal fun createFolder(name: String, parent: String?) = updateLibrary(mutableLibrary.value.value.added(name.trim().ifEmpty { AppMessages.text(R.string.new_folder) }, parent))
     internal fun renameFolder(id: String, name: String) = updateLibrary(mutableLibrary.value.value.let { value ->

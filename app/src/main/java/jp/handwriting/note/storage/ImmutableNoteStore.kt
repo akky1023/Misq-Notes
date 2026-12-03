@@ -87,6 +87,9 @@ internal class ImmutableNoteStore(
     }
     private val recoveredHeads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     fun recovered(id: String) = id in recoveredHeads
+    fun hasRecoveredHead(): Boolean = recoveredHeads.any { id ->
+        File(heads, id).isFile || File(heads, "$id.bak").isFile
+    }
     private fun uuid(id: String) = id.also { require(UUID.fromString(it).toString() == it) }
     private fun objectFile(id: String) = File(objects, id.also { require(it.matches(OBJECT)) })
     fun objectNames(): Set<String> = objects.listFiles().orEmpty().filter { it.isFile && it.name.matches(OBJECT) }.map { it.name }.toSet()
