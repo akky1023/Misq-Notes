@@ -1,5 +1,6 @@
 package jp.handwriting.note.storage
 
+import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.UUID
@@ -139,13 +140,21 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
             if (body !in inventory) continue
             probe?.requireListed(body)
             probe?.requireListed(seal)
-            if (runCatching { remote.read(seal).contentEquals(expected) }.getOrDefault(false)) {
+            if (matchesSeal(seal, expected)) {
                 sealed[id] = body
                 return body
             }
         }
         return null
     }
+    private fun matchesSeal(name: String, expected: ByteArray): Boolean = runCatching {
+        // A valid seal consists of the 64-byte ASCII hash and EOF.
+        val received = ByteArray(expected.size)
+        DataInputStream(remote.openRead(name)).use { input ->
+            input.readFully(received)
+            received.contentEquals(expected) && input.read() == -1
+        }
+    }.getOrDefault(false)
     private fun openLogical(id: String): InputStream {
         val body = sealedBody(id) ?: when {
             snapshot.get() == null -> {
@@ -173,7 +182,7 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
             store.openObject(id).use { remote.writeStream(name, it) }
             check(remote.digest(name) == id.removePrefix("o-")) { "External object verification failed" }
             val seal = "seal-$suffix"; val bytes = id.removePrefix("o-").toByteArray(Charsets.US_ASCII)
-            remote.write(seal, bytes); check(remote.read(seal).contentEquals(bytes))
+            remote.write(seal, bytes); check(matchesSeal(seal, bytes))
             rememberObject(id, name, seal)
         }
         val hash = root.id.removePrefix("o-")

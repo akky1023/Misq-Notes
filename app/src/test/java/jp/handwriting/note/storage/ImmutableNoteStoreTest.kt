@@ -2,6 +2,7 @@ package jp.handwriting.note.storage
 
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -12,6 +13,47 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class ImmutableNoteStoreTest {
+    @Test fun oversizedRemoteSealIsRejectedWithoutReadingItsTail() {
+        val sender = ImmutableNoteStore(temp.newFolder())
+        val initial = sender.importNote(source())
+        val backing = Memory()
+        val publisher = ImmutableNoteTransport(sender, backing)
+        publisher.publish(initial)
+        var oversizedSeal: String? = null
+        var bytesRead = 0
+        var closed = false
+        val remote = object : PackedFiles by backing {
+            override fun openRead(name: String): InputStream {
+                if (name != oversizedSeal) return backing.openRead(name)
+                val hash = backing.data.getValue(name)
+                return object : InputStream() {
+                    override fun read(): Int {
+                        val offset = bytesRead++
+                        check(offset <= hash.size) { "Oversized seal tail was read" }
+                        return if (offset < hash.size) hash[offset].toInt() else 1
+                    }
+
+                    override fun close() {
+                        closed = true
+                    }
+                }
+            }
+        }
+        val receiverStore = ImmutableNoteStore(temp.newFolder())
+        val receiver = ImmutableNoteTransport(receiverStore, remote)
+        receiverStore.install(receiver.withInventorySnapshot { receiver.heads(initial.info.id).single() })
+
+        val next = sender.saveThumbnail(initial, byteArrayOf(42))
+        publisher.publish(next)
+        oversizedSeal = backing.data.keys.single { it.startsWith("seal-${next.id.removePrefix("o-")}-") }
+        assertThrows(IOException::class.java) {
+            receiver.withInventorySnapshot { receiver.heads(initial.info.id) }
+        }
+        assertEquals(65, bytesRead)
+        assertTrue(closed)
+        assertEquals(initial.id, receiverStore.current(initial.info.id)?.id)
+    }
+
     @Test fun libraryChangesFlushObjectNamesOnceBeforeInstallingEachHead() {
         var flushes = 0
         var failFlush = false
