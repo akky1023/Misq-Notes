@@ -60,11 +60,18 @@ class InitialStrokeDrawingTest {
         val transform = Matrix().apply { setTranslate(0f, -200000f) }
         val pictures = runBlocking { InitialStrokeDrawing.record(strokes, 256, 256, transform).pictures }
         val parallelPictures = runBlocking { InitialStrokeDrawing.record(strokes, 256, 256, transform, workerLimit = 4).pictures }
+        var publishedPrefix: android.graphics.Picture? = null
+        val progressivePictures = runBlocking {
+            InitialStrokeDrawing.record(strokes, 256, 256, transform, onPrefix = { publishedPrefix = it }).pictures
+        }
+        val prefix = checkNotNull(publishedPrefix)
         assertEquals(2, pictures.size)
         assertEquals(4, parallelPictures.size)
+        assertSame(prefix, progressivePictures.first())
         ActivityScenario.launch(PerformanceActivity::class.java).use { scenario ->
             lateinit var view: View
             var recorded = emptyList<android.graphics.Picture>()
+            var vectorCount = strokes.size
             scenario.onActivity { activity ->
                 activity.setShowWhenLocked(true); activity.setTurnScreenOn(true)
                 activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -76,7 +83,7 @@ class InitialStrokeDrawingTest {
                         if (recorded.isNotEmpty()) InitialStrokeDrawing.draw(canvas, recorded)
                         else {
                             canvas.concat(transform)
-                            strokes.forEach { renderer.draw(canvas, it.second.ink, transform) }
+                            repeat(vectorCount) { renderer.draw(canvas, strokes[it].second.ink, transform) }
                         }
                     }
                 }
@@ -84,10 +91,11 @@ class InitialStrokeDrawingTest {
                 root.addView(view, FrameLayout.LayoutParams(256, 256))
                 activity.setContentView(root)
             }
-            fun capture(pictures: List<android.graphics.Picture>): Bitmap {
+            fun capture(pictures: List<android.graphics.Picture>, count: Int = strokes.size): Bitmap {
                 val committed = CountDownLatch(1)
                 scenario.onActivity {
                     recorded = pictures
+                    vectorCount = count
                     view.viewTreeObserver.registerFrameCommitCallback { committed.countDown() }
                     view.invalidate()
                 }
@@ -106,12 +114,18 @@ class InitialStrokeDrawingTest {
             val reference = capture(emptyList())
             try {
                 assertTrue((25 until 160).any { x -> (37 until 71).any { y -> reference.getPixel(x, y) != Color.WHITE } })
-                for (drawing in listOf(pictures, parallelPictures)) {
+                for (drawing in listOf(pictures, parallelPictures, progressivePictures)) {
                     val result = capture(drawing)
                     try { assertTrue("Recorded strokes changed the initial GPU pixels", reference.sameAs(result)) }
                     finally { result.recycle() }
                 }
             } finally { reference.recycle() }
+            val firstStroke = capture(emptyList(), count = 1)
+            try {
+                val partial = capture(listOf(prefix))
+                try { assertTrue("The partial frame must contain the first stroke only", firstStroke.sameAs(partial)) }
+                finally { partial.recycle() }
+            } finally { firstStroke.recycle() }
         }
     }
 
@@ -137,7 +151,8 @@ class InitialStrokeDrawingTest {
                     touch(view, MotionEvent.ACTION_DOWN, 125f, 125f, writing, 0)
                     touch(view, MotionEvent.ACTION_MOVE, 143f, 132f, writing, 8)
                     touch(view, MotionEvent.ACTION_UP, 165f, 136f, writing, 16)
-                    whenVisible(view, { view.hasVisibleInitialTail }) {
+                    whenVisible(view, { view.hasVisibleInitialTail && view.hasDrawnInitialInkPrefix }) {
+                        assertFalse(view.hasCompleteInitialStrokeFrame)
                         val written = model.edits.snapshot().last().value
                         assertEquals(25, model.edits.entries.size)
                         model.chooseTool(EditorTool.LASSO)
@@ -180,7 +195,9 @@ class InitialStrokeDrawingTest {
         val trials = (args.getString("trials") ?: "3").toInt().also { require(it in 1..10) }
         val compareWorkerCounts = args.getString("comparePictureWorkers") == "true"
         val compareTileGeometry = args.getString("compareTileGeometry") == "true"
+        val compareInitialPrefix = args.getString("compareInitialPrefix") == "true"
         val modes = when {
+            compareInitialPrefix -> listOf("all-at-once" to null, "ordered-prefix" to null)
             compareTileGeometry -> listOf("tiles-rebuild" to 4, "tiles-reuse" to 4)
             compareWorkerCounts -> listOf("prepared-picture-2" to 2, "prepared-picture-4" to 4)
             else -> listOf("synchronous-vectors" to null, "prepared-picture" to null)
@@ -191,10 +208,11 @@ class InitialStrokeDrawingTest {
                 for ((tag, workers) in order) {
                     val reuseForTiles = tag == "tiles-reuse"
                     val result = runInitialOpen(directory, id, prepare = tag != "synchronous-vectors", workerLimit = workers,
-                        measureTiles = compareTileGeometry, reuseGeometry = !compareTileGeometry || reuseForTiles)
+                        measureTiles = compareTileGeometry, reuseGeometry = !compareTileGeometry || reuseForTiles,
+                        useInitialPrefix = !compareInitialPrefix || tag == "ordered-prefix")
                     if (compareTileGeometry) assertEquals(reuseForTiles, result.reusedGeometry > 0)
                     ins.sendStatus(0, Bundle().apply { putString("stream", "\nPERF dense-open $tag trial=$trial " +
-                        "readyUs=${result.ready / 1000} firstCompleteFrameUs=${result.firstFrame / 1000} " +
+                        "readyUs=${result.ready / 1000} firstInkUs=${result.firstInk / 1000} firstCompleteFrameUs=${result.firstFrame / 1000} " +
                         "heartbeatP95Us=${result.p95 / 1000} heartbeatMaxUs=${result.max / 1000} " +
                         "tileFrameUs=${result.tileFrame / 1000} reusedGeometry=${result.reusedGeometry}\n") })
                 }
@@ -245,6 +263,7 @@ class InitialStrokeDrawingTest {
 
     private data class OpenResult(
         val ready: Long,
+        val firstInk: Long,
         val firstFrame: Long,
         val p95: Long,
         val max: Long,
@@ -267,6 +286,7 @@ class InitialStrokeDrawingTest {
         expectedPreparation: Boolean? = prepare,
         diskDirectory: File? = null,
         readDisk: Boolean = true,
+        useInitialPrefix: Boolean = true,
     ): OpenResult {
         val store = sharedStore ?: ViewModelStore()
         try {
@@ -281,6 +301,7 @@ class InitialStrokeDrawingTest {
             val tilesReady = CountDownLatch(if (measureTiles) 1 else 0)
             val heartbeat = mutableListOf<Long>()
             var ready = 0L
+            var firstInk = 0L
             var latency = 0L
             var tileLatency = 0L
             var reusedGeometry = 0
@@ -330,9 +351,12 @@ class InitialStrokeDrawingTest {
                         view.initialInkWorkerLimit = workerLimit
                         view.reuseInitialGeometryForTiles = reuseGeometry
                         view.beforeInitialInkPublish = beforePublish
+                        view.useInitialInkPrefix = useInitialPrefix
                         activity.setContentView(view)
                         view.viewTreeObserver.registerFrameCommitCallback(object : Runnable {
                             override fun run() {
+                                if (firstInk == 0L && (view.hasDrawnInitialInkPrefix || view.hasCompleteInitialStrokeFrame))
+                                    firstInk = SystemClock.elapsedRealtimeNanos() - started
                                 if (!view.hasCompleteInitialStrokeFrame) {
                                     view.viewTreeObserver.registerFrameCommitCallback(this)
                                     return
@@ -369,7 +393,8 @@ class InitialStrokeDrawingTest {
                 }
             }
             val samples = heartbeat.sorted()
-            return OpenResult(ready, latency, samples[(samples.lastIndex * .95).toInt()], samples.last(), tileLatency, reusedGeometry, pendingObserved, diskTileHit)
+            return OpenResult(ready, firstInk, latency, samples[(samples.lastIndex * .95).toInt()], samples.last(),
+                tileLatency, reusedGeometry, pendingObserved, diskTileHit)
         } finally { if (sharedStore == null) ins.runOnMainSync { store.clear() } }
     }
 

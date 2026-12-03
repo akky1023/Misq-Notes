@@ -31,7 +31,7 @@ internal object InitialStrokeDrawing {
         val pictures: List<Picture>,
         val geometry: Map<Stroke, LocalStrokeGeometry>,
     )
-    private data class GroupRecording(val picture: Picture, val geometry: Map<Stroke, LocalStrokeGeometry>)
+    private data class GroupRecording(val pictures: List<Picture>, val geometry: Map<Stroke, LocalStrokeGeometry>)
 
     fun needsPreparation(entries: List<Pair<Long, EditorStroke>>): Boolean =
         entries.sumOf { it.second.inkOrNull?.inputs?.size?.toLong() ?: 0L } >= MIN_POINTS
@@ -43,6 +43,7 @@ internal object InitialStrokeDrawing {
         transform: Matrix,
         workerLimit: Int? = null,
         maxGeometryBytes: Long = geometryBudget,
+        onPrefix: ((Picture) -> Unit)? = null,
     ): Recording = coroutineScope {
         require(workerLimit == null || workerLimit == DEFAULT_WORKERS || workerLimit == MAX_WORKERS)
         require(maxGeometryBytes in 0..geometryBudget)
@@ -50,38 +51,46 @@ internal object InitialStrokeDrawing {
         val limit = workerLimit ?: recommendedWorkers(totalPoints)
         val groups = groups(entries, totalPoints, limit)
         val groupBudget = maxGeometryBytes / groups.size
-        val recorded = groups.map { group -> async(workers) {
+        val recorded = groups.mapIndexed { index, group -> async(workers) {
             val renderer = InkStrokeRenderer.createForDisplay().apply { retainVisible(emptyList()) }
-            val drawing = Picture()
-            val canvas = drawing.beginRecording(width, height)
             val matrix = Matrix(transform)
             val prepared = IdentityHashMap<Stroke, LocalStrokeGeometry>()
             var bytes = 0L
-            try {
-                canvas.concat(matrix)
-                for ((_, entry) in group) {
-                    ensureActive()
-                    val image = entry.image
-                    if (image != null) EmbeddedImages.draw(canvas, image)
-                    else {
-                        val stroke = entry.ink
-                        val geometry = prepared[stroke] ?: renderer.geometry(stroke)
-                        renderer.drawPrepared(canvas, geometry, matrix)
-                        if (bytes < groupBudget && stroke !in prepared) {
-                            val weight = geometryBytes(geometry)
-                            if (weight <= groupBudget - bytes) {
-                                prepared[stroke] = geometry
-                                bytes += weight
+            fun recordPicture(strokes: List<Pair<Long, EditorStroke>>): Picture {
+                val drawing = Picture()
+                val canvas = drawing.beginRecording(width, height)
+                try {
+                    canvas.concat(matrix)
+                    for ((_, entry) in strokes) {
+                        ensureActive()
+                        val image = entry.image
+                        if (image != null) EmbeddedImages.draw(canvas, image)
+                        else {
+                            val stroke = entry.ink
+                            val geometry = prepared[stroke] ?: renderer.geometry(stroke)
+                            renderer.drawPrepared(canvas, geometry, matrix)
+                            if (bytes < groupBudget && stroke !in prepared) {
+                                val weight = geometryBytes(geometry)
+                                if (weight <= groupBudget - bytes) {
+                                    prepared[stroke] = geometry
+                                    bytes += weight
+                                }
                             }
                         }
                     }
-                }
-            } finally { drawing.endRecording() }
-            GroupRecording(drawing, prepared)
+                } finally { drawing.endRecording() }
+                return drawing
+            }
+            val pictures = if (index == 0 && entries.size > 1 && onPrefix != null) {
+                val prefix = recordPicture(group.subList(0, 1))
+                onPrefix(prefix)
+                if (group.size == 1) listOf(prefix) else listOf(prefix, recordPicture(group.subList(1, group.size)))
+            } else listOf(recordPicture(group))
+            GroupRecording(pictures, prepared)
         } }.awaitAll()
         val prepared = IdentityHashMap<Stroke, LocalStrokeGeometry>()
         recorded.forEach { prepared.putAll(it.geometry) }
-        Recording(recorded.map { it.picture }, prepared)
+        Recording(recorded.flatMap { it.pictures }, prepared)
     }
 
     fun draw(canvas: Canvas, pictures: List<Picture>) {

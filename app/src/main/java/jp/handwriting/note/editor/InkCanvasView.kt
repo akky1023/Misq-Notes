@@ -64,6 +64,8 @@ class InkCanvasView(
         private set
     internal var initialInkPreparing = false
         private set
+    internal var hasDrawnInitialInkPrefix = false
+        private set
     internal val hasVisibleInitialTail get() = visibleInitialTail.isNotEmpty()
     @androidx.annotation.VisibleForTesting
     internal var beforeInitialInkPublish: (suspend () -> Unit)? = null
@@ -71,6 +73,8 @@ class InkCanvasView(
     internal var initialInkWorkerLimit: Int? = null
     @androidx.annotation.VisibleForTesting
     internal var reuseInitialGeometryForTiles = true
+    @androidx.annotation.VisibleForTesting
+    internal var useInitialInkPrefix = true
     private var initialInkNoteId: String? = null
     private var initialInkFailed = false
     private var initialInkDiskTried = false
@@ -80,6 +84,7 @@ class InkCanvasView(
     private data class InitialInkViewport(val position: ViewPosition, val width: Int, val height: Int)
     private class InitialInkFrame(val viewport: InitialInkViewport, val entries: List<Pair<Long, EditorStroke>>) {
         var pictures: List<Picture>? = null
+        var prefix: Picture? = null
         var closedTiles: StrokeTileCache.ClosedTiles? = null
         var geometry: Map<Stroke, LocalStrokeGeometry> = emptyMap()
         fun takeGeometry(): Map<Stroke, LocalStrokeGeometry> = geometry.also { geometry = emptyMap() }
@@ -270,6 +275,7 @@ class InkCanvasView(
         initialInkJob?.cancel()
         initialInkJob = null
         initialInkFrame = null
+        hasDrawnInitialInkPrefix = false
     }
 
     private fun prepareInitialFrame(noteId: String?, visible: List<Pair<Long, EditorStroke>>, allowPrepare: Boolean): InitialInkFrame? {
@@ -315,9 +321,19 @@ class InkCanvasView(
                     }
                 }
                 val budget = if (reuseInitialGeometryForTiles) InitialStrokeDrawing.geometryBudget else 0L
-                val recording = InitialStrokeDrawing.record(request.entries, viewport.width, viewport.height, matrix, initialInkWorkerLimit, budget)
+                val publishPrefix: ((Picture) -> Unit)? = if (useInitialInkPrefix) { picture ->
+                    scope.launch {
+                        if (initialInkFrame === request && request.pictures == null) {
+                            request.prefix = picture
+                            completed.postInvalidateOnAnimation()
+                        }
+                    }
+                } else null
+                val recording = InitialStrokeDrawing.record(request.entries, viewport.width, viewport.height, matrix,
+                    initialInkWorkerLimit, budget, onPrefix = publishPrefix)
                 beforeInitialInkPublish?.invoke()
                 request.pictures = recording.pictures
+                request.prefix = null
                 request.geometry = recording.geometry
                 if (initialInkFrame === request) completed.postInvalidateOnAnimation()
             } catch (e: CancellationException) { throw e }
@@ -341,6 +357,7 @@ class InkCanvasView(
             // Finger panning also draws this view without going through changeListener.
             // Compare later navigation with the frame actually drawn, not the last notification.
             completedState = currentCompletedState()
+            hasDrawnInitialInkPrefix = false
             canvas.save()
             canvas.concat(strokeToView)
             paperBounds.set(model.viewport.position.left, model.viewport.position.top, model.viewport.right, model.viewport.bottom)
@@ -381,6 +398,10 @@ class InkCanvasView(
                 if (initial != null && initialInkJob?.isCompleted == true) {
                     clearInitialInkFrame()
                     completed.postInvalidateOnAnimation()
+                }
+                initial?.prefix?.takeIf { initialInkFrame === initial }?.let { prefix ->
+                    canvas.drawPicture(prefix)
+                    hasDrawnInitialInkPrefix = true
                 }
                 if (initial != null) drawTail(canvas, initial)
                 visibleInitialTail = if (initial == null) emptySet() else buildSet {
