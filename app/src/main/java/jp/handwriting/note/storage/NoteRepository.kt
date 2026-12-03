@@ -177,7 +177,8 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         val context = currentCoroutineContext()
         // Even a cache hit must verify the current on-disk pack and each requested body.
         val records = source.records(top, bottom, emptySet()) { context.ensureActive() }
-        val entries = if (previous == null) decodeVisible(records) else reuseDecodedViewport(records, previous)
+        val entries = if (previous == null) decodeVisible(records, openingViewport = true)
+            else reuseDecodedViewport(records, previous)
         context.ensureActive()
         retainDecodedViewport(id, entries)
         synchronized(this) { spatialSource = source }
@@ -198,7 +199,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
             }
         }
         val missing = records.filterIndexed { index, _ -> matching[index] == null }
-        val decoded = decodeVisible(missing).iterator()
+        val decoded = decodeVisible(missing, openingViewport = true).iterator()
         return matching.map { it ?: decoded.next() }
     }
 
@@ -243,6 +244,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     private suspend fun decodeVisible(
         records: List<ImmutableNoteStore.VerifiedStroke>,
         checkpoint: () -> Unit = {},
+        openingViewport: Boolean = false,
     ): List<OrderedEdits.Entry<EditorStroke>> = coroutineScope {
         if (records.isEmpty()) return@coroutineScope emptyList()
         suspend fun decode(record: ImmutableNoteStore.VerifiedStroke): OrderedEdits.Entry<EditorStroke> {
@@ -254,9 +256,12 @@ class NoteRepository internal constructor(private val files: NoteFiles,
             stroke.bounds
             return OrderedEdits.Entry(ref.id, stroke)
         }
-        val balancedBatchSize = (records.size - 1) / VISIBLE_DECODE_WORKERS + 1
         val dense = records.any { (_, bytes) -> bytes.size >= DENSE_INK_BYTES &&
             java.nio.ByteBuffer.wrap(bytes).int == INK_HEADER }
+        // Keep the wider worker pool for expensive foreground opens. Prefetch
+        // keeps its smaller batches so it competes less with pen input.
+        val workers = if (openingViewport && dense) openingDecodeWorkers else VISIBLE_DECODE_WORKERS
+        val balancedBatchSize = (records.size - 1) / workers + 1
         val batches = records.chunked(if (dense) balancedBatchSize else maxOf(32, balancedBatchSize))
         val batchWeights = if (dense) batches.map { batch -> batch.sumOf { it.bytes.size.toLong() } } else emptyList()
         // Fixed batches avoid per-stroke scheduling when their estimated costs are comparable.
@@ -267,7 +272,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
             val work = records.indices.sortedByDescending { records[it].bytes.size }
             val next = AtomicInteger()
             val decoded = arrayOfNulls<OrderedEdits.Entry<EditorStroke>>(records.size)
-            List(minOf(VISIBLE_DECODE_WORKERS, records.size)) {
+            List(minOf(workers, records.size)) {
                 async(visibleDecodeDispatcher) {
                     while (true) {
                         val task = next.getAndIncrement()
@@ -384,8 +389,9 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         private const val MAX_CACHED_STROKES = 4096
         private const val MAX_CACHED_POINTS = 256_000L
         private const val INK_HEADER = 0x484E5331
+        private val openingDecodeWorkers = if (Runtime.getRuntime().availableProcessors() >= 8) 6 else VISIBLE_DECODE_WORKERS
         @OptIn(ExperimentalCoroutinesApi::class)
-        private val visibleDecodeDispatcher = Dispatchers.Default.limitedParallelism(VISIBLE_DECODE_WORKERS)
+        private val visibleDecodeDispatcher = Dispatchers.Default.limitedParallelism(openingDecodeWorkers)
         fun encodeStroke(stroke: EditorStroke): ByteArray {
             stroke.image?.let { return it.encode() }
             val ink = stroke.ink
