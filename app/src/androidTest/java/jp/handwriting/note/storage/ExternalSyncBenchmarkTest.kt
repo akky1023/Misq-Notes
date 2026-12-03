@@ -13,6 +13,56 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class ExternalSyncBenchmarkTest {
+    @Test fun discoverAppendInLargeInventory() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("measureInventoryAppend") == "true")
+        val count = (args.getString("backgroundObjects") ?: "75000").toInt().also { require(it in 1..75000) }
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        val name = "append-inventory-${UUID.randomUUID()}"
+        val directory = File(context.cacheDir, "working-set-provider/$name")
+        val remote = File(directory, "misq-v3").also { check(it.mkdirs()) }
+        File(remote, ".virtual-object-count").writeText(count.toString())
+        val local = File(context.cacheDir, "append-store-$name")
+        try {
+            val tree = android.provider.DocumentsContract.buildTreeDocumentUri(
+                "net.neomenia.misqnotes.probe.tests.working-set", name)
+            val files = PackedDocumentFiles(context.contentResolver, tree, "misq-v3")
+            val listings = TimedCalls("listing")
+            val counted = object : PackedFiles by files {
+                override fun names(): Set<String> = listings.measure(files::names)
+            }
+            val source = ImmutableNoteStore(local)
+            val publisher = ImmutableNoteTransport(source, PackedDocumentFiles(context.contentResolver, tree, "misq-v3"))
+            val receiver = ImmutableNoteTransport(ImmutableNoteStore(File(local, "receiver")), counted)
+            val notes = mutableSetOf<String>()
+            check(receiver.withInventorySnapshot { receiver.noteIds() }.isEmpty())
+            publisher.withInventorySnapshot {
+                repeat(5) { trial ->
+                    val root = source.create(NoteInfo(UUID.randomUUID().toString(), "New notebook $trial", 0, 0))
+                    publisher.publish(root)
+                    notes.add(root.info.id)
+                    val previous = listings.snapshot()
+                    val start = System.nanoTime()
+                    receiver.withInventorySnapshot {
+                        check(receiver.noteIds() == notes)
+                        val elapsed = System.nanoTime() - start
+                        val listing = listings.snapshot().nanos - previous.nanos
+                        check(receiver.heads(root.info.id).single().id == root.id)
+                        instrumentation.sendStatus(0, Bundle().apply {
+                            putString("stream", "\nINVENTORY_APPEND trial=$trial files=${count * 2} totalMs=${elapsed / 1_000_000.0} " +
+                                "listingMs=${listing / 1_000_000.0} indexMs=${(elapsed - listing) / 1_000_000.0}\n")
+                        })
+                    }
+                }
+            }
+        } finally {
+            directory.deleteRecursively()
+            local.deleteRecursively()
+        }
+    }
+
     /** Reproduces the production listing path without touching selected folders or creating 150k files. */
     @Test fun repeatedLargeInventoryWithSmallNote() {
         val args = InstrumentationRegistry.getArguments()

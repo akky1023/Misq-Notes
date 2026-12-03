@@ -289,6 +289,27 @@ class ImmutableNoteStoreTest {
         assertEquals(listings + 1, remote.inventories)
     }
 
+    @Test fun inventoryRefreshReplacesRemovedAdvertisementsEvenWhenTheCountStaysTheSame() {
+        val source = ImmutableNoteStore(temp.newFolder())
+        val first = source.create(NoteInfo(UUID.randomUUID().toString(), "First", 0, 0))
+        val second = source.create(NoteInfo(UUID.randomUUID().toString(), "Second", 0, 0))
+        val remote = Memory()
+        ImmutableNoteTransport(source, remote).publishAll(listOf(first, second))
+        val firstName = remote.data.keys.single { it.startsWith("commit-${first.info.id}-") }
+        val secondName = remote.data.keys.single { it.startsWith("commit-${second.info.id}-") }
+        val secondBytes = checkNotNull(remote.data.remove(secondName))
+        val receiver = ImmutableNoteTransport(ImmutableNoteStore(temp.newFolder()), remote)
+        assertEquals(setOf(first.info.id), receiver.noteIds())
+
+        remote.data.remove(firstName)
+        remote.data[secondName] = secondBytes
+        receiver.withInventorySnapshot {
+            assertEquals(setOf(second.info.id), receiver.noteIds())
+            assertTrue(receiver.heads(first.info.id).isEmpty())
+            assertEquals(second.id, receiver.heads(second.info.id).single().id)
+        }
+    }
+
     @Test fun concurrentRemoteFetchRefreshesThePublicationInventoryBeforeContinuing() {
         val store = ImmutableNoteStore(temp.newFolder())
         val root = store.create(NoteInfo(UUID.randomUUID().toString(), "Local note", 0, 0))

@@ -11,7 +11,7 @@ import kotlin.concurrent.withLock
 internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, private val remote: PackedFiles) {
     @Volatile private var inventory: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val sealed = mutableMapOf<String, String>()
-    private var sealCandidates = emptyMap<String, List<String>>()
+    private val sealCandidates = mutableMapOf<String, MutableList<String>>()
     private val commits = mutableMapOf<String, MutableMap<String, MutableList<String>>>()
     @Volatile private var acknowledged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val syncLock = ReentrantLock()
@@ -93,6 +93,13 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         val hash = name.substring(44, 108)
         commits.getOrPut(noteId) { mutableMapOf() }.getOrPut(hash) { mutableListOf() }.add(name)
     }
+    private fun indexName(name: String) {
+        when {
+            name.startsWith("seal-") && name.matches(SEAL) ->
+                sealCandidates.getOrPut("o-${name.substring(5, 69)}") { mutableListOf() }.add(name)
+            name.startsWith("commit-") && name.matches(COMMIT) -> indexCommit(name)
+        }
+    }
     @Synchronized private fun commitCopies(noteId: String, hash: String): List<String> =
         commits[noteId]?.get(hash)?.toList().orEmpty()
 
@@ -100,7 +107,8 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         commits[noteId]?.mapValues { it.value.toList() }.orEmpty()
 
     @Synchronized private fun rememberObject(id: String, name: String, seal: String) {
-        inventory.add(name); inventory.add(seal)
+        inventory.add(name)
+        if (inventory.add(seal)) indexName(seal)
         sealed[id] = name
         snapshot.get()?.publication?.let { probe ->
             probe.rememberWritten(name)
@@ -110,21 +118,21 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
     @Synchronized private fun refresh() {
         if (snapshot.get() != null) return
         val next = remote.names()
-        if (inventory == next) return
+        val previous = inventory
+        if (next.size >= previous.size && next.containsAll(previous)) {
+            if (next.size == previous.size) return
+            inventoryRevision++
+            // Most writers only append. Keep the verified seals and existing name indexes.
+            next.forEach { name -> if (previous.add(name)) indexName(name) }
+            return
+        }
         inventoryRevision++
         val lostSeal = sealed.entries.removeAll { (_, name) -> name !in next || sealName(name) !in next }
         if (lostSeal) acknowledged = java.util.concurrent.ConcurrentHashMap.newKeySet()
         inventory = java.util.concurrent.ConcurrentHashMap.newKeySet<String>().apply { addAll(next) }
         commits.clear()
-        val seals = mutableMapOf<String, MutableList<String>>()
-        for (name in inventory) {
-            when {
-                name.startsWith("seal-") && name.matches(SEAL) ->
-                    seals.getOrPut("o-${name.substring(5, 69)}") { mutableListOf() }.add(name)
-                name.startsWith("commit-") && name.matches(COMMIT) -> indexCommit(name)
-            }
-        }
-        sealCandidates = seals
+        sealCandidates.clear()
+        inventory.forEach(::indexName)
     }
     /** Validate a seal when its object is needed by a published or received revision. */
     @Synchronized private fun sealedBody(id: String): String? {
