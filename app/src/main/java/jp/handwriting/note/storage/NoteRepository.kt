@@ -49,18 +49,19 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     }
     private val thumbnailKeys = mutableMapOf<String, Pair<NotePaper, List<String>>>()
     // Retain Ink's outline cache between saves instead of rebuilding the entire preview per pen lift.
+    private val thumbnailRenderLock = Any()
     private val thumbnailRenderer by lazy { InkStrokeRenderer.create() }
     private var recent: LoadedNote? = null
     private var spatialSource: SpatialNoteSource? = null
     private val opening = Mutex()
     fun list(): List<NoteSummary> = listWithDeleted().notes
     @Synchronized internal fun listWithDeleted() = files.format3.listing()
-    @Synchronized fun create(title: String, paper: NotePaper = NotePaper()): NoteManifest {
+    fun create(title: String, paper: NotePaper = NotePaper()): NoteManifest {
         lateinit var created: NoteManifest
-        persist {
-            created = files.create(title, paper = paper)
+        synchronized(this) {
+            persist { created = files.create(title, paper = paper) }
         }
-        thumbnail(NoteSnapshot(created, emptyList()))
+        immutablePreview(created.info.id)
         return created
     }
     @Synchronized internal fun copyConflict(store: NoteConflicts, conflict: NoteConflict, title: String): NoteManifest {
@@ -120,10 +121,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         val source = synchronized(this) { files.spatial(id) } ?: return files.thumbnail(id)
         // Provider reads and native outline generation never hold the editor's save lock.
         val entries = source.load(0f, 1000f, emptySet()) { ref, bytes -> OrderedEdits.Entry(ref.id, decodeStroke(ref.storageId, bytes)) }
-        synchronized(this) {
-            if (files.format3.store.current(id)?.id == source.revisionId)
-                thumbnail(NoteSnapshot(source.manifest, entries), alreadyLoaded = true, expectedRevision = source.revisionId)
-        }
+        thumbnail(source.manifest.info, entries, source.revisionId)
         return files.thumbnail(id)
     }
     fun updatePreview(snapshot: NoteSnapshot) { immutablePreview(snapshot.manifest.info.id) }
@@ -201,39 +199,67 @@ class NoteRepository internal constructor(private val files: NoteFiles,
             OrderedEdits.Entry(ref.id, decodeStroke(ref.storageId, bytes))
         }, recovered,
     )
-    private fun thumbnail(snapshot: NoteSnapshot, alreadyLoaded: Boolean = false, expectedRevision: String? = null) {
-        val info = snapshot.manifest.info
-        val source = if (alreadyLoaded) null else files.spatial(info.id)?.takeIf { it.manifest.info.id == info.id && snapshot.entries.size < snapshot.manifest.strokes.size }
-        val missing = source?.load(0f, 1000f, snapshot.entries.map { it.id }.toSet()) { ref, bytes ->
-            OrderedEdits.Entry(ref.id, decodeStroke(ref.storageId, bytes))
-        }.orEmpty()
-        val entries = (snapshot.entries + missing).filter { entry -> entry.value.bounds?.let { it.xMax >= 0 && it.yMax >= 0 && it.xMin <= 1000 && it.yMin <= 1000 } == true }
+    private fun thumbnail(info: NoteInfo, strokes: List<OrderedEdits.Entry<EditorStroke>>, expectedRevision: String) {
+        val entries = strokes.filter { entry -> entry.value.bounds?.let { it.xMax >= 0 && it.yMax >= 0 && it.xMin <= 1000 && it.yMin <= 1000 } == true }
         val previewPaper = NotePaper(color = info.paper.color)
         val key = previewPaper to entries.map { it.value.storageId }
         val target = files.thumbnail(info.id)
-        if (target.exists() && (thumbnailKeys[info.id] == key || (info.id !in thumbnailKeys && files.thumbnailIsCurrent(info.id)))) {
-            thumbnailKeys[info.id] = key
-            if (!files.thumbnailIsCurrent(info.id)) persist { files.markThumbnailCurrent(info.id, expectedRevision) }
-            return
+        synchronized(this) {
+            if (files.format3.store.current(info.id)?.id != expectedRevision) return
+            if (target.exists()) {
+                val current = files.thumbnailIsCurrent(info.id)
+                val previousKey = thumbnailKeys[info.id]
+                if (previousKey == key || (previousKey == null && current)) {
+                    if (current) thumbnailKeys[info.id] = key
+                    else publishThumbnail(info.id, expectedRevision) {
+                        files.markThumbnailCurrent(info.id, expectedRevision)
+                        thumbnailKeys[info.id] = key
+                    }
+                    return
+                }
+            }
         }
         // A preview is a disposable cache; it must never prevent the note from being saved.
         runCatching {
-            val bitmap = createBitmap(320, 320)
+            val directory = checkNotNull(target.parentFile)
+            if (!directory.isDirectory) directory.mkdirs()
+            val temporary = File.createTempFile(".thumbnail-", ".tmp", directory)
             try {
-                val canvas = Canvas(bitmap); val transform = Matrix().apply { setScale(0.32f, 0.32f) }
-                canvas.concat(transform)
-                canvas.drawColor(previewPaper.color)
-                entries.sortedBy { it.id }.forEach {
-                    if (it.value.image != null) EmbeddedImages.draw(canvas, checkNotNull(it.value.image))
-                    else thumbnailRenderer.draw(canvas, it.value.ink, transform)
+                if (entries.isEmpty()) renderThumbnail(temporary, previewPaper.color, entries)
+                else synchronized(thumbnailRenderLock) { renderThumbnail(temporary, previewPaper.color, entries) }
+                publishThumbnail(info.id, expectedRevision) {
+                    Files.move(temporary.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+                    files.markThumbnailCurrent(info.id, expectedRevision)
+                    thumbnailKeys[info.id] = key
                 }
-                val temporary = File(target.path + ".tmp")
-                check(target.parentFile!!.isDirectory || target.parentFile!!.mkdirs())
-                FileOutputStream(temporary).use { output -> check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)); output.fd.sync() }
-                Files.move(temporary.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
-                persist { files.markThumbnailCurrent(info.id, expectedRevision) }
-                thumbnailKeys[info.id] = key
-            } finally { bitmap.recycle() }
+            } finally { temporary.delete() }
+        }
+    }
+    private fun publishThumbnail(id: String, expectedRevision: String, publish: () -> Unit) {
+        synchronized(this) {
+            if (files.format3.store.current(id)?.id != expectedRevision) return
+            // Remote incoming revisions can change the head without taking the repository lock.
+            persist {
+                if (files.format3.store.current(id)?.id == expectedRevision) publish()
+            }
+        }
+    }
+    private fun renderThumbnail(target: File, color: Int, entries: List<OrderedEdits.Entry<EditorStroke>>) {
+        val bitmap = createBitmap(320, 320)
+        try {
+            val canvas = Canvas(bitmap); val transform = Matrix().apply { setScale(0.32f, 0.32f) }
+            canvas.concat(transform)
+            canvas.drawColor(color)
+            entries.sortedBy { it.id }.forEach {
+                if (it.value.image != null) EmbeddedImages.draw(canvas, checkNotNull(it.value.image))
+                else thumbnailRenderer.draw(canvas, it.value.ink, transform)
+            }
+            FileOutputStream(target).use { output ->
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+                output.fd.sync()
+            }
+        } finally {
+            bitmap.recycle()
         }
     }
     companion object {

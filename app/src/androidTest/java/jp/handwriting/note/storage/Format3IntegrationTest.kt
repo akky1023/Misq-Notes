@@ -360,6 +360,29 @@ class Format3IntegrationTest {
             assertFalse(library.thumbnailCurrent(manifest.info.id))
         }
     }
+    @Test fun previewDiscardsItsFileWhenTheHeadChangesBeforePublication() = runBlocking {
+        fixture { _, storage, manifest, _ ->
+            val files = storage.noteFiles()
+            val id = manifest.info.id
+            var replaceHead = true
+            val repository = NoteRepository(files, persist = { publish ->
+                storage.write {
+                    if (replaceHead) {
+                        replaceHead = false
+                        files.rename(id, "Changed before publishing preview")
+                    }
+                    publish()
+                }
+            })
+            val target = repository.preview(id)
+            assertFalse(replaceHead)
+            assertEquals("Changed before publishing preview", files.read(id).manifest.info.title)
+            assertFalse(target.exists())
+            assertFalse(files.thumbnailIsCurrent(id))
+            assertTrue(repository.preview(id).exists())
+            assertTrue(files.thumbnailIsCurrent(id))
+        }
+    }
     @Test fun divergentAppendIsResolvedThroughExistingConflictHandlingWithoutLosingEitherParent() = runBlocking {
         fixture(external = true) { folder, storage, manifest, _ ->
             assertTrue(storage.awaitSync())
