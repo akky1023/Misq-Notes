@@ -58,8 +58,11 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     private var recent: LoadedNote? = null
     private var spatialSource: SpatialNoteSource? = null
     private val opening = Mutex()
-    private data class ViewportKey(val noteId: String, val strokeContentId: String, val position: ViewPosition, val bottom: Float)
-    private data class DecodedViewport(val key: ViewportKey, val entries: List<OrderedEdits.Entry<EditorStroke>>)
+    private data class DecodedViewport(
+        val noteId: String,
+        val strokeContentId: String,
+        val entries: List<OrderedEdits.Entry<EditorStroke>>,
+    )
     private var lastDecodedViewport: DecodedViewport? = null
     fun list(): List<NoteSummary> = listWithDeleted().notes
     @Synchronized internal fun listWithDeleted() = files.format3.listing()
@@ -174,25 +177,33 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         val viewport = position ?: manifest.info.position
         val top = viewport.top
         val bottom = top + Viewport.WIDTH * aspect / viewport.zoom
-        val key = ViewportKey(id, source.strokeContentId, viewport, bottom)
-        val previous = lastDecodedViewport?.takeIf { it.key == key }
+        val contentId = source.strokeContentId
+        val previous = lastDecodedViewport?.takeIf { it.noteId == id && it.strokeContentId == contentId }
         lastDecodedViewport = null
         val context = currentCoroutineContext()
         // Even a cache hit must verify the current on-disk pack and each requested body.
         val records = source.records(top, bottom, emptySet()) { context.ensureActive() }
-        val cached = previous?.takeIf { decoded ->
-            decoded.entries.size == records.size && records.indices.all { index ->
-                val ref = records[index].first
-                val entry = decoded.entries[index]
-                ref.id == entry.id && ref.storageId == entry.value.storageId
-            }
-        }
-        val entries = cached?.entries ?: decodeVisible(records)
+        val entries = if (previous == null) decodeVisible(records) else reuseDecodedViewport(records, previous.entries)
         context.ensureActive()
-        if (cached != null || canRetainViewport(entries)) lastDecodedViewport = cached ?: DecodedViewport(key, entries)
+        if (canRetainViewport(entries)) lastDecodedViewport = DecodedViewport(id, contentId, entries)
         synchronized(this) { spatialSource = source }
         LoadedNote(manifest, entries, source.recovered, partial = entries.size < manifest.strokes.size,
-            contentBottom = source.bottom, immutableRevisionId = source.revisionId, strokeContentId = source.strokeContentId)
+            contentBottom = source.bottom, immutableRevisionId = source.revisionId, strokeContentId = contentId)
+    }
+
+    private suspend fun reuseDecodedViewport(
+        records: List<Pair<StrokeRef, ByteArray>>,
+        previous: List<OrderedEdits.Entry<EditorStroke>>,
+    ): List<OrderedEdits.Entry<EditorStroke>> {
+        // Both lists are ordered by stroke ID. A changed viewport can overlap part of the last one.
+        var before = 0
+        val matching = records.map { (ref, _) ->
+            while (before < previous.size && previous[before].id < ref.id) before++
+            previous.getOrNull(before)?.takeIf { it.id == ref.id && it.value.storageId == ref.storageId }
+        }
+        val missing = records.filterIndexed { index, _ -> matching[index] == null }
+        val decoded = decodeVisible(missing).iterator()
+        return matching.map { it ?: decoded.next() }
     }
 
     private fun canRetainViewport(entries: List<OrderedEdits.Entry<EditorStroke>>): Boolean {

@@ -79,6 +79,7 @@ class OptimizationDeviceBenchmarkTest {
         assumeTrue(args.getString("measureRepeatNoteDecode") == "true")
         val trials = (args.getString("reopenTrials") ?: "3").toInt().also { require(it in 1..10) }
         val rename = args.getString("renameBeforeRepeatDecode") == "true"
+        val shift = args.getString("shiftBeforeRepeatDecode") == "true"
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         check(context.packageName == "net.neomenia.misqnotes.probe")
@@ -95,12 +96,14 @@ class OptimizationDeviceBenchmarkTest {
                 val title = "Renamed viewport $trial"
                 if (rename) repository.rename(base.info.id, title)
                 val repeatStart = System.nanoTime()
-                val reopened = repository.loadVisible(base.info.id, 1f)
+                val position = if (shift) ViewPosition(top = 60f) else null
+                val reopened = repository.loadVisible(base.info.id, 1f, position)
                 val repeatMs = (System.nanoTime() - repeatStart) / 1_000_000.0
                 if (rename) assertEquals(title, reopened.manifest.info.title)
                 assertEquals(refs, first.entries.map { StrokeRef(it.id, it.value.storageId) })
-                assertEquals(refs, reopened.entries.map { StrokeRef(it.id, it.value.storageId) })
-                val reused = first.entries.zip(reopened.entries).count { (before, after) -> before.value === after.value }
+                assertEquals(if (shift) refs.drop(12) else refs, reopened.entries.map { StrokeRef(it.id, it.value.storageId) })
+                val earlier = first.entries.associateBy { it.id }
+                val reused = reopened.entries.count { earlier[it.id]?.value === it.value }
                 instrumentation.sendStatus(0, Bundle().apply {
                     putString("stream", "\nREOPEN_DECODE trial=$trial firstMs=$firstMs repeatMs=$repeatMs reused=$reused\n")
                 })

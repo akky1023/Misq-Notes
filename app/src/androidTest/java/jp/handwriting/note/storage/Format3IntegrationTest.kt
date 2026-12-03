@@ -122,13 +122,22 @@ class Format3IntegrationTest {
 
             val shifted = position.copy(left = 60f)
             val moved = repository.loadVisible(id, 1f, shifted)
-            assertNotSame(repeated.entries.single().value, moved.entries.single().value)
+            assertSame(repeated.entries.single().value, moved.entries.single().value)
             assertEquals(repeated.immutableRevisionId, moved.immutableRevisionId)
 
+            val expanded = repository.loadVisible(id, 2f, shifted)
+            assertEquals(listOf(1L, 2L), expanded.entries.map { it.id })
+            assertSame(moved.entries.single().value, expanded.entries.first().value)
+            val lower = repository.loadVisible(id, 1f, shifted.copy(top = 320f))
+            assertEquals(listOf(2L), lower.entries.map { it.id })
+            assertSame(expanded.entries.last().value, lower.entries.single().value)
+
+            val returned = repository.loadVisible(id, 1f, shifted)
+            assertNotSame(moved.entries.single().value, returned.entries.single().value)
             repository.rename(id, "changed revision")
             val renamed = repository.loadVisible(id, 1f, shifted)
-            assertSame(moved.entries.single().value, renamed.entries.single().value)
-            assertNotEquals(moved.immutableRevisionId, renamed.immutableRevisionId)
+            assertSame(returned.entries.single().value, renamed.entries.single().value)
+            assertNotEquals(returned.immutableRevisionId, renamed.immutableRevisionId)
             assertEquals("changed revision", renamed.manifest.info.title)
 
             val store = files.format3.store
@@ -154,7 +163,7 @@ class Format3IntegrationTest {
                 file.seek(lastByte)
                 file.write(changed)
             }
-            val failure = runCatching { repository.loadVisible(id, 1f, shifted) }.exceptionOrNull()
+            val failure = runCatching { repository.loadVisible(id, 2f, shifted) }.exceptionOrNull()
             assertTrue("Corrupt pack must fail even with cached ink", failure is IllegalArgumentException)
         }
     }
