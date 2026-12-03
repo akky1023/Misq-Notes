@@ -224,6 +224,25 @@ class InitialStrokeDrawingTest {
         }
     }
 
+    @Test fun reopenDenseNoteFromDiskTiles() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("measureDiskOpening") == "true")
+        val trials = (args.getString("trials") ?: "3").toInt().also { require(it in 1..10) }
+        withDenseNote { directory, id ->
+            val cache = directory.resolve("tile-cache").also { check(it.mkdir()) }
+            runInitialOpen(directory, id, prepare = true, measureTiles = true, closeAfterFrame = true, diskDirectory = cache)
+            repeat(trials) { trial ->
+                for (useDisk in listOf(trial % 2 != 0, trial % 2 == 0)) {
+                    val result = runInitialOpen(directory, id, prepare = true, measureTiles = true,
+                        diskDirectory = cache, readDisk = useDisk, expectedPreparation = if (useDisk) null else true)
+                    assertEquals(useDisk, result.diskTileHit)
+                    ins.sendStatus(0, Bundle().apply { putString("stream", "\nPERF dense-disk-open disk=$useDisk trial=$trial " +
+                        "readyUs=${result.ready / 1000} firstFrameUs=${result.firstFrame / 1000} tileFrameUs=${result.tileFrame / 1000}\n") })
+                }
+            }
+        }
+    }
+
     private data class OpenResult(
         val ready: Long,
         val firstFrame: Long,
@@ -232,6 +251,7 @@ class InitialStrokeDrawingTest {
         val tileFrame: Long,
         val reusedGeometry: Int,
         val prepared: Boolean,
+        val diskTileHit: Boolean,
     )
 
     private fun runInitialOpen(
@@ -245,6 +265,8 @@ class InitialStrokeDrawingTest {
         sharedStore: ViewModelStore? = null,
         closeAfterFrame: Boolean = false,
         expectedPreparation: Boolean? = prepare,
+        diskDirectory: File? = null,
+        readDisk: Boolean = true,
     ): OpenResult {
         val store = sharedStore ?: ViewModelStore()
         try {
@@ -263,9 +285,10 @@ class InitialStrokeDrawingTest {
             var tileLatency = 0L
             var reusedGeometry = 0
             var pendingObserved = false
+            var diskTileHit = false
             ActivityScenario.launch(PerformanceActivity::class.java).use { scenario ->
                 lateinit var view: InkCanvasView
-                if (sharedStore != null) {
+                if (sharedStore != null || diskDirectory != null) {
                     val measured = CountDownLatch(1)
                     scenario.onActivity { activity ->
                         activity.setShowWhenLocked(true); activity.setTurnScreenOn(true)
@@ -282,6 +305,7 @@ class InitialStrokeDrawingTest {
                     assertTrue("Could not measure activity content", measured.await(10, TimeUnit.SECONDS))
                 }
                 scenario.onActivity { activity ->
+                    if (diskDirectory != null && readDisk) model.closedTileDisk = ClosedStrokeTileDisk(diskDirectory)
                     activity.setShowWhenLocked(true); activity.setTurnScreenOn(true)
                     activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     val started = SystemClock.elapsedRealtimeNanos()
@@ -335,15 +359,17 @@ class InitialStrokeDrawingTest {
                 assertTrue("Complete tile frame was never submitted", tilesReady.await(30, TimeUnit.SECONDS))
                 scenario.onActivity {
                     expectedPreparation?.let { assertEquals(it, pendingObserved) }
+                    if (diskDirectory != null) diskTileHit = view.restoredInitialDiskTiles
                     afterFirstFrame?.invoke(model, view)
                     if (closeAfterFrame) model.closeNote()
                 }
                 if (closeAfterFrame) runBlocking {
                     withTimeout(15000) { model.workspace.first { it.current == null && !it.working } }
+                    if (diskDirectory != null) withTimeout(15000) { checkNotNull(model.closedTileDiskWrite).join() }
                 }
             }
             val samples = heartbeat.sorted()
-            return OpenResult(ready, latency, samples[(samples.lastIndex * .95).toInt()], samples.last(), tileLatency, reusedGeometry, pendingObserved)
+            return OpenResult(ready, latency, samples[(samples.lastIndex * .95).toInt()], samples.last(), tileLatency, reusedGeometry, pendingObserved, diskTileHit)
         } finally { if (sharedStore == null) ins.runOnMainSync { store.clear() } }
     }
 

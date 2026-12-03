@@ -19,18 +19,17 @@ internal class StrokeTileCache(
     private val maxBytes: Long = minOf(80L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 3),
 ) {
     init { require(maxBytes >= 8L * 1024 * 1024) }
-    companion object { internal const val SIZE = 256; private const val PAD = 2 }
+    companion object { internal const val SIZE = 256; internal const val PAD = 2 }
     private data class Key(val x: Int, val y: Int)
     private data class Item(val id: Long, val stroke: EditorStroke, val selected: Boolean,
         val dx: Float, val dy: Float, val factor: Float)
     private data class Tile(val bitmap: Bitmap, val items: List<Item>)
-    private data class StrokeIdentity(val id: Long, val storageId: String)
-    private data class ClosedTile(val bitmap: Bitmap, val strokes: List<StrokeIdentity>)
-    internal sealed interface ClosedTiles
-    private class ClosedFrame(
+    internal data class StrokeIdentity(val id: Long, val storageId: String)
+    internal data class ClosedTile(val x: Int, val y: Int, val bitmap: Bitmap, val strokes: List<StrokeIdentity>)
+    internal class ClosedTiles(
         val noteId: String, val revision: String, val position: ViewPosition, val width: Int, val height: Int,
-        val resolution: Float, val strokes: List<StrokeIdentity>, val tiles: Map<Key, ClosedTile>,
-    ) : ClosedTiles
+        val resolution: Float, val strokes: List<StrokeIdentity>, val tiles: List<ClosedTile>,
+    )
     internal sealed interface CompletedTiles
     private class StoredTiles(
         val noteId: String, val resolution: Float, val bytes: Long,
@@ -90,15 +89,15 @@ internal class StrokeTileCache(
         val budget = minOf(16L * 1024 * 1024, maxBytes / 4)
         if (captured.isEmpty() || captured.values.sumOf { it.bitmap.allocationByteCount.toLong() } > budget ||
             captured.values.any { tile -> tile.items.any { it.selected } }) return null
-        return ClosedFrame(noteId, revision, position, width, height, resolution,
-            entries.map { (id, stroke) -> StrokeIdentity(id, stroke.storageId) }, captured.mapValues { (_, tile) ->
-                ClosedTile(tile.bitmap, tile.items.map { StrokeIdentity(it.id, it.stroke.storageId) })
+        return ClosedTiles(noteId, revision, position, width, height, resolution,
+            entries.map { (id, stroke) -> StrokeIdentity(id, stroke.storageId) }, captured.map { (key, tile) ->
+                ClosedTile(key.x, key.y, tile.bitmap, tile.items.map { StrokeIdentity(it.id, it.stroke.storageId) })
             })
     }
 
     fun restoreAfterReopen(snapshot: ClosedTiles?, noteId: String?, revision: String?, position: ViewPosition,
         width: Int, height: Int, entries: List<Pair<Long, EditorStroke>>): Boolean {
-        val saved = snapshot as? ClosedFrame ?: return false
+        val saved = snapshot ?: return false
         if (saved.noteId != noteId || saved.revision != revision || saved.position != position ||
             saved.width != width || saved.height != height || saved.strokes.size != entries.size) return false
         if (!entries.indices.all { i ->
@@ -106,13 +105,13 @@ internal class StrokeTileCache(
             saved.strokes[i].id == id && saved.strokes[i].storageId == stroke.storageId
         }) return false
         val strokesById = entries.toMap()
-        val rebound = saved.tiles.mapValues { (_, tile) ->
+        val rebound = saved.tiles.associate { tile ->
             val items = tile.strokes.map { key ->
                 val stroke = strokesById[key.id] ?: return false
                 if (key.storageId != stroke.storageId) return false
                 Item(key.id, stroke, false, 0f, 0f, 1f)
             }
-            Tile(tile.bitmap, items)
+            Key(tile.x, tile.y) to Tile(tile.bitmap, items)
         }
         close()
         activeNoteId = noteId
@@ -136,14 +135,7 @@ internal class StrokeTileCache(
             fallback(canvas); return
         }
         val scale = width / Viewport.WIDTH * position.zoom
-        fun estimate(factor: Double) = (width*factor+2*SIZE)*(height*factor+2*SIZE)*4
-        var factor = 1.0
-        if (estimate(factor) > maxBytes * .75) {
-            var low = 0.0; var high = 1.0
-            repeat(20) { val middle=(low+high)/2; if (estimate(middle)<=maxBytes*.75) low=middle else high=middle }
-            factor = low
-        }
-        val desired = scale * factor.toFloat()
+        val desired = resolutionFor(position, width, height)
         val now = SystemClock.uptimeMillis()
         val saved = completed as? StoredTiles
         if (tiles.isEmpty() && saved != null && saved.noteId == noteId &&
@@ -226,6 +218,15 @@ internal class StrokeTileCache(
             }
         }
         if (fallbackTiles != 0) canvas.withSave { clipPath(missing); fallback(this) }
+    }
+
+    fun resolutionFor(position: ViewPosition, width: Int, height: Int): Float {
+        val scale = width / Viewport.WIDTH * position.zoom
+        fun estimate(factor: Double) = (width*factor+2*SIZE)*(height*factor+2*SIZE)*4
+        if (estimate(1.0) <= maxBytes * .75) return scale
+        var low = 0.0; var high = 1.0
+        repeat(20) { val middle=(low+high)/2; if (estimate(middle)<=maxBytes*.75) low=middle else high=middle }
+        return scale * low.toFloat()
     }
 
     private fun remove(key: Key) { tiles.remove(key)?.let { bytes -= it.bitmap.allocationByteCount } }

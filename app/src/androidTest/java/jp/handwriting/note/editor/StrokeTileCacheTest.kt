@@ -13,6 +13,7 @@ import androidx.ink.brush.StockBrushes
 import androidx.ink.strokes.MutableStrokeInputBatch
 import androidx.ink.strokes.Stroke
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -220,6 +221,43 @@ class StrokeTileCacheTest {
             reopened.settle()
             reopened.compare()
         } finally { original.close(); reopened.close() }
+    }
+
+    @Test fun diskTilesRoundTripExactlyAndRejectChangedRevisionOrPayload() = runBlocking {
+        val scene = Scene()
+        val directory = kotlin.io.path.createTempDirectory(ins.targetContext.cacheDir.toPath(), "disk-tiles-").toFile()
+        try {
+            scene.settle()
+            lateinit var frame: StrokeTileCache.ClosedTiles
+            ins.runOnMainSync {
+                frame = checkNotNull(scene.cache.captureForReopen(scene.noteId, "revision", scene.position, 512, 512, scene.entries))
+            }
+            val disk = ClosedStrokeTileDisk(directory)
+            disk.write(frame)
+            suspend fun read(revision: String = frame.revision, width: Int = frame.width) =
+                ClosedStrokeTileDisk(directory).read(frame.noteId, revision, frame.position, width, frame.height, frame.resolution, frame.strokes)
+
+            val roundTrip = checkNotNull(read())
+            assertEquals(frame.tiles.size, roundTrip.tiles.size)
+            frame.tiles.zip(roundTrip.tiles).forEach { (original, restored) ->
+                assertEquals(original.strokes, restored.strokes)
+                assertTrue("The cached premultiplied pixels must round-trip exactly", original.bitmap.sameAs(restored.bitmap))
+                restored.bitmap.recycle()
+            }
+            assertNull(read("changed revision"))
+            assertNull(read(width = 511))
+            val file = directory.listFiles()!!.single()
+            java.io.RandomAccessFile(file, "rw").use { corrupt ->
+                val location = corrupt.length() - 33
+                corrupt.seek(location)
+                val original = corrupt.read()
+                corrupt.seek(location)
+                corrupt.write(original xor 1)
+            }
+            assertNull(read())
+            disk.clear()
+            assertFalse(file.exists())
+        } finally { scene.close(); directory.deleteRecursively() }
     }
 
     @Test fun detachDropsPendingWorkAndRevalidatesEditedTiles() {

@@ -19,6 +19,7 @@ import jp.handwriting.note.storage.*
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -77,8 +78,8 @@ data class WorkspaceUi(
     val recovered: Boolean = false,
     val saveFailed: Boolean = false,
     val syncing: Boolean = false, val syncError: String? = null,
-)
     val initializing: Boolean = false,
+)
 
 internal data class PaletteUi(val colors: List<Int> = SavedColors.defaults, val saving: Boolean = false, val error: String? = null)
 internal data class ToolPreferencesUi(val value: ToolPreferences = ToolPreferences(), val saving: Boolean = false, val error: String? = null)
@@ -186,6 +187,7 @@ class EditorViewModel : ViewModel() {
     internal fun configureStorage(context: android.content.Context, directory: File = context.filesDir, cache: File = context.cacheDir) {
         initialAspect = context.resources.displayMetrics.let { it.heightPixels.toFloat() / it.widthPixels.coerceAtLeast(1) }
         mergeCache = File(cache, "merge-reviews")
+        closedTileDisk = ClosedStrokeTileDisk(cache)
         if (notebookStorage == null) {
             notebookStorage = NotebookStorage(context.applicationContext, directory, viewModelScope)
             notebookStorage!!.onRemoteUpdate = { withContext(Dispatchers.Main) { refreshRemoteLibrary(directory) } }
@@ -215,6 +217,9 @@ class EditorViewModel : ViewModel() {
     private var openEditsRevision = -1L
     private var closedStrokeTiles: StrokeTileCache.ClosedTiles? = null
     private var closedStrokeTilesExpiry: Job? = null
+    internal var closedTileDisk: ClosedStrokeTileDisk? = null
+    internal var closedTileDiskWrite: Job? = null
+        private set
 
     internal fun takeClosedStrokeTiles(): StrokeTileCache.ClosedTiles? {
         closedStrokeTilesExpiry?.cancel()
@@ -227,12 +232,23 @@ class EditorViewModel : ViewModel() {
         val id = mutableWorkspace.value.current?.id ?: return
         val revision = openStrokeRevision ?: return
         if (edits.revision != openEditsRevision || mutableWorkspace.value.recovered) return
-        closedStrokeTiles = captureClosedStrokeTiles?.invoke(id, revision) ?: return
+        val tiles = captureClosedStrokeTiles?.invoke(id, revision) ?: return
+        closedStrokeTiles = tiles
+        val disk = closedTileDisk
+        if (disk != null && InitialStrokeDrawing.needsPreparation(visibleStrokeEntries())) {
+            closedTileDiskWrite?.cancel()
+            closedTileDiskWrite = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) { disk.write(tiles) }
+        }
         closedStrokeTilesExpiry = viewModelScope.launch {
             delay(15_000)
             closedStrokeTiles = null
             closedStrokeTilesExpiry = null
         }
+    }
+    private fun clearClosedTileDisk() {
+        val disk = closedTileDisk ?: return
+        closedTileDiskWrite?.cancel()
+        closedTileDiskWrite = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) { disk.clear() }
     }
     // Listing notes does not require loading the native Ink brushes.
     private var pressureBrush: Brush? = null
@@ -365,6 +381,7 @@ class EditorViewModel : ViewModel() {
         if (locations != before.locations || orders != before.orders) updateLibrary(before.copy(locations = locations, orders = orders))
         mutableWorkspace.value = mutableWorkspace.value.copy(notes = notes,
             working = if (finishWork) false else mutableWorkspace.value.working,
+            initializing = !finishWork && mutableWorkspace.value.initializing,
             recovered = mutableWorkspace.value.recovered || recovered)
         refreshConflicts()
     }
@@ -381,7 +398,6 @@ class EditorViewModel : ViewModel() {
             if (notebookStorage?.localSettingsEdited == false && notebookStorage?.settingsRevision == revision) {
                 mutableLibrary.value = mutableLibrary.value.copy(value = settings.first)
                 savedPalettes = settings.second; refreshPalette()
-            initializing = !finishWork && mutableWorkspace.value.initializing,
                 mutablePreferences.value = mutablePreferences.value.copy(value = settings.third)
             }
         }
@@ -585,6 +601,7 @@ class EditorViewModel : ViewModel() {
         if (mutableWorkspace.value.working || mutableWorkspace.value.current != null) return
         val storage = notebookStorage ?: return
         takeClosedStrokeTiles()
+        clearClosedTileDisk()
         beginWork(R.string.saving)
         viewModelScope.launch {
             try {
@@ -744,10 +761,11 @@ class EditorViewModel : ViewModel() {
         }
     }
     fun renameNote(id: String, title: String) = listAction { repository!!.rename(id, title.trim().ifEmpty { AppMessages.text(R.string.untitled) }) }
-    fun deleteNote(id: String) = listAction { repository!!.delete(id) }
-    private fun listAction(action: () -> Unit) {
+    fun deleteNote(id: String) = listAction(clearTileDisk = true) { repository!!.delete(id) }
+    private fun listAction(clearTileDisk: Boolean = false, action: () -> Unit) {
         if (mutableWorkspace.value.working || mutableWorkspace.value.current != null) return
         takeClosedStrokeTiles()
+        if (clearTileDisk) clearClosedTileDisk()
         beginWork(R.string.saving)
         viewModelScope.launch {
             try {
@@ -760,11 +778,11 @@ class EditorViewModel : ViewModel() {
     private fun beginWork(message: Int = R.string.operation_processing, clearError: Boolean = true,
         initializing: Boolean = mutableWorkspace.value.initializing) {
         mutableWorkspace.value = mutableWorkspace.value.copy(working = true, error = if (clearError) null else mutableWorkspace.value.error,
-            workingMessage = message)
+            workingMessage = message, initializing = initializing)
     }
     private fun workMessage(message: Int) {
         mutableWorkspace.value = mutableWorkspace.value.copy(
-            workingMessage = message, initializing = initializing)
+            workingMessage = message)
     }
     private fun fail(e: Exception) {
         mutableWorkspace.value = mutableWorkspace.value.copy(working = false, initializing = false,

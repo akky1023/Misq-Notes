@@ -58,6 +58,8 @@ class InkCanvasView(
     private val tileCache by lazy { StrokeTileCache({ completed.postInvalidateOnAnimation() }) }
     internal val hasCompleteTileFrame get() = useTileCache && tileCache.isReady
     internal val reusedInitialGeometryCount get() = tileCache.reusedInitialGeometry
+    internal var restoredInitialDiskTiles = false
+        private set
     internal var hasCompleteInitialStrokeFrame = false
         private set
     internal var initialInkPreparing = false
@@ -71,12 +73,14 @@ class InkCanvasView(
     internal var reuseInitialGeometryForTiles = true
     private var initialInkNoteId: String? = null
     private var initialInkFailed = false
+    private var initialInkDiskTried = false
     private var initialInkJob: Job? = null
     private var visibleInitialTail = emptySet<EditorStroke>()
     private var contactTargets: Set<EditorStroke>? = null
     private data class InitialInkViewport(val position: ViewPosition, val width: Int, val height: Int)
     private class InitialInkFrame(val viewport: InitialInkViewport, val entries: List<Pair<Long, EditorStroke>>) {
         var pictures: List<Picture>? = null
+        var closedTiles: StrokeTileCache.ClosedTiles? = null
         var geometry: Map<Stroke, LocalStrokeGeometry> = emptyMap()
         fun takeGeometry(): Map<Stroke, LocalStrokeGeometry> = geometry.also { geometry = emptyMap() }
         fun matches(viewport: InitialInkViewport, visible: List<Pair<Long, EditorStroke>>): Boolean =
@@ -273,11 +277,13 @@ class InkCanvasView(
             clearInitialInkFrame()
             initialInkNoteId = noteId
             initialInkFailed = false
+            initialInkDiskTried = false
             hasCompleteInitialStrokeFrame = false
         }
         val viewport = InitialInkViewport(model.viewport.position, width, height)
         val existing = initialInkFrame
-        if (existing != null && existing.matches(viewport, visible)) return existing
+        if (existing != null && existing.matches(viewport, visible) &&
+            (existing.closedTiles == null || existing.entries.size == visible.size)) return existing
         clearInitialInkFrame()
         if (!allowPrepare || !prepareInitialInk || noteId == null || hasCompleteInitialStrokeFrame || initialInkFailed ||
             model.selectionBounds != null || !InitialStrokeDrawing.needsPreparation(visible)) {
@@ -295,6 +301,19 @@ class InkCanvasView(
         initialInkStatus(true)
         initialInkJob = scope.launch {
             try {
+                val disk = model.closedTileDisk
+                val revision = model.openStrokeRevision
+                if (!initialInkDiskTried && disk != null && revision != null && !model.workspace.value.recovered) {
+                    initialInkDiskTried = true
+                    val resolution = tileCache.resolutionFor(viewport.position, viewport.width, viewport.height)
+                    val strokes = request.entries.map { (id, stroke) -> StrokeTileCache.StrokeIdentity(id, stroke.storageId) }
+                    val cached = disk.read(noteId, revision, viewport.position, viewport.width, viewport.height, resolution, strokes)
+                    if (cached != null && initialInkFrame === request && request.entries == model.visibleStrokeEntries()) {
+                        request.closedTiles = cached
+                        completed.postInvalidateOnAnimation()
+                        return@launch
+                    }
+                }
                 val budget = if (reuseInitialGeometryForTiles) InitialStrokeDrawing.geometryBudget else 0L
                 val recording = InitialStrokeDrawing.record(request.entries, viewport.width, viewport.height, matrix, initialInkWorkerLimit, budget)
                 beforeInitialInkPublish?.invoke()
@@ -352,7 +371,17 @@ class InkCanvasView(
                 }
             }
             val pictures = initial?.pictures
-            if (initialInkPreparing && pictures == null) {
+            val diskRestored = initial?.closedTiles?.let { cached ->
+                initial.closedTiles = null
+                tileCache.restoreAfterReopen(cached, noteId, model.openStrokeRevision, model.viewport.position, width, height, visible)
+            } == true
+            if (diskRestored) restoredInitialDiskTiles = true
+            if (initialInkPreparing && pictures == null && !diskRestored) {
+                // If a cached frame was invalidated between verification and drawing, rebuild it off-thread.
+                if (initial != null && initialInkJob?.isCompleted == true) {
+                    clearInitialInkFrame()
+                    completed.postInvalidateOnAnimation()
+                }
                 if (initial != null) drawTail(canvas, initial)
                 visibleInitialTail = if (initial == null) emptySet() else buildSet {
                     for (i in initial.entries.size until visible.size) add(visible[i].second)
