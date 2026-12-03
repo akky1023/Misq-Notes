@@ -100,8 +100,9 @@ class Format3OnlyStorageTest {
                 storage.change(tree)
                 val heads = File(files.format3.store.directory, "heads")
                 val stableFiles = (notes + Format3Library.SETTINGS_ID).map { File(heads, it) }
+                val settingsFiles = listOf("library.hwp", "library.json", "palette.hwp", "tools.hwp").map { File(folder, it) }
                 val timestamp = 1_700_000_000_000L
-                stableFiles.forEach { assertTrue(it.setLastModified(timestamp)) }
+                (stableFiles + settingsFiles).forEach { assertTrue(it.setLastModified(timestamp)) }
 
                 val samples = List(3) {
                     val started = android.os.SystemClock.elapsedRealtime()
@@ -111,10 +112,20 @@ class Format3OnlyStorageTest {
                     elapsed
                 }.sorted()
                 val rewritten = stableFiles.count { it.lastModified() != timestamp }
+                val rewrittenSettings = settingsFiles.count { it.lastModified() != timestamp }
                 InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply {
-                    putString("stream", "\nSTABLE_HEADS notes=${notes.size} rewritten=$rewritten medianMs=${samples[1]} samplesMs=$samples\n")
+                    putString("stream", "\nSTABLE_HEADS notes=${notes.size} rewritten=$rewritten settingsRewritten=$rewrittenSettings medianMs=${samples[1]} samplesMs=$samples\n")
                 })
                 assertEquals("An unchanged remote revision should keep the committed head", 0, rewritten)
+                assertEquals("Identical settings should keep their existing files", 0, rewrittenSettings)
+
+                val palette = settingsFiles.single { it.name == "palette.hwp" }
+                val paletteBytes = palette.readBytes()
+                palette.copyTo(File(palette.path + ".bak"), overwrite = true)
+                palette.writeBytes(byteArrayOf(7))
+                storage.initializeRemote()
+                assertTrue(storage.awaitSync())
+                assertArrayEquals(paletteBytes, palette.readBytes())
 
                 val damaged = stableFiles.first()
                 val backup = File(heads, "${damaged.name}.bak")

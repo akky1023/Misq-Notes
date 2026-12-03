@@ -60,7 +60,7 @@ internal class ToolPreferencesFile(private val file: File) {
             out.writeBoolean(value.drawShapes)
             out.writeBoolean(value.snapShapes)
         } }.toByteArray()
-        NoteFiles.atomicWrite(file, bytes)
+        NoteFiles.atomicWrite(file, bytes, skipUnchanged = true)
     }
     private fun decode(bytes: ByteArray): ToolPreferences = DataInputStream(ByteArrayInputStream(bytes)).use { input ->
         try {

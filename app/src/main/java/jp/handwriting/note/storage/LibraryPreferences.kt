@@ -127,7 +127,7 @@ internal class LibraryPreferencesFile(private val file: File) {
             out.writeFloat(value.previewWidthDp)
             out.writeFloat(value.previewHandlePosition)
         } }.toByteArray()
-        NoteFiles.atomicWrite(file, bytes)
+        NoteFiles.atomicWrite(file, bytes, skipUnchanged = true)
         LibraryJson.write(File(file.parentFile, "library.json"), value)
     }
     private fun decode(bytes: ByteArray): LibraryPreferences = DataInputStream(ByteArrayInputStream(bytes)).use { input ->

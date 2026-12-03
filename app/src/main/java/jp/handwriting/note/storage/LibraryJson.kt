@@ -29,6 +29,8 @@ internal object LibraryJson {
     }
     fun write(file: File, value: LibraryPreferences) = writeRaw(file, encode(value).toString(2).toByteArray())
     fun writeRaw(file: File, bytes: ByteArray) {
+        if (file.isFile && file.length() == bytes.size.toLong() &&
+            runCatching { ContentHash.digest(file) == ContentHash.digest(bytes) }.getOrDefault(false)) return
         val temp = File(file.path + ".tmp"); file.parentFile!!.mkdirs()
         FileOutputStream(temp).use { it.write(bytes); it.fd.sync() }
         if (file.exists() && runCatching { decode(JSONObject(file.readText())) }.isSuccess) {

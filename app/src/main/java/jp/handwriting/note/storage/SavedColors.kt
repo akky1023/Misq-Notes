@@ -31,7 +31,7 @@ internal class SavedColors(private val file: File) {
                 }
             }
         }.toByteArray()
-        NoteFiles.atomicWrite(file, bytes)
+        NoteFiles.atomicWrite(file, bytes, skipUnchanged = true)
     }
     private fun decode(bytes: ByteArray): SavedPalettes = DataInputStream(ByteArrayInputStream(bytes)).use { input ->
         val version = input.readInt()

@@ -72,8 +72,14 @@ class NoteFiles internal constructor(directory: File, internal val format3: Form
         }
         private const val MAX_BYTES = 128 * 1024 * 1024
         fun validTitle(title: String): String = title.trim().also { require(it.isNotEmpty() && it.length <= 120) }
-        internal fun atomicWrite(file: File, bytes: ByteArray) {
+        internal fun atomicWrite(file: File, bytes: ByteArray, skipUnchanged: Boolean = false) {
             require(bytes.size <= MAX_BYTES)
+            // Check the primary envelope rather than a fallback so sync still repairs a damaged file.
+            val validPrimary = if (skipUnchanged && file.exists()) {
+                val primary = runCatching { readEnvelope(file) }.getOrNull()
+                if (primary?.contentEquals(bytes) == true) return
+                primary != null
+            } else false
             val temp = File(file.path + ".tmp")
             FileOutputStream(temp).use { stream ->
                 val out = DataOutputStream(stream)
@@ -81,7 +87,7 @@ class NoteFiles internal constructor(directory: File, internal val format3: Form
                 out.writeLong(CRC32().also { it.update(bytes) }.value); out.flush(); stream.fd.sync()
             }
             // Keep a previous committed generation; interrupted .tmp files are never loaded.
-            if (file.exists() && runCatching { readEnvelope(file) }.isSuccess) {
+            if (validPrimary || (!skipUnchanged && file.exists() && runCatching { readEnvelope(file) }.isSuccess)) {
                 Files.move(file.toPath(), File(file.path + ".bak").toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
             }
             Files.move(temp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
