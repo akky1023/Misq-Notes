@@ -6,6 +6,11 @@ import net.neomenia.misqnotes.drawing.WorldPoint
 import androidx.ink.brush.Brush
 import androidx.ink.brush.InputToolType
 import androidx.ink.brush.StockBrushes
+import androidx.ink.geometry.AffineTransform
+import androidx.ink.geometry.ImmutableBox
+import androidx.ink.geometry.ImmutableVec
+import androidx.ink.geometry.Intersection.intersects
+import androidx.ink.geometry.PartitionedMesh
 import androidx.ink.storage.decode
 import androidx.ink.storage.encode
 import androidx.ink.strokes.MutableStrokeInputBatch
@@ -78,6 +83,57 @@ class InkGeometryTest {
         instrumentation.sendStatus(0, Bundle().apply {
             putString("stream", "\nERASER dense-outline-miss contacts=160 medianMs=${ordered[3]} samplesMs=$ordered\n")
         })
+    }
+
+    private fun denseCornerMesh(points: Int): PartitionedMesh {
+        val inputs = MutableStrokeInputBatch()
+        repeat(points) { i ->
+            val x = 9f + i * .35f
+            val y = (9 + 6 * (1 - kotlin.math.cos(i * .55))).toFloat()
+            inputs.add(InputToolType.STYLUS, x, y, i * 4L)
+        }
+        val brush = Brush.createWithColorIntArgb(StockBrushes.marker(), 0xff202b33.toInt(), .5f, .01f)
+        return Stroke(brush, inputs).shape.also { mesh ->
+            val vertices = (0 until mesh.getRenderGroupCount()).sumOf { group ->
+                (0 until mesh.getOutlineCount(group)).sumOf { outline -> mesh.getOutlineVertexCount(group, outline) }
+            }
+            assertTrue("Expected a dense outline, found $vertices vertices", vertices >= 512)
+            val corner = ImmutableBox.fromTwoPoints(ImmutableVec(-10f, -10f), ImmutableVec(10f, 10f))
+            assertTrue("The eraser's bounding box must overlap actual ink", corner.intersects(mesh, AffineTransform.IDENTITY))
+        }
+    }
+
+    @Test fun denseOutlineCornerMissesFromEraserGesture() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        assumeTrue(InstrumentationRegistry.getArguments().getString("measureDenseEraser") == "true")
+        val mesh = denseCornerMesh(8_000)
+        val coldStart = System.nanoTime()
+        val coldHit = CircularEraser.hits(mesh, 0f, 0f, 0f, 0f, 10f)
+        val coldMs = (System.nanoTime() - coldStart) / 1_000_000.0
+        assertFalse(coldHit)
+        val samples = List(10) {
+            var hits = 0
+            val start = System.nanoTime()
+            repeat(160) { step ->
+                val x = step * .002f
+                if (CircularEraser.hits(mesh, x, 0f, x + .002f, 0f, 10f)) hits++
+            }
+            val elapsed = (System.nanoTime() - start) / 1_000_000.0
+            assertEquals(0, hits)
+            elapsed
+        }.drop(3).sorted()
+        instrumentation.sendStatus(0, Bundle().apply {
+            putString("stream", "\nERASER dense-corner-miss contacts=160 coldMs=$coldMs medianMs=${samples[3]} samplesMs=$samples\n")
+        })
+    }
+
+    @Test fun denseOutlineKeepsExactEraserCornerAndSweepHits() {
+        val mesh = denseCornerMesh(2_200)
+        repeat(2) {
+            assertFalse(CircularEraser.hits(mesh, 0f, 0f, 0f, 0f, 10f))
+            assertTrue(CircularEraser.hits(mesh, 3f, 3f, 3f, 3f, 10f))
+            assertTrue(CircularEraser.hits(mesh, 0f, 0f, 4f, 0f, 12f))
+        }
     }
 
     @Test fun circularEraserRejectsSquareCornersAndCoversFastSweeps() {

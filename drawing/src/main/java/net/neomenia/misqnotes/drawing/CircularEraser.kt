@@ -2,9 +2,22 @@ package net.neomenia.misqnotes.drawing
 
 import androidx.ink.geometry.*
 import androidx.ink.geometry.Intersection.intersects
+import java.lang.ref.WeakReference
 import kotlin.math.abs
 
 object CircularEraser {
+    private const val MIN_CACHED_VERTICES = 512
+    private const val MAX_CACHED_VERTICES = 65_536
+    private const val MAX_CACHED_MESHES = 4
+    private const val MAX_OUTLINES = 64
+    private const val EDGES_PER_BLOCK = 32
+    private data class Outline(val group: Int, val index: Int, val count: Int)
+    private data class CachedOutline(val coordinates: FloatArray, val blocks: FloatArray)
+    private data class CachedMesh(
+        val mesh: WeakReference<PartitionedMesh>, val outlines: List<CachedOutline>, val vertices: Int,
+    )
+    private val outlineCache = mutableListOf<CachedMesh>()
+
     fun hits(mesh: PartitionedMesh, x0: Float, y0: Float, x1: Float, y1: Float, radius: Float): Boolean {
         if (ImmutableVec(x0, y0).intersects(mesh, AffineTransform.IDENTITY) ||
             ImmutableSegment(ImmutableVec(x0, y0), ImmutableVec(x1, y1)).intersects(mesh, AffineTransform.IDENTITY)) return true
@@ -15,11 +28,29 @@ object CircularEraser {
         val top = Math.nextDown(minOf(y0, y1) - extent)
         val right = Math.nextUp(maxOf(x0, x1) + extent)
         val bottom = Math.nextUp(maxOf(y0, y1) + extent)
-        if (left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite() &&
+        val bounded = left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite()
+        if (bounded &&
             !ImmutableBox.fromTwoPoints(ImmutableVec(left, top), ImmutableVec(right, bottom))
                 .intersects(mesh, AffineTransform.IDENTITY)) return false
-        val point = MutableVec()
         val radiusSquared = radius * radius
+        cachedOutlines(mesh)?.let { outlines ->
+            for ((coordinates, blocks) in outlines) {
+                for (box in blocks.indices step 4) {
+                    if (bounded && (blocks[box] > right || blocks[box + 1] > bottom ||
+                            blocks[box + 2] < left || blocks[box + 3] < top)) continue
+                    val start = box / 4 * EDGES_PER_BLOCK * 2
+                    val end = minOf(start + EDGES_PER_BLOCK * 2, coordinates.size)
+                    var previous = if (start == 0) coordinates.size - 2 else start - 2
+                    for (current in start until end step 2) {
+                        if (SweepGeometry.segmentDistanceSquared(x0, y0, x1, y1, coordinates[previous], coordinates[previous + 1],
+                                coordinates[current], coordinates[current + 1]) <= radiusSquared) return true
+                        previous = current
+                    }
+                }
+            }
+            return false
+        }
+        val point = MutableVec()
         for (group in 0 until mesh.getRenderGroupCount()) for (outline in 0 until mesh.getOutlineCount(group)) {
             val count = mesh.getOutlineVertexCount(group, outline)
             if (count == 0) continue
@@ -34,5 +65,61 @@ object CircularEraser {
             }
         }
         return false
+    }
+
+    private fun cachedOutlines(mesh: PartitionedMesh): List<CachedOutline>? {
+        synchronized(outlineCache) {
+            val cached = outlineCache.indexOfFirst { it.mesh.get() === mesh }
+            if (cached >= 0) return outlineCache.removeAt(cached).also { outlineCache.add(it) }.outlines
+        }
+        val outlines = mutableListOf<Outline>()
+        var vertices = 0
+        for (group in 0 until mesh.getRenderGroupCount()) for (index in 0 until mesh.getOutlineCount(group)) {
+            val count = mesh.getOutlineVertexCount(group, index)
+            if (count == 0) continue
+            if (count > MAX_CACHED_VERTICES - vertices || outlines.size == MAX_OUTLINES) return null
+            vertices += count
+            outlines.add(Outline(group, index, count))
+        }
+        if (vertices < MIN_CACHED_VERTICES) return null
+        val point = MutableVec()
+        val prepared = outlines.map { outline ->
+            val coordinates = FloatArray(outline.count * 2)
+            repeat(outline.count) { vertex ->
+                mesh.populateOutlinePosition(outline.group, outline.index, vertex, point)
+                coordinates[vertex * 2] = point.x
+                coordinates[vertex * 2 + 1] = point.y
+            }
+            CachedOutline(coordinates, blockBounds(coordinates))
+        }
+        synchronized(outlineCache) {
+            outlineCache.removeAll { cached -> cached.mesh.get().let { it == null || it === mesh } }
+            outlineCache.add(CachedMesh(WeakReference(mesh), prepared, vertices))
+            while (outlineCache.size > MAX_CACHED_MESHES || outlineCache.sumOf { it.vertices } > MAX_CACHED_VERTICES) {
+                outlineCache.removeAt(0)
+            }
+        }
+        return prepared
+    }
+
+    private fun blockBounds(coordinates: FloatArray): FloatArray {
+        val count = (coordinates.size / 2 - 1) / EDGES_PER_BLOCK + 1
+        val boxes = FloatArray(count * 4)
+        for (block in 0 until count) {
+            val start = block * EDGES_PER_BLOCK * 2
+            val end = minOf(start + EDGES_PER_BLOCK * 2, coordinates.size)
+            val first = if (start == 0) coordinates.size - 2 else start - 2
+            var left = coordinates[first]; var right = left
+            var top = coordinates[first + 1]; var bottom = top
+            for (vertex in start until end step 2) {
+                val x = coordinates[vertex]; val y = coordinates[vertex + 1]
+                left = minOf(left, x); right = maxOf(right, x)
+                top = minOf(top, y); bottom = maxOf(bottom, y)
+            }
+            val offset = block * 4
+            boxes[offset] = left; boxes[offset + 1] = top
+            boxes[offset + 2] = right; boxes[offset + 3] = bottom
+        }
+        return boxes
     }
 }
