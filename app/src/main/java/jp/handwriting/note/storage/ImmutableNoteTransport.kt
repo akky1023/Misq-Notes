@@ -258,19 +258,19 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         val parents = mutableMapOf<String, List<String>?>()
         val verified = mutableMapOf<String, ImmutableNoteStore.RootDependencies>()
         var remainingDependencyRefs = MAX_RETAINED_DEPENDENCY_REFS
-        fun remember(root: ImmutableNoteStore.Root) {
-            parents[root.id] = root.parents
-            val refs = root.pages.size + root.tombstones.size + 2
-            if (verified.size < MAX_RETAINED_ROOTS && refs <= remainingDependencyRefs && root.id !in verified) {
-                verified[root.id] = ImmutableNoteStore.RootDependencies(root)
-                remainingDependencyRefs -= refs
+        fun remember(id: String, dependencies: ImmutableNoteStore.RootDependencies) {
+            parents[id] = dependencies.parents
+            if (verified.size < MAX_RETAINED_ROOTS && dependencies.referenceCount <= remainingDependencyRefs && id !in verified) {
+                verified[id] = dependencies
+                remainingDependencyRefs -= dependencies.referenceCount
             }
         }
+        fun remember(root: ImmutableNoteStore.Root) = remember(root.id, ImmutableNoteStore.RootDependencies(root))
         fun localParents(id: String): List<String>? {
             if (id in parents) return parents[id]
-            val root = try { store.localRoot(id) } catch (_: Exception) { null }
-            if (root != null) remember(root) else parents[id] = null
-            return root?.parents
+            val dependencies = try { store.localRootDependencies(id) } catch (_: Exception) { null }
+            if (dependencies != null) remember(id, dependencies) else parents[id] = null
+            return dependencies?.parents
         }
 
         // Discover remote revisions absent from the local graph before ordering candidates.

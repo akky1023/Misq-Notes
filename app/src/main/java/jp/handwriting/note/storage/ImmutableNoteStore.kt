@@ -30,6 +30,8 @@ internal class ImmutableNoteStore(
         val tombstones: List<String>, val history: String?, val thumbnail: String?) {
         constructor(root: Root) : this(root.info.id, root.parents, root.pages.map(Page::objectId),
             root.tombstones.values.toList(), root.history, root.thumbnail)
+
+        internal val referenceCount get() = parents.size + pages.size + tombstones.size + 2
     }
     private val objects = File(directory, "objects").also { check(it.isDirectory || it.mkdirs()) }
     private val heads = File(directory, "heads").also { check(it.isDirectory || it.mkdirs()) }
@@ -85,6 +87,8 @@ internal class ImmutableNoteStore(
     private val packIndexes = object : LinkedHashMap<String, PackIndex>(8, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PackIndex>?) = size > 8
     }
+    private val localDependencyCache = LinkedHashMap<String, RootDependencies>(16, .75f, true)
+    private var cachedDependencyReferences = 0
     private val recoveredHeads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     fun recovered(id: String) = id in recoveredHeads
     fun hasRecoveredHead(): Boolean = recoveredHeads.any { id ->
@@ -121,6 +125,7 @@ internal class ImmutableNoteStore(
         val root = decodeRoot(id, decodeMetadata(bytes, "root"))
         if (file.exists()) require(ContentHash.digest(file) == hash) { "Damaged format 3 object: $id" }
         else writeObject(file, bytes)
+        rememberLocalRootDependencies(root)
         return root
     }
     fun importObject(id: String, input: InputStream, checkpoint: () -> Unit = {}) {
@@ -207,7 +212,16 @@ internal class ImmutableNoteStore(
     private fun header(info: NoteInfo, next: Long) = java.util.Base64.getEncoder().encodeToString(NoteManifestCodec.encodeManifest(NoteManifest(info, emptyList(), next)))
     fun root(id: String): Root = decodeRoot(id, json(id, "root"))
     /** A local hint for sync. Missing objects must not trigger a remote fetch. */
-    fun localRoot(id: String): Root? {
+    fun localRoot(id: String): Root? = verifiedLocalRootBytes(id)?.let { decodeRoot(id, decodeMetadata(it, "root")) }
+
+    /** Reuse the decoded dependency graph after rechecking the current local bytes. */
+    internal fun localRootDependencies(id: String): RootDependencies? {
+        val bytes = verifiedLocalRootBytes(id) ?: return null
+        synchronized(localDependencyCache) { localDependencyCache[id] }?.let { return it }
+        return rememberLocalRootDependencies(decodeRoot(id, decodeMetadata(bytes, "root")))
+    }
+
+    private fun verifiedLocalRootBytes(id: String): ByteArray? {
         val file = objectFile(id)
         if (!file.isFile) return null
         val length = file.length()
@@ -218,7 +232,23 @@ internal class ImmutableNoteStore(
             require(input.read() == -1) { "Storage metadata changed while reading" }
         }
         verifyHash(id, bytes)
-        return decodeRoot(id, decodeMetadata(bytes, "root"))
+        return bytes
+    }
+
+    private fun rememberLocalRootDependencies(root: Root): RootDependencies = synchronized(localDependencyCache) {
+        localDependencyCache[root.id]?.let { return@synchronized it }
+        val dependencies = RootDependencies(root)
+        val references = dependencies.referenceCount
+        if (references <= MAX_LOCAL_DEPENDENCY_REFS) {
+            val eldest = localDependencyCache.entries.iterator()
+            while (localDependencyCache.size >= MAX_LOCAL_DEPENDENCY_ROOTS || cachedDependencyReferences + references > MAX_LOCAL_DEPENDENCY_REFS) {
+                cachedDependencyReferences -= eldest.next().value.referenceCount
+                eldest.remove()
+            }
+            localDependencyCache[root.id] = dependencies
+            cachedDependencyReferences += references
+        }
+        dependencies
     }
     private fun decodeRoot(id: String, json: JSONObject): Root {
         val noteId = uuid(json.getString("note"))
@@ -676,6 +706,8 @@ internal class ImmutableNoteStore(
         private const val PACK_INDEX_SKIP_FACTOR = 4
         private const val MAX_RECORD = 128 * 1024 * 1024
         private const val MAX_METADATA_BYTES = 16 * 1024 * 1024
+        private const val MAX_LOCAL_DEPENDENCY_ROOTS = 1024
+        private const val MAX_LOCAL_DEPENDENCY_REFS = 32 * 1024
         private const val PACK_TARGET = 4L * 1024 * 1024
         private val HASH = Regex("[a-f0-9]{64}")
         internal val OBJECT = Regex("o-[a-f0-9]{64}")
