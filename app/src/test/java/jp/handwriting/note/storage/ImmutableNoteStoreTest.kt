@@ -496,6 +496,34 @@ class ImmutableNoteStoreTest {
         assertEquals(root.id, receiver.current(root.info.id)!!.id)
     }
 
+    @Test fun matchingCommitHashDoesNotAcceptAnInvalidRootOrReplaceADamagedLocalObject() {
+        val source = ImmutableNoteStore(temp.newFolder())
+        val initial = source.create(NoteInfo(UUID.randomUUID().toString(), "Remote note", 0, 0))
+        val remote = Memory()
+        val writer = ImmutableNoteTransport(source, remote)
+        writer.publish(initial)
+        val receiver = ImmutableNoteStore(temp.newFolder())
+        val reader = ImmutableNoteTransport(receiver, remote)
+        receiver.install(reader.heads(initial.info.id).single(), validate = false)
+
+        val malformed = """{"format":3,"minReader":3,"minWriter":3,"kind":"page"}""".toByteArray()
+        val malformedHash = ContentHash.digest(malformed)
+        val advertisement = "commit-${initial.info.id}-$malformedHash-${UUID.randomUUID()}"
+        remote.data[advertisement] = malformed
+        assertThrows(IllegalArgumentException::class.java) { reader.heads(initial.info.id) }
+        assertFalse(File(receiver.directory, "objects/o-$malformedHash").exists())
+        remote.data.remove(advertisement)
+
+        val latest = source.saveThumbnail(initial, byteArrayOf(5))
+        writer.publish(latest)
+        val local = File(receiver.directory, "objects/${latest.id}")
+        val damaged = byteArrayOf(0)
+        local.writeBytes(damaged)
+        assertThrows(IllegalArgumentException::class.java) { reader.heads(initial.info.id) }
+        assertArrayEquals(damaged, local.readBytes())
+        assertEquals(initial.id, receiver.current(initial.info.id)?.id)
+    }
+
     @Test fun publishingAfterASealDisappearsRestoresPreviouslyPublishedDependencies() {
         val store = ImmutableNoteStore(temp.newFolder())
         val root = store.importNote(source())

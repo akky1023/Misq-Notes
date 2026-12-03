@@ -26,6 +26,11 @@ internal class ImmutableNoteStore(
         val count get() = if (deleted) 0 else pages.sumOf { it.count }
         val bottom get() = pages.maxOfOrNull { it.bottom } ?: 0f
     }
+    data class RootDependencies(val noteId: String, val parents: List<String>, val pages: List<String>,
+        val tombstones: List<String>, val history: String?, val thumbnail: String?) {
+        constructor(root: Root) : this(root.info.id, root.parents, root.pages.map(Page::objectId),
+            root.tombstones.values.toList(), root.history, root.thumbnail)
+    }
     private val objects = File(directory, "objects").also { check(it.isDirectory || it.mkdirs()) }
     private val heads = File(directory, "heads").also { check(it.isDirectory || it.mkdirs()) }
     init { syncNoteDirectory(directory); directory.parentFile?.let(::syncNoteDirectory) }
@@ -92,13 +97,28 @@ internal class ImmutableNoteStore(
     fun put(bytes: ByteArray): String {
         val id = "o-${ContentHash.digest(bytes)}"; val file = objectFile(id)
         if (file.exists()) { check(objectBytes(id).contentEquals(bytes)); return id }
+        writeObject(file, bytes)
+        return id
+    }
+    private fun writeObject(file: File, bytes: ByteArray) {
         val temporary = File(objects, ".write-${UUID.randomUUID()}")
         try {
             FileOutputStream(temporary).use { it.write(bytes); it.fd.sync() }
             Files.move(temporary.toPath(), file.toPath(), ATOMIC_MOVE)
             syncObjectDirectory()
         } finally { temporary.delete() }
-        return id
+    }
+
+    /** Torn advertisements have no effect. A matching advertisement must be a valid root. */
+    fun importCommit(id: String, bytes: ByteArray): Root? {
+        val file = objectFile(id)
+        val hash = id.removePrefix("o-")
+        if (ContentHash.digest(bytes) != hash) return null
+        require(bytes.size <= MAX_METADATA_BYTES) { "Storage metadata exceeds supported size" }
+        val root = decodeRoot(id, decodeMetadata(bytes, "root"))
+        if (file.exists()) require(ContentHash.digest(file) == hash) { "Damaged format 3 object: $id" }
+        else writeObject(file, bytes)
+        return root
     }
     fun importObject(id: String, input: InputStream, checkpoint: () -> Unit = {}) {
         val file = objectFile(id)
@@ -158,7 +178,7 @@ internal class ImmutableNoteStore(
     }
     private fun json(id: String, kind: String): JSONObject {
         if (!objectFile(id).exists()) openObject(id).close()
-        require(objectFile(id).length() <= 16L * 1024 * 1024) { "Storage metadata exceeds supported size" }
+        require(objectFile(id).length() <= MAX_METADATA_BYTES) { "Storage metadata exceeds supported size" }
         return decodeMetadata(objectBytes(id), kind)
     }
     private fun decodeMetadata(bytes: ByteArray, kind: String): JSONObject =
@@ -177,7 +197,7 @@ internal class ImmutableNoteStore(
     }
     private fun putJson(json: JSONObject): String {
         val bytes = canonical(json).toByteArray(Charsets.UTF_8)
-        require(bytes.size <= 16 * 1024 * 1024) { "Storage metadata exceeds supported size; previous state has been retained" }
+        require(bytes.size <= MAX_METADATA_BYTES) { "Storage metadata exceeds supported size; previous state has been retained" }
         return put(bytes)
     }
     private fun strings(array: JSONArray) = List(array.length()) { array.getString(it) }
@@ -188,7 +208,7 @@ internal class ImmutableNoteStore(
         val file = objectFile(id)
         if (!file.isFile) return null
         val length = file.length()
-        require(length in 1L..(16L * 1024 * 1024)) { "Invalid storage metadata size" }
+        require(length in 1L..MAX_METADATA_BYTES.toLong()) { "Invalid storage metadata size" }
         val bytes = ByteArray(length.toInt())
         DataInputStream(file.inputStream()).use { input ->
             input.readFully(bytes)
@@ -602,26 +622,32 @@ internal class ImmutableNoteStore(
             else -> error("Unknown storage object")
         }.also { require(it.all { name -> name.matches(OBJECT) }) }
     }
-    fun closure(root: Root, stop: Set<String> = emptySet()): Set<String> {
+    fun closure(root: Root, stop: Set<String> = emptySet()): Set<String> = closure(root, stop, emptyMap())
+
+    internal fun closureFromVerifiedRoots(root: Root, verified: Map<String, RootDependencies>): Set<String> =
+        closure(root, emptySet(), verified)
+
+    private fun closure(root: Root, stop: Set<String>, verified: Map<String, RootDependencies>): Set<String> {
         val found = linkedSetOf<String>(); val pending = java.util.ArrayDeque<Pair<String, String>>(); pending.add(root.id to "root")
         while (pending.isNotEmpty()) {
             val (id, kind) = pending.removeFirst(); if (!found.add(id)) continue
             if (id in stop) continue
             if (kind == "body") continue
-            val value = json(id, kind)
             when (kind) {
-                "root" -> decodeRoot(id, value).let { r ->
-                    require(r.info.id == root.info.id) { "Invalid cross-notebook ancestor" }
-                    r.pages.forEach { pending.add(it.objectId to "page") }
-                    r.tombstones.values.forEach { pending.add(it to "tombstones") }
+                "root" -> (verified[id] ?: RootDependencies(this.root(id))).let { r ->
+                    require(r.noteId == root.info.id) { "Invalid cross-notebook ancestor" }
+                    r.pages.forEach { pending.add(it to "page") }
+                    r.tombstones.forEach { pending.add(it to "tombstones") }
                     r.parents.forEach { pending.add(it to "root") }
                     r.history?.let { pending.add(it to "history") }; r.thumbnail?.let { pending.add(it to "body") }
                 }
-                "page" -> value.getJSONArray("rows").let { rows -> repeat(rows.length()) { pending.add(rows.getJSONObject(it).getString("object") to "body") } }
+                "page" -> json(id, kind).getJSONArray("rows").let { rows -> repeat(rows.length()) { pending.add(rows.getJSONObject(it).getString("object") to "body") } }
                 "history" -> {
+                    val value = json(id, kind)
                     value.optString("parent").takeIf { it.isNotEmpty() }?.let { pending.add(it to "history") }
                     value.getJSONObject("bodies").let { records -> records.keys().forEach { pending.add(records.getJSONObject(it).getString("object") to "body") } }
                 }
+                else -> json(id, kind)
             }
         }
         return found
@@ -631,6 +657,7 @@ internal class ImmutableNoteStore(
         private const val PACK_INDEX_MAX_RECORDS = 4096
         private const val PACK_INDEX_SKIP_FACTOR = 4
         private const val MAX_RECORD = 128 * 1024 * 1024
+        private const val MAX_METADATA_BYTES = 16 * 1024 * 1024
         private const val PACK_TARGET = 4L * 1024 * 1024
         private val HASH = Regex("[a-f0-9]{64}")
         internal val OBJECT = Regex("o-[a-f0-9]{64}")

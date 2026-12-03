@@ -205,9 +205,10 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         remote.openRead(name).use { store.importObject(hash, it) }
         return store.root(hash).also { verifyIncoming(it, name.substring(7, 43), checkpoint) }
     }
-    private fun verifyIncoming(root: ImmutableNoteStore.Root, noteId: String, checkpoint: () -> Unit = {}) {
+    private fun verifyIncoming(root: ImmutableNoteStore.Root, noteId: String, checkpoint: () -> Unit = {},
+        verified: Map<String, ImmutableNoteStore.RootDependencies> = emptyMap()) {
         require(root.info.id == noteId)
-        val closure = store.closure(root); checkpoint()
+        val closure = store.closureFromVerifiedRoots(root, verified); checkpoint()
         if (closure.any { sealedBody(it) == null }) throw IOException("Incomplete incoming state; previous state has been retained")
         store.verify(root, bodies = false)
     }
@@ -227,10 +228,21 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         refresh()
         val candidates = commitsFor(noteId).mapKeys { (hash, _) -> "o-$hash" }
         val parents = mutableMapOf<String, List<String>?>()
+        val verified = mutableMapOf<String, ImmutableNoteStore.RootDependencies>()
+        var remainingDependencyRefs = MAX_RETAINED_DEPENDENCY_REFS
+        fun remember(root: ImmutableNoteStore.Root) {
+            parents[root.id] = root.parents
+            val refs = root.pages.size + root.tombstones.size + 2
+            if (verified.size < MAX_RETAINED_ROOTS && refs <= remainingDependencyRefs && root.id !in verified) {
+                verified[root.id] = ImmutableNoteStore.RootDependencies(root)
+                remainingDependencyRefs -= refs
+            }
+        }
         fun localParents(id: String): List<String>? {
             if (id in parents) return parents[id]
             val root = try { store.localRoot(id) } catch (_: Exception) { null }
-            return root?.parents.also { parents[id] = it }
+            if (root != null) remember(root) else parents[id] = null
+            return root?.parents
         }
 
         // Discover remote revisions absent from the local graph before ordering candidates.
@@ -239,7 +251,7 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
             if (localParents(id) != null) continue
             val root = readCommit(id, names)
             checked[id] = root
-            parents[id] = root?.parents
+            if (root != null) remember(root)
         }
 
         val ancestors = mutableSetOf<String>()
@@ -254,13 +266,13 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
             while (pending.isNotEmpty()) {
                 val ancestor = pending.removeFirst()
                 if (ancestors.add(ancestor)) {
-                    val links = localParents(ancestor) ?: store.root(ancestor).parents.also { parents[ancestor] = it }
+                    val links = localParents(ancestor) ?: store.root(ancestor).also(::remember).parents
                     links.forEach(pending::add)
                 }
             }
         }
         // Missing dependencies of a valid head still fail the receive pass.
-        found.filter { it.id !in ancestors }.onEach { verifyIncoming(it, noteId) }
+        found.filter { it.id !in ancestors }.onEach { verifyIncoming(it, noteId, verified = verified) }
     }
 
     private fun newestFirst(candidates: Set<String>, parents: (String) -> List<String>?): List<String> {
@@ -282,17 +294,16 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         return oldestFirst.asReversed()
     }
 
-    private fun readCommit(id: String, names: List<String>): ImmutableNoteStore.Root? {
-        val hash = id.removePrefix("o-")
-        val bytes = names.firstNotNullOfOrNull { name ->
-            runCatching { remote.read(name).takeIf { ContentHash.digest(it) == hash } }.getOrNull()
-        } ?: return null
-        bytes.inputStream().use { store.importObject(id, it) }
-        return store.root(id)
+    private fun readCommit(id: String, names: List<String>): ImmutableNoteStore.Root? = names.firstNotNullOfOrNull { name ->
+        val bytes = runCatching { remote.read(name) }.getOrNull() ?: return@firstNotNullOfOrNull null
+        store.importCommit(id, bytes)
     }
     companion object {
         // Random SAF lookups are preferable to listing large folders only for small closures.
         private const val MAX_PUBLICATION_PROBES = 64
+        // Long histories keep parent links, with a separate budget for closure metadata.
+        private const val MAX_RETAINED_ROOTS = 1024
+        private const val MAX_RETAINED_DEPENDENCY_REFS = 32 * 1024
         private fun sealName(body: String) = "seal-${body.removePrefix("object-")}"
         private val SEAL = Regex("seal-[a-f0-9]{64}-[a-f0-9-]{36}")
         private val COMMIT = Regex("commit-[a-f0-9-]{36}-[a-f0-9]{64}-[a-f0-9-]{36}")
