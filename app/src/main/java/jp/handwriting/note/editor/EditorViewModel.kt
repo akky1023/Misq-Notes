@@ -1181,7 +1181,7 @@ class EditorViewModel : ViewModel() {
             val entries = edits.snapshot()
             return NoteSnapshot(NoteManifest(info, entries.map { StrokeRef(it.id, it.value.storageId) }, edits.nextEntryId), entries)
         }
-        return withContext(Dispatchers.IO) { checkNotNull(repository).load(id).let { NoteSnapshot(it.manifest, it.entries) } }
+        return withContext(Dispatchers.IO) { checkNotNull(repository).loadForExport(id).let { NoteSnapshot(it.manifest, it.entries) } }
     }
     internal fun duplicateSelection() {
         if (mutableUi.value.busy || mutableWorkspace.value.current == null || selection.isEmpty()) return

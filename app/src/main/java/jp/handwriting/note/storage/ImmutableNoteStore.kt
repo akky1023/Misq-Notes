@@ -338,12 +338,16 @@ internal class ImmutableNoteStore(
     fun pending(root: Root, top: Float, bottom: Float, loaded: Set<Long>) = !root.deleted && root.pages.any { page ->
         page.bottom >= top && page.top <= bottom && rows(page).any { it.ref.id !in loaded && it.placement.bottom >= top && it.placement.top <= bottom }
     }
-    fun read(root: Root, refs: List<StrokeRef>): List<Pair<StrokeRef, ByteArray>> {
+    fun read(root: Root, refs: List<StrokeRef>): List<Pair<StrokeRef, ByteArray>> = read(root, refs) {}
+    fun read(root: Root, refs: List<StrokeRef>, checkpoint: () -> Unit): List<Pair<StrokeRef, ByteArray>> {
         val wanted = refs.associateBy { it.id }; val buckets = wanted.keys.map { it / 256 }.toSet()
-        val rows = root.pages.filter { it.key.substringAfter(':').toLong() in buckets }.flatMap(::rows)
+        val rows = root.pages.filter { it.key.substringAfter(':').toLong() in buckets }.flatMap { page ->
+            checkpoint()
+            rows(page)
+        }
             .filter { wanted[it.ref.id] == it.ref }
         require(rows.size == refs.size) { "Missing referenced stroke" }
-        val bytes = readBodies(rows.associate { it.ref.storageId to it.body })
+        val bytes = readBodies(rows.associate { it.ref.storageId to it.body }, checkpoint)
         return refs.map { it to bytes.getValue(it.storageId) }
     }
     private fun pack(records: Map<String, ByteArray>): Map<String, Body> {

@@ -84,20 +84,8 @@ class OptimizationDeviceBenchmarkTest {
         val directory = kotlin.io.path.createTempDirectory(context.cacheDir.toPath(), "repeat-note-decode-").toFile()
         try {
             val files = NoteFiles.open(File(directory, "notes"))
-            val base = files.create("Repeat dense viewport")
-            val brush = Brush.createWithColorIntArgb(StockBrushes.marker(), 0x99202b33.toInt(), 3f, .01f)
-            val entries = List(24) { index ->
-                val x = 40f + index % 12 * 70
-                val y = 40f + index / 12 * 40
-                val inputs = MutableStrokeInputBatch()
-                repeat(8_000) { point ->
-                    inputs.add(InputToolType.STYLUS, x + point * 50f / 8_000,
-                        y + kotlin.math.sin(point * .2f) * 12f, point * 8L, pressure = .3f + .4f * point / 8_000)
-                }
-                OrderedEdits.Entry(index + 1L, EditorStroke(Stroke(brush, inputs)))
-            }
-            val refs = entries.map { StrokeRef(it.id, it.value.storageId) }
-            NoteRepository(files).save(NoteSnapshot(base.copy(strokes = refs, nextId = entries.size + 1L), entries))
+            val base = saveDenseNote(files, "Repeat dense viewport")
+            val refs = base.strokes
             repeat(trials) { trial ->
                 val repository = NoteRepository(files)
                 val firstStart = System.nanoTime()
@@ -115,6 +103,55 @@ class OptimizationDeviceBenchmarkTest {
             }
         } finally {
             directory.deleteRecursively()
+        }
+    }
+
+    @Test fun decodeDenseNoteForExport() = runBlocking(Dispatchers.IO) {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("measureExportDecode") == "true")
+        val trials = (args.getString("exportDecodeTrials") ?: "3").toInt().also { require(it in 1..10) }
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        val directory = kotlin.io.path.createTempDirectory(context.cacheDir.toPath(), "export-note-decode-").toFile()
+        try {
+            val files = NoteFiles.open(File(directory, "notes"))
+            val note = saveDenseNote(files, "Dense export")
+            repeat(trials) { trial ->
+                for (parallel in listOf(trial % 2 != 0, trial % 2 == 0)) {
+                    val repository = NoteRepository(files)
+                    val start = System.nanoTime()
+                    val loaded = if (parallel) repository.loadForExport(note.info.id) else repository.load(note.info.id)
+                    val bounds = loaded.entries.map { checkNotNull(it.value.bounds) }
+                    val elapsed = (System.nanoTime() - start) / 1_000_000.0
+                    assertEquals(note.strokes, loaded.entries.map { StrokeRef(it.id, it.value.storageId) })
+                    assertEquals(note.strokes.size, bounds.size)
+                    instrumentation.sendStatus(0, Bundle().apply {
+                        putString("stream", "\nEXPORT_DECODE trial=$trial parallel=$parallel elapsedMs=$elapsed\n")
+                    })
+                }
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    private fun saveDenseNote(files: NoteFiles, title: String): NoteManifest {
+        val base = files.create(title)
+        val brush = Brush.createWithColorIntArgb(StockBrushes.marker(), 0x99202b33.toInt(), 3f, .01f)
+        val entries = List(24) { index ->
+            val x = 40f + index % 12 * 70
+            val y = 40f + index / 12 * 40
+            val inputs = MutableStrokeInputBatch()
+            repeat(8_000) { point ->
+                inputs.add(InputToolType.STYLUS, x + point * 50f / 8_000,
+                    y + kotlin.math.sin(point * .2f) * 12f, point * 8L, pressure = .3f + .4f * point / 8_000)
+            }
+            OrderedEdits.Entry(index + 1L, EditorStroke(Stroke(brush, inputs)))
+        }
+        val refs = entries.map { StrokeRef(it.id, it.value.storageId) }
+        return base.copy(strokes = refs, nextId = entries.size + 1L).also {
+            NoteRepository(files).save(NoteSnapshot(it, entries))
         }
     }
 

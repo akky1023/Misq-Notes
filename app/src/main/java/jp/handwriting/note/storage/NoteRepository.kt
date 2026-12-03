@@ -231,6 +231,14 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         val target = files.thumbnail(info.id)
         synchronized(this) {
             if (files.format3.store.current(info.id)?.id != expectedRevision) return
+    internal suspend fun loadForExport(id: String): LoadedNote {
+        val source = synchronized(this) { checkNotNull(files.spatial(id)) }
+        val context = currentCoroutineContext()
+        val records = source.allRecords { context.ensureActive() }
+        val entries = decodeVisible(records)
+        return LoadedNote(source.manifest, entries, source.recovered, immutableRevisionId = source.revisionId)
+    }
+
             if (target.exists()) {
                 val current = files.thumbnailIsCurrent(info.id)
                 val previousKey = thumbnailKeys[info.id]
