@@ -189,6 +189,43 @@ class InitialStrokeDrawingTest {
             })
     }
 
+    @Test fun profileColdDrawingStages() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("profileColdDrawingStages") == "true")
+        withDenseNote { directory, id ->
+            val files = NoteFiles.open(directory.resolve("notes"))
+            repeat(3) { trial ->
+                val repository = NoteRepository(files)
+                val started = SystemClock.elapsedRealtimeNanos()
+                val loaded = runBlocking(Dispatchers.IO) { repository.loadVisible(id, 1f) }
+                val decode = SystemClock.elapsedRealtimeNanos() - started
+                val renderer = InkStrokeRenderer.createForDisplay().apply { retainVisible(emptyList()) }
+                val picture = android.graphics.Picture()
+                val recording = picture.beginRecording(1000, 1000)
+                val transform = Matrix()
+                var geometryNanos = 0L
+                var recordingNanos = 0L
+                try {
+                    for (entry in loaded.entries) {
+                        val startedGeometry = SystemClock.elapsedRealtimeNanos()
+                        val geometry = renderer.geometry(entry.value.ink)
+                        val startedRecording = SystemClock.elapsedRealtimeNanos()
+                        renderer.drawPrepared(recording, geometry, transform)
+                        geometryNanos += startedRecording - startedGeometry
+                        recordingNanos += SystemClock.elapsedRealtimeNanos() - startedRecording
+                    }
+                } finally {
+                    val finish = SystemClock.elapsedRealtimeNanos()
+                    picture.endRecording()
+                    recordingNanos += SystemClock.elapsedRealtimeNanos() - finish
+                }
+                ins.sendStatus(0, Bundle().apply {
+                    putString("stream", "\nDRAW_STAGES trial=$trial strokes=${loaded.entries.size} decodeUs=${decode / 1000} " +
+                        "localGeometryUs=${geometryNanos / 1000} pathRecordingUs=${recordingNanos / 1000}\n")
+                })
+            }
+        }
+    }
+
     @Test fun openDenseNoteFirstFrame() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("measureDenseInitialFrame") == "true")
