@@ -316,6 +316,9 @@ class Format3IntegrationTest {
                 assertEquals(listOf(1L, 2L, 3L, 4L), MisqFile(standalone).index().manifest.strokes.map { it.id })
                 withContext(Dispatchers.Main) { model.closeNote() }
                 waitFor { model.workspace.value.current == null && !model.workspace.value.working }
+                val fromList = withContext(Dispatchers.Main) { model.exportSnapshot(manifest.info.id) }
+                assertEquals(exported.manifest.strokes, fromList.manifest.strokes.sortedBy { it.id })
+                assertEquals(exported.entries.map { it.value.storageId }, fromList.entries.map { it.value.storageId })
             } finally { val job = model.viewModelScope.coroutineContext[Job]!!; withContext(Dispatchers.Main) { models.clear() }; job.join() }
             assertTrue(storage.usesImmutable)
         }
