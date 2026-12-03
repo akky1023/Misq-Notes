@@ -24,4 +24,25 @@ class ExportPaginationTest {
         assertEquals(listOf(ExportPagination.Page(0f, 100f)), ExportPagination.pages(emptyList(), 100f, 100f))
         assertEquals(100f, pages(20f to 100f).first().bottom, 0f)
     }
+
+    @Test fun pageSweepMatchesFullScanAndPreservesTheOrderOfOverlappingStrokes() {
+        val bands = listOf(
+            ExportPagination.Band(200f, 240f),
+            ExportPagination.Band(0f, 350f),
+            null,
+            ExportPagination.Band(100f, 100f),
+            ExportPagination.Band(300f, 380f),
+            ExportPagination.Band(80f, 210f),
+        )
+        val pages = ExportPagination.pages(bands.filterNotNull(), 100f, 400f)
+        val expected = pages.map { page ->
+            bands.indices.filter { index ->
+                bands[index]?.let { band -> band.bottom >= page.top && band.top <= page.bottom } == true
+            }
+        }
+        val actual = mutableListOf<List<Int>>()
+        ExportPagination.drawPages(pages, bands) { _, _, entries -> actual += entries.toList() }
+        assertEquals(expected, actual)
+        assertEquals(listOf(1, 3, 5), actual.first())
+    }
 }

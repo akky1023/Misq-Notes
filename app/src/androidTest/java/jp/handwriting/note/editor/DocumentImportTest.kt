@@ -6,7 +6,15 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Bundle
+import android.os.ParcelFileDescriptor
+import androidx.ink.brush.Brush
+import androidx.ink.brush.InputToolType
+import androidx.ink.brush.StockBrushes
+import androidx.ink.strokes.MutableStrokeInputBatch
+import androidx.ink.strokes.Stroke
 import androidx.test.platform.app.InstrumentationRegistry
 import jp.handwriting.note.storage.*
 import java.io.ByteArrayOutputStream
@@ -14,10 +22,44 @@ import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.*
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class DocumentImportTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test fun exportSparseLongPdf() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("measureLongPdf") == "true")
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        val pages = 800
+        val trials = (args.getString("pdfTrials") ?: "3").toInt().also { require(it in 1..5) }
+        val brush = Brush.createWithColorIntArgb(StockBrushes.marker(), Color.BLACK, 3f, .05f)
+        val height = 842f / (595f / Viewport.WIDTH)
+        val strokes = List(pages) { page ->
+            val y = page * height + 100f
+            val inputs = MutableStrokeInputBatch().add(InputToolType.STYLUS, 50f, y, 0)
+                .add(InputToolType.STYLUS, 110f, y + 10f, 10)
+            val stroke = EditorStroke(Stroke(brush, inputs))
+            List(28) { stroke }
+        }.flatten()
+        val file = File.createTempFile("long-pdf-benchmark-", ".pdf", context.cacheDir)
+        try {
+            repeat(trials) { trial ->
+                val start = System.nanoTime()
+                file.outputStream().use { NoteExport.write(NoteExportFormat.PDF, strokes, NotePaper(), it) }
+                val elapsed = (System.nanoTime() - start) / 1_000_000.0
+                PdfRenderer(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)).use {
+                    assertEquals(pages, it.pageCount)
+                }
+                InstrumentationRegistry.getInstrumentation().sendStatus(0, Bundle().apply {
+                    putString("stream", "\nPDF_EXPORT trial=$trial pages=$pages strokes=${strokes.size} elapsedMs=$elapsed bytes=${file.length()}\n")
+                })
+            }
+        } finally {
+            file.delete()
+        }
+    }
 
     @Test fun pdfImportsOnlySelectedPagesInDocumentOrderAndCancellationCleansUp() = runBlocking {
         val file = File(context.cacheDir, "page-selection-${UUID.randomUUID()}.pdf")
