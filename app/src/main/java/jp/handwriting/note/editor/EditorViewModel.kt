@@ -164,7 +164,7 @@ class EditorViewModel : ViewModel() {
     private var hydratingAll = false
     private var initialAspect = 2f
     private var saves: SaveQueue<PendingSave>? = null
-    private var previewSaves: SaveQueue<NoteSnapshot>? = null
+    private var previewSaves: SaveQueue<String>? = null
     private var viewPositions: NoteViewPositions? = null
     private var positionSaves: SaveQueue<Pair<String, ViewPosition>>? = null
     private var lastPosition: Pair<String, ViewPosition>? = null
@@ -337,20 +337,19 @@ class EditorViewModel : ViewModel() {
                     mutablePreferences.value = mutablePreferences.value.copy(saving = state.saving,
                         error = state.error?.let { AppMessages.text(R.string.settings_save_failed, it) } ?: mutablePreferences.value.error?.takeIf { state.latest == 0L })
                 } }
-                previewSaves = SaveQueue(viewModelScope, batchMillis = 1000, debounce = true) { snapshot -> withContext(Dispatchers.IO) {
-                    repository!!.updatePreview(snapshot)
+                previewSaves = SaveQueue(viewModelScope, batchMillis = 1000, debounce = true) { id -> withContext(Dispatchers.IO) {
+                    repository!!.updatePreview(id)
                 } }
                 notebookStorage?.beforeExternalSave = { previewSaves?.flush(); Unit }
                 saves = SaveQueue(viewModelScope, batchMillis = 500) { request ->
-                    val saved = withContext(Dispatchers.IO) {
+                    withContext(Dispatchers.IO) {
                         val entries = request.entries.selected(request.changes.keys)
                         val refs = entries.map { StrokeRef(it.id, it.value.storageId) }
                         val snapshot = NoteSnapshot(NoteManifest(request.info, refs, request.nextId), entries, request.changes.keys)
                         repository!!.save(snapshot)
-                        snapshot
                     }
                     request.changes.forEach { (id, version) -> if (strokeChanges[id] == version) strokeChanges.remove(id) }
-                    previewSaves?.request(saved.copy(entries = request.entries))
+                    previewSaves?.request(request.info.id)
                 }
                 launch { saves!!.state.collect { state ->
                     mutableWorkspace.value = mutableWorkspace.value.copy(saving = state.saving, saveFailed = state.error != null,

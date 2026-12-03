@@ -176,6 +176,43 @@ class OptimizationDeviceBenchmarkTest {
         }
     }
 
+    @Test fun previewAfterDistantEdits() = runBlocking(Dispatchers.IO) {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("measurePreviewAfterDistantEdits") == "true")
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        val directory = kotlin.io.path.createTempDirectory(context.cacheDir.toPath(), "distant-preview-").toFile()
+        try {
+            val files = NoteFiles.open(File(directory, "notes"))
+            val note = saveDenseNote(files, "Distant edit preview")
+            val repository = NoteRepository(files)
+            val id = note.info.id
+            val original = checkNotNull(repository.previewBitmap(id))
+            val brush = Brush.createWithColorIntArgb(StockBrushes.marker(), 0xff205e35.toInt(), 5f, .01f)
+            try {
+                repeat(5) { trial ->
+                    val y = 2300f + trial * 50f
+                    val inputs = MutableStrokeInputBatch().add(InputToolType.STYLUS, 40f, y, 0L, pressure = .4f)
+                        .add(InputToolType.STYLUS, 90f, y, 60L, pressure = .5f)
+                    val added = OrderedEdits.Entry(note.nextId + trial, EditorStroke(Stroke(brush, inputs)))
+                    val edit = note.copy(strokes = listOf(StrokeRef(added.id, added.value.storageId)), nextId = added.id + 1L)
+                    repository.save(NoteSnapshot(edit, listOf(added), loadedIds = setOf(added.id)))
+                    val start = System.nanoTime()
+                    val preview = checkNotNull(repository.previewBitmap(id))
+                    val elapsed = (System.nanoTime() - start) / 1_000_000.0
+                    try { assertTrue(original.sameAs(preview)) } finally { preview.recycle() }
+                    instrumentation.sendStatus(0, Bundle().apply {
+                        putString("stream", "\nDISTANT_PREVIEW trial=$trial elapsedMs=$elapsed\n")
+                    })
+                }
+            } finally {
+                original.recycle()
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     private fun saveDenseNote(files: NoteFiles, title: String): NoteManifest {
         val base = files.create(title)
         val brush = Brush.createWithColorIntArgb(StockBrushes.marker(), 0x99202b33.toInt(), 3f, .01f)

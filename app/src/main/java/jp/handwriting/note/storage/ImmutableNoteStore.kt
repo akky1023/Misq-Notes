@@ -568,7 +568,17 @@ internal class ImmutableNoteStore(
         require(pages.map { it.key }.distinct().size == pages.size)
         val history = if (events.isEmpty()) base.history else history(base.history, events, entities, newBodies, replacements.associate { it.first.storageId to it.second.first })
         val tombstones = base.tombstones.filterKeys { it !in tombstoneBuckets } + removed.values.groupBy { it.id / 256 }.mapValues { saveTombstones(it.value) }
-        return publish(base.copy(id = "", info = info, nextId = nextId, lastOrder = lastOrder, pages = pages, history = history, parents = listOf(base.id), thumbnailKey = null, tombstones = tombstones))
+        val updated = base.copy(id = "", info = info, nextId = nextId, lastOrder = lastOrder, pages = pages,
+            history = history, parents = listOf(base.id), thumbnailKey = null, tombstones = tombstones)
+        if (base.thumbnail == null || base.thumbnailKey == null || base.info.paper.color != info.paper.color) {
+            return publish(updated)
+        }
+        // Page identities cover both the visible rows and their immutable stroke bodies.
+        val orderedPages = pages.sortedBy { it.key }
+        fun previewPages(pages: List<Page>) = pages.filter { it.bottom >= 0f && it.top <= PREVIEW_LIMIT }
+        val thumbnailKey = if (previewPages(base.pages) == previewPages(orderedPages) &&
+            base.thumbnailKey == previewKey(base)) previewKey(updated.copy(pages = orderedPages)) else null
+        return publish(updated.copy(thumbnailKey = thumbnailKey))
     }
     fun remove(base: Root): Root {
         if (base.deleted) return base
@@ -660,6 +670,7 @@ internal class ImmutableNoteStore(
         return found
     }
     companion object {
+        internal const val PREVIEW_LIMIT = 1000f
         private const val PACK_MAGIC = 0x4D535033
         private const val PACK_INDEX_MAX_RECORDS = 4096
         private const val PACK_INDEX_SKIP_FACTOR = 4

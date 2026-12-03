@@ -141,11 +141,15 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     private fun immutablePreview(id: String): File {
         val source = synchronized(this) { files.spatial(id) } ?: return files.thumbnail(id)
         // Provider reads and native outline generation never hold the editor's save lock.
-        val entries = source.load(0f, 1000f, emptySet()) { ref, bytes -> OrderedEdits.Entry(ref.id, decodeStroke(ref.storageId, bytes)) }
+        val entries = source.load(0f, ImmutableNoteStore.PREVIEW_LIMIT, emptySet()) { ref, bytes ->
+            OrderedEdits.Entry(ref.id, decodeStroke(ref.storageId, bytes))
+        }
         thumbnail(source.manifest.info, entries, source.revisionId)
         return files.thumbnail(id)
     }
-    fun updatePreview(snapshot: NoteSnapshot) { immutablePreview(snapshot.manifest.info.id) }
+    internal fun updatePreview(id: String) {
+        if (!files.format3.thumbnailCurrent(id)) immutablePreview(id)
+    }
     @Synchronized fun save(snapshot: NoteSnapshot) {
         val entries = snapshot.entries.associateBy { it.value.storageId }
         persist {
@@ -255,7 +259,8 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         }, recovered,
     )
     private fun thumbnail(info: NoteInfo, strokes: List<OrderedEdits.Entry<EditorStroke>>, expectedRevision: String) {
-        val entries = strokes.filter { entry -> entry.value.bounds?.let { it.xMax >= 0 && it.yMax >= 0 && it.xMin <= 1000 && it.yMin <= 1000 } == true }
+        val limit = ImmutableNoteStore.PREVIEW_LIMIT
+        val entries = strokes.filter { entry -> entry.value.bounds?.let { it.xMax >= 0 && it.yMax >= 0 && it.xMin <= limit && it.yMin <= limit } == true }
         val previewPaper = NotePaper(color = info.paper.color)
         val key = previewPaper to entries.map { it.value.storageId }
         val target = files.thumbnail(info.id)
