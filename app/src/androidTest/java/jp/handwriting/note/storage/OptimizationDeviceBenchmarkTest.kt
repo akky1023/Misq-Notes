@@ -74,6 +74,50 @@ class OptimizationDeviceBenchmarkTest {
         } finally { directory.deleteRecursively() }
     }
 
+    @Test fun reopenDenseViewport() = runBlocking(Dispatchers.IO) {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("measureRepeatNoteDecode") == "true")
+        val trials = (args.getString("reopenTrials") ?: "3").toInt().also { require(it in 1..10) }
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        val directory = kotlin.io.path.createTempDirectory(context.cacheDir.toPath(), "repeat-note-decode-").toFile()
+        try {
+            val files = NoteFiles.open(File(directory, "notes"))
+            val base = files.create("Repeat dense viewport")
+            val brush = Brush.createWithColorIntArgb(StockBrushes.marker(), 0x99202b33.toInt(), 3f, .01f)
+            val entries = List(24) { index ->
+                val x = 40f + index % 12 * 70
+                val y = 40f + index / 12 * 40
+                val inputs = MutableStrokeInputBatch()
+                repeat(8_000) { point ->
+                    inputs.add(InputToolType.STYLUS, x + point * 50f / 8_000,
+                        y + kotlin.math.sin(point * .2f) * 12f, point * 8L, pressure = .3f + .4f * point / 8_000)
+                }
+                OrderedEdits.Entry(index + 1L, EditorStroke(Stroke(brush, inputs)))
+            }
+            val refs = entries.map { StrokeRef(it.id, it.value.storageId) }
+            NoteRepository(files).save(NoteSnapshot(base.copy(strokes = refs, nextId = entries.size + 1L), entries))
+            repeat(trials) { trial ->
+                val repository = NoteRepository(files)
+                val firstStart = System.nanoTime()
+                val first = repository.loadVisible(base.info.id, 1f)
+                val firstMs = (System.nanoTime() - firstStart) / 1_000_000.0
+                val repeatStart = System.nanoTime()
+                val reopened = repository.loadVisible(base.info.id, 1f)
+                val repeatMs = (System.nanoTime() - repeatStart) / 1_000_000.0
+                assertEquals(refs, first.entries.map { StrokeRef(it.id, it.value.storageId) })
+                assertEquals(refs, reopened.entries.map { StrokeRef(it.id, it.value.storageId) })
+                val reused = first.entries.zip(reopened.entries).count { (before, after) -> before.value === after.value }
+                instrumentation.sendStatus(0, Bundle().apply {
+                    putString("stream", "\nREOPEN_DECODE trial=$trial firstMs=$firstMs repeatMs=$repeatMs reused=$reused\n")
+                })
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun storedNoteReadAndManifestTraversal() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         check(context.packageName == "net.neomenia.misqnotes.probe")

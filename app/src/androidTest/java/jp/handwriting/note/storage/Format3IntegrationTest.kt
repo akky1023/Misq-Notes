@@ -109,6 +109,41 @@ class Format3IntegrationTest {
             }
         }
     }
+    @Test fun reopeningReusesDecodedInkOnlyForTheVerifiedRevisionAndViewport() = runBlocking {
+        fixture(secondStrokeY = 350f) { _, storage, manifest, _ ->
+            val files = storage.noteFiles()
+            val repository = NoteRepository(files)
+            val id = manifest.info.id
+            val position = ViewPosition(zoom = 4f, left = 50f, top = 50f)
+            val first = repository.loadVisible(id, 1f, position)
+            val repeated = repository.loadVisible(id, 1f, position)
+            assertEquals(listOf(1L), repeated.entries.map { it.id })
+            assertSame(first.entries.single().value, repeated.entries.single().value)
+
+            val shifted = position.copy(left = 60f)
+            val moved = repository.loadVisible(id, 1f, shifted)
+            assertNotSame(repeated.entries.single().value, moved.entries.single().value)
+            assertEquals(repeated.immutableRevisionId, moved.immutableRevisionId)
+
+            repository.rename(id, "changed revision")
+            val renamed = repository.loadVisible(id, 1f, shifted)
+            assertNotSame(moved.entries.single().value, renamed.entries.single().value)
+            assertNotEquals(moved.immutableRevisionId, renamed.immutableRevisionId)
+
+            val store = files.format3.store
+            val root = checkNotNull(store.current(id))
+            val pack = store.find(root, setOf(1L)).getValue(1L).body.objectId
+            java.io.RandomAccessFile(File(store.directory, "objects/$pack"), "rw").use { file ->
+                val lastByte = file.length() - 1
+                file.seek(lastByte)
+                val changed = file.readUnsignedByte() xor 1
+                file.seek(lastByte)
+                file.write(changed)
+            }
+            val failure = runCatching { repository.loadVisible(id, 1f, shifted) }.exceptionOrNull()
+            assertTrue("Corrupt pack must fail even with cached ink", failure is IllegalArgumentException)
+        }
+    }
     @Test fun partialNoteSupportsContinuousSwipePinchAndLoadsFinalViewport() = runBlocking {
         fixture { folder, storage, manifest, _ ->
             val models = ViewModelStore()

@@ -35,7 +35,7 @@ import kotlinx.coroutines.sync.withLock
 data class NoteSnapshot(val manifest: NoteManifest, val entries: List<OrderedEdits.Entry<EditorStroke>>,
     val loadedIds: Set<Long>? = null, val addedSince: Long = Long.MAX_VALUE)
 data class LoadedNote(val manifest: NoteManifest, val entries: List<OrderedEdits.Entry<EditorStroke>>, val recovered: Boolean,
-    val partial: Boolean = false, val contentBottom: Float = 0f)
+    val partial: Boolean = false, val contentBottom: Float = 0f, val immutableRevisionId: String? = null)
 
 class NoteRepository internal constructor(private val files: NoteFiles,
     private val persist: (() -> Unit) -> Unit = { it() }) {
@@ -54,6 +54,9 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     private var recent: LoadedNote? = null
     private var spatialSource: SpatialNoteSource? = null
     private val opening = Mutex()
+    private data class ViewportKey(val revisionId: String, val position: ViewPosition, val bottom: Float)
+    private data class DecodedViewport(val key: ViewportKey, val entries: List<OrderedEdits.Entry<EditorStroke>>)
+    private var lastDecodedViewport: DecodedViewport? = null
     fun list(): List<NoteSummary> = listWithDeleted().notes
     @Synchronized internal fun listWithDeleted() = files.format3.listing()
     fun create(title: String, paper: NotePaper = NotePaper()): NoteManifest {
@@ -139,15 +142,37 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         val source = synchronized(this) {
             spatialSource = null
             files.spatial(id)
-        } ?: return@withLock load(id)
+        } ?: run {
+            lastDecodedViewport = null
+            return@withLock load(id)
+        }
         val manifest = source.manifest
         val viewport = position ?: manifest.info.position
         val top = viewport.top
         val bottom = top + Viewport.WIDTH * aspect / viewport.zoom
+        val key = ViewportKey(source.revisionId, viewport, bottom)
+        val cached = lastDecodedViewport?.takeIf { it.key == key }
+        lastDecodedViewport = null
         val context = currentCoroutineContext()
-        val entries = decodeVisible(source.records(top, bottom, emptySet()) { context.ensureActive() })
+        // Even a cache hit must verify the current on-disk pack and each requested body.
+        val records = source.records(top, bottom, emptySet()) { context.ensureActive() }
+        val entries = cached?.entries ?: decodeVisible(records)
+        context.ensureActive()
+        if (cached != null || canRetainViewport(entries)) lastDecodedViewport = cached ?: DecodedViewport(key, entries)
         synchronized(this) { spatialSource = source }
-        LoadedNote(manifest, entries, source.recovered, partial = entries.size < manifest.strokes.size, contentBottom = source.bottom)
+        LoadedNote(manifest, entries, source.recovered, partial = entries.size < manifest.strokes.size,
+            contentBottom = source.bottom, immutableRevisionId = source.revisionId)
+    }
+
+    private fun canRetainViewport(entries: List<OrderedEdits.Entry<EditorStroke>>): Boolean {
+        if (entries.size !in 1..MAX_CACHED_STROKES) return false
+        var points = 0L
+        for (entry in entries) {
+            val ink = entry.value.inkOrNull ?: return false
+            points += ink.inputs.size
+            if (points > MAX_CACHED_POINTS) return false
+        }
+        return true
     }
     internal suspend fun loadRegion(id: String, top: Float, bottom: Float, loaded: Set<Long>): List<OrderedEdits.Entry<EditorStroke>> {
         val source = synchronized(this) { checkNotNull(spatialSource?.takeIf { it.manifest.info.id == id }) }
@@ -265,6 +290,8 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     companion object {
         private const val VISIBLE_DECODE_WORKERS = 4
         private const val DENSE_INK_BYTES = 2048
+        private const val MAX_CACHED_STROKES = 4096
+        private const val MAX_CACHED_POINTS = 256_000L
         private const val INK_HEADER = 0x484E5331
         @OptIn(ExperimentalCoroutinesApi::class)
         private val visibleDecodeDispatcher = Dispatchers.Default.limitedParallelism(VISIBLE_DECODE_WORKERS)
