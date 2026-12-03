@@ -78,6 +78,7 @@ data class WorkspaceUi(
     val saveFailed: Boolean = false,
     val syncing: Boolean = false, val syncError: String? = null,
 )
+    val initializing: Boolean = false,
 
 internal data class PaletteUi(val colors: List<Int> = SavedColors.defaults, val saving: Boolean = false, val error: String? = null)
 internal data class ToolPreferencesUi(val value: ToolPreferences = ToolPreferences(), val saving: Boolean = false, val error: String? = null)
@@ -95,7 +96,7 @@ class EditorViewModel : ViewModel() {
     val penButton = PenButtonState()
     private val mutableUi = MutableStateFlow(EditorUi())
     val ui = mutableUi.asStateFlow()
-    private val mutableWorkspace = MutableStateFlow(WorkspaceUi(working = true))
+    private val mutableWorkspace = MutableStateFlow(WorkspaceUi(working = true, initializing = true))
     val workspace = mutableWorkspace.asStateFlow()
     private val mutablePalette = MutableStateFlow(PaletteUi())
     internal val palette = mutablePalette.asStateFlow()
@@ -262,7 +263,7 @@ class EditorViewModel : ViewModel() {
         storageDirectory = directory
         if (mergeCache == null) mergeCache = File(directory, "merge-reviews")
         starting = true
-        beginWork(R.string.operation_loading_library)
+        beginWork(R.string.operation_loading_library, initializing = true)
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { notebookStorage?.initialize() }
@@ -380,6 +381,7 @@ class EditorViewModel : ViewModel() {
             if (notebookStorage?.localSettingsEdited == false && notebookStorage?.settingsRevision == revision) {
                 mutableLibrary.value = mutableLibrary.value.copy(value = settings.first)
                 savedPalettes = settings.second; refreshPalette()
+            initializing = !finishWork && mutableWorkspace.value.initializing,
                 mutablePreferences.value = mutablePreferences.value.copy(value = settings.third)
             }
         }
@@ -755,15 +757,19 @@ class EditorViewModel : ViewModel() {
             } catch (e: Exception) { fail(e) }
         }
     }
-    private fun beginWork(message: Int = R.string.operation_processing, clearError: Boolean = true) {
+    private fun beginWork(message: Int = R.string.operation_processing, clearError: Boolean = true,
+        initializing: Boolean = mutableWorkspace.value.initializing) {
         mutableWorkspace.value = mutableWorkspace.value.copy(working = true, error = if (clearError) null else mutableWorkspace.value.error,
             workingMessage = message)
     }
     private fun workMessage(message: Int) {
         mutableWorkspace.value = mutableWorkspace.value.copy(
-            workingMessage = message)
+            workingMessage = message, initializing = initializing)
     }
-    private fun fail(e: Exception) { mutableWorkspace.value = mutableWorkspace.value.copy(working = false, error = e.localizedMessage ?: AppMessages.text(R.string.operation_failed)) }
+    private fun fail(e: Exception) {
+        mutableWorkspace.value = mutableWorkspace.value.copy(working = false, initializing = false,
+            error = e.localizedMessage ?: AppMessages.text(R.string.operation_failed))
+    }
     fun clearError() { mutableWorkspace.value = mutableWorkspace.value.copy(error = null, recovered = false) }
     fun retrySave() {
         viewModelScope.launch {

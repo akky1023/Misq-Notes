@@ -34,11 +34,12 @@ fun NotebookApp(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCan
     NotebookTheme(library.value.theme, library.value.amoled) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Box {
-                if (state.current == null) {
-                    if (settings) GeneralSettingsScreen(model) { settings = false }
-                    else NoteList(state.notes, state.working, model, folder, { folder = it }, onSettings = { settings = true })
+                if (!state.initializing) {
+                    if (state.current == null) {
+                        if (settings) GeneralSettingsScreen(model) { settings = false }
+                        else NoteList(state.notes, state.working, model, folder, { folder = it }, onSettings = { settings = true })
+                    } else key(state.current!!.id) { EditorScreen(model, onCanvas, onCanvasDisposed, onNotes) }
                 }
-                else key(state.current!!.id) { EditorScreen(model, onCanvas, onCanvasDisposed, onNotes) }
                 // Overlay notices so an IO error cannot resize the canvas midway through a stroke.
                     if (state.error != null || state.syncError != null || state.recovered) {
                         val error = state.error ?: state.syncError
@@ -66,7 +67,7 @@ fun NotebookApp(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCan
                         }
                     }
                 }
-                MergeReviewDialog(model)
+                if (!state.initializing) MergeReviewDialog(model)
             }
         }
     }
