@@ -58,8 +58,8 @@ class InitialStrokeDrawingTest {
             4L to EditorStroke(stroke(71f, 200052f, 144, 0x9933a744.toInt())),
         )
         val transform = Matrix().apply { setTranslate(0f, -200000f) }
-        val pictures = runBlocking { InitialStrokeDrawing.record(strokes, 256, 256, transform) }
-        val parallelPictures = runBlocking { InitialStrokeDrawing.record(strokes, 256, 256, transform, workerLimit = 4) }
+        val pictures = runBlocking { InitialStrokeDrawing.record(strokes, 256, 256, transform).pictures }
+        val parallelPictures = runBlocking { InitialStrokeDrawing.record(strokes, 256, 256, transform, workerLimit = 4).pictures }
         assertEquals(2, pictures.size)
         assertEquals(4, parallelPictures.size)
         ActivityScenario.launch(PerformanceActivity::class.java).use { scenario ->
@@ -179,26 +179,43 @@ class InitialStrokeDrawingTest {
         assumeTrue(args.getString("measureDenseInitialFrame") == "true")
         val trials = (args.getString("trials") ?: "3").toInt().also { require(it in 1..10) }
         val compareWorkerCounts = args.getString("comparePictureWorkers") == "true"
-        val modes = if (compareWorkerCounts) listOf("prepared-picture-2" to 2, "prepared-picture-4" to 4)
-            else listOf("synchronous-vectors" to null, "prepared-picture" to null)
+        val compareTileGeometry = args.getString("compareTileGeometry") == "true"
+        val modes = when {
+            compareTileGeometry -> listOf("tiles-rebuild" to 4, "tiles-reuse" to 4)
+            compareWorkerCounts -> listOf("prepared-picture-2" to 2, "prepared-picture-4" to 4)
+            else -> listOf("synchronous-vectors" to null, "prepared-picture" to null)
+        }
         withDenseNote { directory, id ->
             repeat(trials) { trial ->
                 val order = if (trial % 2 == 0) modes else modes.asReversed()
                 for ((tag, workers) in order) {
-                    val result = runInitialOpen(directory, id, prepare = tag != "synchronous-vectors", workerLimit = workers)
+                    val reuseForTiles = tag == "tiles-reuse"
+                    val result = runInitialOpen(directory, id, prepare = tag != "synchronous-vectors", workerLimit = workers,
+                        measureTiles = compareTileGeometry, reuseGeometry = !compareTileGeometry || reuseForTiles)
+                    if (compareTileGeometry) assertEquals(reuseForTiles, result.reusedGeometry > 0)
                     ins.sendStatus(0, Bundle().apply { putString("stream", "\nPERF dense-open $tag trial=$trial " +
                         "readyUs=${result.ready / 1000} firstCompleteFrameUs=${result.firstFrame / 1000} " +
-                        "heartbeatP95Us=${result.p95 / 1000} heartbeatMaxUs=${result.max / 1000}\n") })
+                        "heartbeatP95Us=${result.p95 / 1000} heartbeatMaxUs=${result.max / 1000} " +
+                        "tileFrameUs=${result.tileFrame / 1000} reusedGeometry=${result.reusedGeometry}\n") })
                 }
             }
         }
     }
 
-    private data class OpenResult(val ready: Long, val firstFrame: Long, val p95: Long, val max: Long)
+    private data class OpenResult(
+        val ready: Long,
+        val firstFrame: Long,
+        val p95: Long,
+        val max: Long,
+        val tileFrame: Long,
+        val reusedGeometry: Int,
+    )
 
     private fun runInitialOpen(
         directory: File, id: String, prepare: Boolean,
         workerLimit: Int? = null,
+        measureTiles: Boolean = false,
+        reuseGeometry: Boolean = true,
         beforePublish: (suspend () -> Unit)? = null,
         onPreparation: ((EditorViewModel, InkCanvasView, Boolean) -> Unit)? = null,
         afterFirstFrame: ((EditorViewModel, InkCanvasView) -> Unit)? = null,
@@ -213,9 +230,12 @@ class InitialStrokeDrawingTest {
                 model
             }
             val firstFrame = CountDownLatch(1)
+            val tilesReady = CountDownLatch(if (measureTiles) 1 else 0)
             val heartbeat = mutableListOf<Long>()
             var ready = 0L
             var latency = 0L
+            var tileLatency = 0L
+            var reusedGeometry = 0
             var pendingObserved = false
             ActivityScenario.launch(PerformanceActivity::class.java).use { scenario ->
                 lateinit var view: InkCanvasView
@@ -242,6 +262,7 @@ class InitialStrokeDrawingTest {
                             onPreparation?.invoke(model, view, it)
                         })
                         view.initialInkWorkerLimit = workerLimit
+                        view.reuseInitialGeometryForTiles = reuseGeometry
                         view.beforeInitialInkPublish = beforePublish
                         activity.setContentView(view)
                         view.viewTreeObserver.registerFrameCommitCallback(object : Runnable {
@@ -250,23 +271,33 @@ class InitialStrokeDrawingTest {
                                     view.viewTreeObserver.registerFrameCommitCallback(this)
                                     return
                                 }
-                                val now = SystemClock.elapsedRealtimeNanos()
-                                heartbeat += now - timer.last
-                                latency = now - started
-                                firstFrame.countDown()
+                                if (firstFrame.count != 0L) {
+                                    val now = SystemClock.elapsedRealtimeNanos()
+                                    heartbeat += now - timer.last
+                                    latency = now - started
+                                    firstFrame.countDown()
+                                }
+                                if (measureTiles) {
+                                    if (view.hasCompleteTileFrame) {
+                                        tileLatency = SystemClock.elapsedRealtimeNanos() - started
+                                        reusedGeometry = view.reusedInitialGeometryCount
+                                        tilesReady.countDown()
+                                    } else view.viewTreeObserver.registerFrameCommitCallback(this)
+                                }
                             }
                         })
                     }
                     model.openNote(id)
                 }
                 assertTrue("Complete first frame was never submitted", firstFrame.await(30, TimeUnit.SECONDS))
+                assertTrue("Complete tile frame was never submitted", tilesReady.await(30, TimeUnit.SECONDS))
                 scenario.onActivity {
                     assertEquals(prepare, pendingObserved)
                     afterFirstFrame?.invoke(model, view)
                 }
             }
             val samples = heartbeat.sorted()
-            return OpenResult(ready, latency, samples[(samples.lastIndex * .95).toInt()], samples.last())
+            return OpenResult(ready, latency, samples[(samples.lastIndex * .95).toInt()], samples.last(), tileLatency, reusedGeometry)
         } finally { ins.runOnMainSync { store.clear() } }
     }
 

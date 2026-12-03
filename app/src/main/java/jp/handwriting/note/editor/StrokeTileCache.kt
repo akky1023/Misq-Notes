@@ -1,10 +1,12 @@
 package jp.handwriting.note.editor
 
 import net.neomenia.misqnotes.drawing.InkStrokeRenderer
+import net.neomenia.misqnotes.drawing.LocalStrokeGeometry
 import net.neomenia.misqnotes.drawing.WorldPoint
 import android.graphics.*
 import android.os.SystemClock
 import android.util.Log
+import androidx.ink.strokes.Stroke
 import androidx.core.graphics.withSave
 import androidx.core.graphics.createBitmap
 import kotlinx.coroutines.*
@@ -44,6 +46,7 @@ internal class StrokeTileCache(
     internal var bytes = 0L; private set
     internal var rasterizedTiles = 0; private set
     internal var appendedStrokes = 0; private set
+    internal var reusedInitialGeometry = 0; private set
     internal var fallbackTiles = 0; private set
     internal var needsRefinement = false; private set
     internal val pendingCount get() = pending.size
@@ -70,6 +73,7 @@ internal class StrokeTileCache(
     fun draw(canvas: Canvas, entries: List<Pair<Long, EditorStroke>>, position: ViewPosition,
         width: Int, height: Int, offset: WorldPoint, selected: (EditorStroke) -> Boolean,
         selectionScale: Float, gestureActive: Boolean, noteId: String? = null, completed: CompletedTiles? = null,
+        preparedGeometry: Map<Stroke, LocalStrokeGeometry> = emptyMap(),
         drawStroke: (Canvas, EditorStroke, Boolean) -> Unit,
         fallback: (Canvas) -> Unit) {
         if (activeNoteId != noteId) {
@@ -166,7 +170,7 @@ internal class StrokeTileCache(
                 missing.addRect(left, top, right, bottom, Path.Direction.CW); fallbackTiles++
             }
             if (!unchanged && pending[key]?.items != items && failed[key] != items) {
-                schedule(key, items.toList(), tile, appendFrom)
+                schedule(key, items.toList(), tile, appendFrom, preparedGeometry)
             }
         }
         if (fallbackTiles != 0) canvas.withSave { clipPath(missing); fallback(this) }
@@ -174,10 +178,15 @@ internal class StrokeTileCache(
 
     private fun remove(key: Key) { tiles.remove(key)?.let { bytes -= it.bitmap.allocationByteCount } }
 
-    private fun schedule(key: Key, items: List<Item>, previous: Tile?, appendFrom: Int?) {
+    private fun schedule(key: Key, items: List<Item>, previous: Tile?, appendFrom: Int?, preparedGeometry: Map<Stroke, LocalStrokeGeometry>) {
         val targetScope = scope ?: CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1)).also { scope = it }
         val renderer = worker ?: InkStrokeRenderer.createForDisplay().also { worker = it }
         val generation = epoch; val version = ++token; val density = resolution
+        val additions = if (appendFrom == null) items else items.subList(appendFrom, items.size)
+        // Each job owns only the prepared shapes it needs. The viewport drops the full map after handoff.
+        val prepared = if (preparedGeometry.isEmpty()) null else additions.map { item ->
+            item.stroke.inkOrNull?.let(preparedGeometry::get)
+        }
         val job = targetScope.launch(start = CoroutineStart.LAZY) {
             try {
                 val bitmap = createBitmap(SIZE+PAD*2, SIZE+PAD*2)
@@ -185,15 +194,22 @@ internal class StrokeTileCache(
                 if (appendFrom != null) target.drawBitmap(checkNotNull(previous).bitmap, 0f, 0f, null)
                 val matrix = Matrix().apply { setValues(floatArrayOf(density,0f,PAD-key.x*SIZE.toFloat(),
                     0f,density,PAD-key.y*SIZE.toFloat(),0f,0f,1f)) }
-                val additions = if (appendFrom == null) items else items.subList(appendFrom, items.size)
-                for (item in additions) {
+                var reused = 0
+                for ((index, item) in additions.withIndex()) {
                     ensureActive()
                     target.withSave {
                         concat(matrix)
                         if (item.selected) translate(item.dx,item.dy)
                         val image = item.stroke.image
                         if (image != null) EmbeddedImages.draw(this, image.resized(item.factor))
-                        else renderer.draw(this, item.stroke.ink, matrix)
+                        else {
+                            val geometry = prepared?.get(index)
+                            if (geometry == null) renderer.draw(this, item.stroke.ink, matrix)
+                            else {
+                                renderer.drawPrepared(this, geometry, matrix)
+                                reused++
+                            }
+                        }
                     }
                 }
                 ensureActive()
@@ -202,6 +218,7 @@ internal class StrokeTileCache(
                         pending.remove(key); remove(key)
                         tiles[key] = Tile(bitmap, items); bytes += bitmap.allocationByteCount
                         rasterizedTiles++; if (appendFrom != null) appendedStrokes += additions.size
+                        reusedInitialGeometry += reused
                         while (bytes > maxBytes && tiles.isNotEmpty()) remove(tiles.keys.first())
                         invalidate()
                     }

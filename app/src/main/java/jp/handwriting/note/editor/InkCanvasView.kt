@@ -3,6 +3,7 @@ package jp.handwriting.note.editor
 import net.neomenia.misqnotes.drawing.HoldLine
 import net.neomenia.misqnotes.drawing.InkStrokeRenderer
 import net.neomenia.misqnotes.drawing.LiveInk
+import net.neomenia.misqnotes.drawing.LocalStrokeGeometry
 import net.neomenia.misqnotes.drawing.WorldPoint
 import jp.handwriting.note.AppMessages
 import jp.handwriting.note.R
@@ -56,6 +57,7 @@ class InkCanvasView(
     private val strokeCache = StrokeRenderCache(renderAppendLimit)
     private val tileCache by lazy { StrokeTileCache({ completed.postInvalidateOnAnimation() }) }
     internal val hasCompleteTileFrame get() = useTileCache && tileCache.isReady
+    internal val reusedInitialGeometryCount get() = tileCache.reusedInitialGeometry
     internal var hasCompleteInitialStrokeFrame = false
         private set
     internal var initialInkPreparing = false
@@ -65,6 +67,8 @@ class InkCanvasView(
     internal var beforeInitialInkPublish: (suspend () -> Unit)? = null
     @androidx.annotation.VisibleForTesting
     internal var initialInkWorkerLimit: Int? = null
+    @androidx.annotation.VisibleForTesting
+    internal var reuseInitialGeometryForTiles = true
     private var initialInkNoteId: String? = null
     private var initialInkFailed = false
     private var initialInkJob: Job? = null
@@ -73,6 +77,8 @@ class InkCanvasView(
     private data class InitialInkViewport(val position: ViewPosition, val width: Int, val height: Int)
     private class InitialInkFrame(val viewport: InitialInkViewport, val entries: List<Pair<Long, EditorStroke>>) {
         var pictures: List<Picture>? = null
+        var geometry: Map<Stroke, LocalStrokeGeometry> = emptyMap()
+        fun takeGeometry(): Map<Stroke, LocalStrokeGeometry> = geometry.also { geometry = emptyMap() }
         fun matches(viewport: InitialInkViewport, visible: List<Pair<Long, EditorStroke>>): Boolean =
             this.viewport == viewport && entries.size <= visible.size && entries.indices.all { entries[it] == visible[it] }
     }
@@ -289,9 +295,11 @@ class InkCanvasView(
         initialInkStatus(true)
         initialInkJob = scope.launch {
             try {
-                val pictures = InitialStrokeDrawing.record(request.entries, viewport.width, viewport.height, matrix, initialInkWorkerLimit)
+                val budget = if (reuseInitialGeometryForTiles) InitialStrokeDrawing.geometryBudget else 0L
+                val recording = InitialStrokeDrawing.record(request.entries, viewport.width, viewport.height, matrix, initialInkWorkerLimit, budget)
                 beforeInitialInkPublish?.invoke()
-                request.pictures = pictures
+                request.pictures = recording.pictures
+                request.geometry = recording.geometry
                 if (initialInkFrame === request) completed.postInvalidateOnAnimation()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { failInitialInk(request, e) }
@@ -362,7 +370,8 @@ class InkCanvasView(
             }
             if (useTileCache) {
                 tileCache.draw(canvas, visible, model.viewport.position, width, height, model.selectionOffset,
-                    model::isSelected, model.selectionScale, fingerStart != null, noteId, detachedTiles, ::drawStroke, ::drawVectors)
+                    model::isSelected, model.selectionScale, fingerStart != null, noteId, detachedTiles,
+                    initial?.takeGeometry().orEmpty(), ::drawStroke, ::drawVectors)
                 completed.removeCallbacks(refineTiles)
                 if (tileCache.needsRefinement) completed.postDelayed(refineTiles, 160)
                 if (tileCache.isReady) clearInitialInkFrame()

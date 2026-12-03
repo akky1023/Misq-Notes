@@ -1,6 +1,7 @@
 package jp.handwriting.note.editor
 
 import net.neomenia.misqnotes.drawing.InkStrokeRenderer
+import net.neomenia.misqnotes.drawing.LocalStrokeGeometry
 import net.neomenia.misqnotes.drawing.WorldPoint
 import android.graphics.*
 import android.os.SystemClock
@@ -35,6 +36,7 @@ class StrokeTileCacheTest {
         var gesture = false
         var selectionFactor = 1f
         var fallbackCalls = 0
+        var preparedGeometry = emptyMap<Stroke, LocalStrokeGeometry>()
         val overlayEntries = mutableListOf<EditorStroke>()
         private val renderer = InkStrokeRenderer.createForDisplay()
         fun render(cached: Boolean = true, afterDraw: () -> Unit = {}): Bitmap {
@@ -56,6 +58,7 @@ class StrokeTileCacheTest {
                 }
                 if(cached) cache.draw(canvas,entries,position,512,512,offset,{it===selected},selectionFactor,gesture,
                     noteId = noteId, completed = detachedTiles.also { detachedTiles = null },
+                    preparedGeometry = preparedGeometry.also { preparedGeometry = emptyMap() },
                     drawStroke = { target, stroke, isSelected ->
                         overlayEntries.add(stroke)
                         drawStroke(target, stroke, isSelected)
@@ -96,6 +99,33 @@ class StrokeTileCacheTest {
         }
         fun close() = ins.runOnMainSync { cache.close() }
     }
+    @Test fun preparedGeometryKeepsTilePixelsIdentical() {
+        val original = Scene()
+        val reused = Scene()
+        try {
+            original.position = ViewPosition(1000f / 512f, 0f, 200000f)
+            original.entries = listOf(1L to stroke(200100f), 2L to stroke(200107f, 0x88552322.toInt(), 170f))
+            reused.position = original.position
+            reused.entries = original.entries
+            val renderer = InkStrokeRenderer.createForDisplay()
+            reused.preparedGeometry = reused.entries.map { it.second.ink }.associateWith(renderer::geometry)
+            original.settle()
+            reused.settle()
+            assertTrue(reused.cache.reusedInitialGeometry > 0)
+            val expected = original.render()
+            val actual = reused.render()
+            try {
+                assertTrue("A shared outline changed settled tile pixels", expected.sameAs(actual))
+            } finally {
+                expected.recycle()
+                actual.recycle()
+            }
+        } finally {
+            original.close()
+            reused.close()
+        }
+    }
+
     @Test fun appendEraseMoveAndUndoKeepPixelsAndOnlyUpdateAffectedTiles() {
         val scene=Scene()
         try {

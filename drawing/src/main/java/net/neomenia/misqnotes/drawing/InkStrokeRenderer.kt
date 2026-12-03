@@ -62,8 +62,11 @@ object InkStrokeRenderer {
         override fun draw(canvas: Canvas, stroke: Stroke, strokeToScreenTransform: Matrix) =
             draw(canvas, stroke, strokeToScreenTransform, 0f)
 
-        override fun draw(canvas: Canvas, stroke: Stroke, strokeToScreenTransform: Matrix, textureAnimationProgress: Float) {
-            val local = geometry(stroke)
+        override fun draw(canvas: Canvas, stroke: Stroke, strokeToScreenTransform: Matrix, textureAnimationProgress: Float) =
+            drawPrepared(canvas, geometry(stroke), strokeToScreenTransform, textureAnimationProgress)
+
+        /** Draw geometry prepared at the same fidelity using this renderer's own drawing state. */
+        fun drawPrepared(canvas: Canvas, local: LocalStrokeGeometry, strokeToScreenTransform: Matrix, textureAnimationProgress: Float = 0f) {
             canvas.withSave {
                 translate(local.x, local.y)
                 // Ink's AA transform uses the linear part; Canvas carries this translation.
