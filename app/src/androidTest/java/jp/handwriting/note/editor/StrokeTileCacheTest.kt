@@ -189,6 +189,39 @@ class StrokeTileCacheTest {
         } finally { scene.close() }
     }
 
+    @Test fun reopenedCacheRequiresTheSameRevisionViewportAndStrokeIdentities() {
+        val original = Scene()
+        val reopened = Scene()
+        try {
+            original.settle()
+            lateinit var closed: StrokeTileCache.ClosedTiles
+            ins.runOnMainSync {
+                closed = checkNotNull(original.cache.captureForReopen(original.noteId, "revision", original.position, 512, 512, original.entries))
+            }
+            reopened.entries = original.entries.map { (id, old) ->
+                id to EditorStroke(Stroke(old.ink.brush, old.ink.inputs), old.storageId)
+            }
+            ins.runOnMainSync {
+                assertFalse(reopened.cache.restoreAfterReopen(closed, reopened.noteId, "other revision", reopened.position, 512, 512, reopened.entries))
+                assertFalse(reopened.cache.restoreAfterReopen(closed, "other note", "revision", reopened.position, 512, 512, reopened.entries))
+                assertFalse(reopened.cache.restoreAfterReopen(closed, reopened.noteId, "revision", reopened.position.copy(top = 1f), 512, 512, reopened.entries))
+                assertFalse(reopened.cache.restoreAfterReopen(closed, reopened.noteId, "revision", reopened.position, 512, 511, reopened.entries))
+                val edited = listOf(1L to stroke(125f), reopened.entries.last())
+                assertFalse(reopened.cache.restoreAfterReopen(closed, reopened.noteId, "revision", reopened.position, 512, 512, edited))
+                assertTrue(reopened.cache.restoreAfterReopen(closed, reopened.noteId, "revision", reopened.position, 512, 512, reopened.entries))
+            }
+            val before = original.render()
+            val after = reopened.render()
+            try { assertTrue(before.sameAs(after)) }
+            finally { before.recycle(); after.recycle() }
+            assertEquals(0, reopened.cache.rasterizedTiles)
+            assertEquals(0, reopened.cache.fallbackTiles)
+            reopened.entries = reopened.entries.dropLast(1)
+            reopened.settle()
+            reopened.compare()
+        } finally { original.close(); reopened.close() }
+    }
+
     @Test fun detachDropsPendingWorkAndRevalidatesEditedTiles() {
         val scene = Scene()
         try {

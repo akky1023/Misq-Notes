@@ -202,6 +202,28 @@ class InitialStrokeDrawingTest {
         }
     }
 
+    @Test fun reopenDenseNoteFirstFrame() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("measureDenseRepeatOpen") == "true")
+        val trials = (args.getString("trials") ?: "3").toInt().also { require(it in 1..10) }
+        val expectRepeatPreparation = args.getString("expectRepeatPreparation")?.toBooleanStrict()
+        withDenseNote { directory, id ->
+            repeat(trials) { trial ->
+                val sharedStore = ViewModelStore()
+                try {
+                    val initial = runInitialOpen(directory, id, prepare = true, measureTiles = true,
+                        sharedStore = sharedStore, closeAfterFrame = true)
+                    val reopened = runInitialOpen(directory, id, prepare = true, measureTiles = true,
+                        sharedStore = sharedStore, expectedPreparation = expectRepeatPreparation)
+                    ins.sendStatus(0, Bundle().apply { putString("stream", "\nPERF dense-repeat-open trial=$trial " +
+                        "initialReadyUs=${initial.ready / 1000} initialFrameUs=${initial.firstFrame / 1000} " +
+                        "repeatReadyUs=${reopened.ready / 1000} repeatFrameUs=${reopened.firstFrame / 1000} " +
+                        "repeatTileFrameUs=${reopened.tileFrame / 1000} repeatPrepared=${reopened.prepared}\n") })
+                } finally { ins.runOnMainSync { sharedStore.clear() } }
+            }
+        }
+    }
+
     private data class OpenResult(
         val ready: Long,
         val firstFrame: Long,
@@ -209,6 +231,7 @@ class InitialStrokeDrawingTest {
         val max: Long,
         val tileFrame: Long,
         val reusedGeometry: Int,
+        val prepared: Boolean,
     )
 
     private fun runInitialOpen(
@@ -219,8 +242,11 @@ class InitialStrokeDrawingTest {
         beforePublish: (suspend () -> Unit)? = null,
         onPreparation: ((EditorViewModel, InkCanvasView, Boolean) -> Unit)? = null,
         afterFirstFrame: ((EditorViewModel, InkCanvasView) -> Unit)? = null,
+        sharedStore: ViewModelStore? = null,
+        closeAfterFrame: Boolean = false,
+        expectedPreparation: Boolean? = prepare,
     ): OpenResult {
-        val store = ViewModelStore()
+        val store = sharedStore ?: ViewModelStore()
         try {
             val model = runBlocking {
                 val model = withContext(Dispatchers.Main) {
@@ -239,6 +265,22 @@ class InitialStrokeDrawingTest {
             var pendingObserved = false
             ActivityScenario.launch(PerformanceActivity::class.java).use { scenario ->
                 lateinit var view: InkCanvasView
+                if (sharedStore != null) {
+                    val measured = CountDownLatch(1)
+                    scenario.onActivity { activity ->
+                        activity.setShowWhenLocked(true); activity.setTurnScreenOn(true)
+                        val placeholder = FrameLayout(activity)
+                        placeholder.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+                            val width = right - left; val height = bottom - top
+                            if (width > 0 && height > 0) {
+                                model.viewport.size(width.toFloat(), height.toFloat())
+                                measured.countDown()
+                            }
+                        }
+                        activity.setContentView(placeholder)
+                    }
+                    assertTrue("Could not measure activity content", measured.await(10, TimeUnit.SECONDS))
+                }
                 scenario.onActivity { activity ->
                     activity.setShowWhenLocked(true); activity.setTurnScreenOn(true)
                     activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -292,13 +334,17 @@ class InitialStrokeDrawingTest {
                 assertTrue("Complete first frame was never submitted", firstFrame.await(30, TimeUnit.SECONDS))
                 assertTrue("Complete tile frame was never submitted", tilesReady.await(30, TimeUnit.SECONDS))
                 scenario.onActivity {
-                    assertEquals(prepare, pendingObserved)
+                    expectedPreparation?.let { assertEquals(it, pendingObserved) }
                     afterFirstFrame?.invoke(model, view)
+                    if (closeAfterFrame) model.closeNote()
+                }
+                if (closeAfterFrame) runBlocking {
+                    withTimeout(15000) { model.workspace.first { it.current == null && !it.working } }
                 }
             }
             val samples = heartbeat.sorted()
-            return OpenResult(ready, latency, samples[(samples.lastIndex * .95).toInt()], samples.last(), tileLatency, reusedGeometry)
-        } finally { ins.runOnMainSync { store.clear() } }
+            return OpenResult(ready, latency, samples[(samples.lastIndex * .95).toInt()], samples.last(), tileLatency, reusedGeometry, pendingObserved)
+        } finally { if (sharedStore == null) ins.runOnMainSync { store.clear() } }
     }
 
     private fun withDenseNote(action: (File, String) -> Unit) {

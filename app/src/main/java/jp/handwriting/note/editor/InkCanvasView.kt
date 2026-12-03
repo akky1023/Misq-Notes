@@ -329,11 +329,14 @@ class InkCanvasView(
             canvas.restore()
             val compact = !useTileCache && pointerId == null && fingerStart == null && !model.ui.value.busy && SystemClock.uptimeMillis() - lastCanvasChange >= 500
             val visible = model.visibleStrokeEntries()
-            val detachedTiles = if (useTileCache && model.onCanvasChange === changeListener) {
+            val cacheOwner = useTileCache && model.onCanvasChange === changeListener
+            val detachedTiles = if (cacheOwner) {
                 model.detachedStrokeTiles.also { model.detachedStrokeTiles = null }
             } else null
             val noteId = model.workspace.value.current?.id
-            val initial = prepareInitialFrame(noteId, visible, useTileCache && canvas.isHardwareAccelerated && detachedTiles == null)
+            val restored = noteId != null && cacheOwner && model.selectionBounds == null && tileCache.restoreAfterReopen(
+                model.takeClosedStrokeTiles(), noteId, model.openStrokeRevision, model.viewport.position, width, height, visible)
+            val initial = prepareInitialFrame(noteId, visible, useTileCache && canvas.isHardwareAccelerated && detachedTiles == null && !restored)
             fun drawStroke(target: Canvas, entry: EditorStroke, selected: Boolean) {
                 target.save()
                 target.concat(strokeToView)
@@ -612,10 +615,10 @@ class InkCanvasView(
                 thickness / 2f, thickness / 2f, scrollIndicatorPaint)
         }
     }
-    private data class CompletedState(val revision: Long, val position: ViewPosition,
+    private data class CompletedState(val revision: Long, val position: ViewPosition, val width: Int, val height: Int,
         val paper: jp.handwriting.note.storage.NotePaper?, val selectionOffset: WorldPoint, val cacheMode: StrokeCacheMode)
     private var completedState: CompletedState? = null
-    private fun currentCompletedState() = CompletedState(model.canvasRevision, model.viewport.position,
+    private fun currentCompletedState() = CompletedState(model.canvasRevision, model.viewport.position, width, height,
         model.workspace.value.current?.paper, model.selectionOffset, model.library.value.value.strokeCache)
     private val changeListener: () -> Unit = {
         updateTransforms()
@@ -650,6 +653,11 @@ class InkCanvasView(
         prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         retentionState = null
         model.onCanvasChange = changeListener
+        model.captureClosedStrokeTiles = { noteId, revision ->
+            if (useTileCache && isAttachedToWindow && completedState == currentCompletedState() && model.selectionBounds == null) {
+                tileCache.captureForReopen(noteId, revision, model.viewport.position, width, height, model.visibleStrokeEntries())
+            } else null
+        }
         completed.invalidate()
     }
     override fun onDetachedFromWindow() {
@@ -679,7 +687,10 @@ class InkCanvasView(
         retentionState = null; retainedStrokes = emptySet()
         strokeCache.clear()
         renderer.clear()
-        if (model.onCanvasChange === changeListener) model.onCanvasChange = null
+        if (model.onCanvasChange === changeListener) {
+            model.onCanvasChange = null
+            model.captureClosedStrokeTiles = null
+        }
         super.onDetachedFromWindow()
     }
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {

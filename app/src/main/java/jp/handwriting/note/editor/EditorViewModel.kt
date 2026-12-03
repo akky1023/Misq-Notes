@@ -19,6 +19,8 @@ import jp.handwriting.note.storage.*
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
@@ -206,6 +208,31 @@ class EditorViewModel : ViewModel() {
     private var lastGeneration: Long? = null
     var onCanvasChange: (() -> Unit)? = null
     internal var detachedStrokeTiles: StrokeTileCache.CompletedTiles? = null
+    internal var captureClosedStrokeTiles: ((String, String) -> StrokeTileCache.ClosedTiles?)? = null
+    internal var openStrokeRevision: String? = null
+        private set
+    private var openEditsRevision = -1L
+    private var closedStrokeTiles: StrokeTileCache.ClosedTiles? = null
+    private var closedStrokeTilesExpiry: Job? = null
+
+    internal fun takeClosedStrokeTiles(): StrokeTileCache.ClosedTiles? {
+        closedStrokeTilesExpiry?.cancel()
+        closedStrokeTilesExpiry = null
+        return closedStrokeTiles.also { closedStrokeTiles = null }
+    }
+
+    private fun cacheClosedStrokeTiles() {
+        takeClosedStrokeTiles()
+        val id = mutableWorkspace.value.current?.id ?: return
+        val revision = openStrokeRevision ?: return
+        if (edits.revision != openEditsRevision || mutableWorkspace.value.recovered) return
+        closedStrokeTiles = captureClosedStrokeTiles?.invoke(id, revision) ?: return
+        closedStrokeTilesExpiry = viewModelScope.launch {
+            delay(15_000)
+            closedStrokeTiles = null
+            closedStrokeTilesExpiry = null
+        }
+    }
     // Listing notes does not require loading the native Ink brushes.
     private var pressureBrush: Brush? = null
     private var fixedWidthBrush: Brush? = null
@@ -548,12 +575,14 @@ class EditorViewModel : ViewModel() {
         }
     }
     override fun onCleared() {
+        takeClosedStrokeTiles()
         mergeJob?.cancel(); mutableMergeReview.value.session?.close()
         super.onCleared()
     }
     internal fun changeStorage(uri: android.net.Uri?) {
         if (mutableWorkspace.value.working || mutableWorkspace.value.current != null) return
         val storage = notebookStorage ?: return
+        takeClosedStrokeTiles()
         beginWork(R.string.saving)
         viewModelScope.launch {
             try {
@@ -664,6 +693,8 @@ class EditorViewModel : ViewModel() {
         mutableUi.value = EditorUi(color = penColor, size = penSize)
         refreshBrushes()
         edits.restore(note.entries, note.manifest.nextId)
+        openStrokeRevision = note.immutableRevisionId
+        openEditsRevision = edits.revision
         lastRevision = edits.revision
         mutableWorkspace.value = mutableWorkspace.value.copy(current = note.manifest.info, working = false, error = null, recovered = note.recovered)
         lastStamp = if (note.recovered) null else SaveStamp(note.manifest.info.id, edits.revision, mutableUi.value.color, mutableUi.value.size, note.manifest.info.paper)
@@ -698,6 +729,8 @@ class EditorViewModel : ViewModel() {
                 withContext(Dispatchers.IO) {
                     notebookStorage?.keepOpen(null)
                 }
+                cacheClosedStrokeTiles()
+                openStrokeRevision = null
                 restoring = true
                 mutableWorkspace.value = mutableWorkspace.value.copy(current = null, recovered = false)
                 regionJob?.cancel()
@@ -712,6 +745,7 @@ class EditorViewModel : ViewModel() {
     fun deleteNote(id: String) = listAction { repository!!.delete(id) }
     private fun listAction(action: () -> Unit) {
         if (mutableWorkspace.value.working || mutableWorkspace.value.current != null) return
+        takeClosedStrokeTiles()
         beginWork(R.string.saving)
         viewModelScope.launch {
             try {
