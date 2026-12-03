@@ -208,6 +208,28 @@ class Format3IntegrationTest {
         }
     }
 
+    @Test fun switchingNotesRetainsOnlyTheMostRecentDecodedViewports() = runBlocking {
+        fixture { _, storage, manifest, _ ->
+            val files = storage.noteFiles()
+            val repository = NoteRepository(files)
+            val original = repository.loadVisible(manifest.info.id, 1f).entries.single()
+            val otherIds = List(4) { index ->
+                val other = files.create("Other note $index")
+                val entry = stroke(1, 100f)
+                val ref = StrokeRef(entry.id, entry.value.storageId)
+                repository.save(NoteSnapshot(other.copy(strokes = listOf(ref), nextId = 2L), listOf(entry)))
+                other.info.id
+            }
+            val oldest = repository.loadVisible(otherIds.first(), 1f).entries.single()
+            assertSame(original.value, repository.loadVisible(manifest.info.id, 1f).entries.single().value)
+            otherIds.drop(1).forEach { repository.loadVisible(it, 1f) }
+            assertTrue(repository.retainsDecodedStrokes(manifest.info.id, setOf(original.value.ink)))
+            assertFalse(repository.retainsDecodedStrokes(otherIds.first(), setOf(oldest.value.ink)))
+            assertSame(original.value, repository.loadVisible(manifest.info.id, 1f).entries.single().value)
+            assertNotSame(oldest.value, repository.loadVisible(otherIds.first(), 1f).entries.single().value)
+        }
+    }
+
     @Test fun partialNoteSupportsContinuousSwipePinchAndLoadsFinalViewport() = runBlocking {
         fixture { folder, storage, manifest, _ ->
             val models = ViewModelStore()

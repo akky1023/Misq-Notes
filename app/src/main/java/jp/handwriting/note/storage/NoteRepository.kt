@@ -58,11 +58,11 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     private var spatialSource: SpatialNoteSource? = null
     private val opening = Mutex()
     private data class DecodedViewport(
-        val noteId: String,
         val entries: List<OrderedEdits.Entry<EditorStroke>>,
-        val bodyHashes: List<String>,
+        val pointCount: Long,
     )
-    private var lastDecodedViewport: DecodedViewport? = null
+    // Oldest to newest, with one shared budget across notes.
+    private val decodedViewports = LinkedHashMap<String, DecodedViewport>()
     fun list(): List<NoteSummary> = listWithDeleted().notes
     @Synchronized internal fun listWithDeleted() = files.format3.listing()
     fun create(title: String, paper: NotePaper = NotePaper()): NoteManifest {
@@ -165,25 +165,21 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     }
 
     internal suspend fun loadVisible(id: String, aspect: Float, position: ViewPosition? = null): LoadedNote = opening.withLock {
+        val previous = decodedViewports.remove(id)
         val source = synchronized(this) {
             spatialSource = null
             files.spatial(id)
-        } ?: run {
-            lastDecodedViewport = null
-            return@withLock load(id)
-        }
+        } ?: return@withLock load(id)
         val manifest = source.manifest
         val viewport = position ?: manifest.info.position
         val top = viewport.top
         val bottom = top + Viewport.WIDTH * aspect / viewport.zoom
-        val previous = lastDecodedViewport?.takeIf { it.noteId == id }
-        lastDecodedViewport = null
         val context = currentCoroutineContext()
         // Even a cache hit must verify the current on-disk pack and each requested body.
         val records = source.records(top, bottom, emptySet()) { context.ensureActive() }
         val entries = if (previous == null) decodeVisible(records) else reuseDecodedViewport(records, previous)
         context.ensureActive()
-        if (canRetainViewport(entries)) lastDecodedViewport = DecodedViewport(id, entries, records.map { it.bodyHash })
+        retainDecodedViewport(id, entries)
         synchronized(this) { spatialSource = source }
         LoadedNote(manifest, entries, source.recovered, partial = entries.size < manifest.strokes.size,
             contentBottom = source.bottom, immutableRevisionId = source.revisionId)
@@ -198,7 +194,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         val matching = records.map { (ref, _, bodyHash) ->
             while (before < previous.entries.size && previous.entries[before].id < ref.id) before++
             previous.entries.getOrNull(before)?.takeIf {
-                it.id == ref.id && it.value.storageId == ref.storageId && previous.bodyHashes[before] == bodyHash
+                it.id == ref.id && it.value.storageId == ref.storageId && it.value.verifiedBodyHash == bodyHash
             }
         }
         val missing = records.filterIndexed { index, _ -> matching[index] == null }
@@ -206,19 +202,29 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         return matching.map { it ?: decoded.next() }
     }
 
-    private fun canRetainViewport(entries: List<OrderedEdits.Entry<EditorStroke>>): Boolean {
-        if (entries.size !in 1..MAX_CACHED_STROKES) return false
+    private fun retainDecodedViewport(id: String, entries: List<OrderedEdits.Entry<EditorStroke>>) {
+        if (entries.size !in 1..MAX_CACHED_STROKES) return
         var points = 0L
         for (entry in entries) {
-            val ink = entry.value.inkOrNull ?: return false
+            val ink = entry.value.inkOrNull ?: return
             points += ink.inputs.size
-            if (points > MAX_CACHED_POINTS) return false
+            if (points > MAX_CACHED_POINTS) return
         }
-        return true
+        decodedViewports[id] = DecodedViewport(entries, points)
+        var cachedPoints = decodedViewports.values.sumOf { it.pointCount }
+        var cachedStrokes = decodedViewports.values.sumOf { it.entries.size }
+        val oldest = decodedViewports.values.iterator()
+        while (decodedViewports.size > MAX_CACHED_VIEWPORTS ||
+            cachedPoints > MAX_CACHED_POINTS || cachedStrokes > MAX_CACHED_STROKES) {
+            val evicted = oldest.next()
+            cachedPoints -= evicted.pointCount
+            cachedStrokes -= evicted.entries.size
+            oldest.remove()
+        }
     }
 
     internal suspend fun retainsDecodedStrokes(noteId: String, strokes: Set<Stroke>): Boolean = opening.withLock {
-        val viewport = lastDecodedViewport?.takeIf { it.noteId == noteId } ?: return@withLock false
+        val viewport = decodedViewports[noteId] ?: return@withLock false
         val retained = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Stroke, Boolean>())
         viewport.entries.forEach { entry -> entry.value.inkOrNull?.let(retained::add) }
         retained.containsAll(strokes)
@@ -374,6 +380,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     companion object {
         private const val VISIBLE_DECODE_WORKERS = 4
         private const val DENSE_INK_BYTES = 2048
+        private const val MAX_CACHED_VIEWPORTS = 4
         private const val MAX_CACHED_STROKES = 4096
         private const val MAX_CACHED_POINTS = 256_000L
         private const val INK_HEADER = 0x484E5331

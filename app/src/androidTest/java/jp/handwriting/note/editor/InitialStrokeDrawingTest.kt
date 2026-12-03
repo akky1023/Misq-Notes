@@ -366,6 +366,45 @@ class InitialStrokeDrawingTest {
         }
     }
 
+    @Test fun reopenDenseNoteAfterVisitingAnotherNote() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("measureNoteSwitch") == "true")
+        val trials = (args.getString("trials") ?: "3").toInt().also { require(it in 1..10) }
+        val expectReuse = args.getString("expectDecodedReuse")?.toBooleanStrict() ?: true
+        withDenseNote { directory, id ->
+            val files = NoteFiles.open(directory.resolve("notes"))
+            val other = files.create("One visible stroke")
+            val ink = EditorStroke(stroke(100f, 100f, 128, 0xff202b33.toInt()))
+            val ref = StrokeRef(1L, ink.storageId)
+            NoteRepository(files).save(NoteSnapshot(other.copy(strokes = listOf(ref), nextId = 2L),
+                listOf(OrderedEdits.Entry(ref.id, ink))))
+            repeat(trials) { trial ->
+                val cache = directory.resolve("switch-tiles-$trial").also { check(it.mkdir()) }
+                val store = ViewModelStore()
+                try {
+                    var original = emptyList<OrderedEdits.Entry<EditorStroke>>()
+                    runInitialOpen(directory, id, prepare = true, measureTiles = true, sharedStore = store,
+                        closeAfterFrame = true, diskDirectory = cache, expectedPreparation = null,
+                        afterFirstFrame = { model, _ -> original = model.edits.snapshot() })
+                    runInitialOpen(directory, other.info.id, prepare = true, sharedStore = store,
+                        closeAfterFrame = true, expectedPreparation = false)
+                    var reused = 0
+                    val reopened = runInitialOpen(directory, id, prepare = true, measureTiles = true, sharedStore = store,
+                        diskDirectory = cache, expectedPreparation = null, afterFirstFrame = { model, _ ->
+                            val entries = model.edits.snapshot()
+                            assertEquals(original.map { it.id }, entries.map { it.id })
+                            reused = original.zip(entries).count { (before, after) -> before.value === after.value }
+                        })
+                    assertEquals(if (expectReuse) original.size else 0, reused)
+                    assertTrue(reopened.diskTileHit)
+                    ins.sendStatus(0, Bundle().apply { putString("stream", "\nPERF dense-note-switch trial=$trial " +
+                        "readyUs=${reopened.ready / 1000} firstFrameUs=${reopened.firstFrame / 1000} " +
+                        "reusedStrokes=$reused\n") })
+                } finally { ins.runOnMainSync { store.clear() } }
+            }
+        }
+    }
+
     private data class OpenResult(
         val ready: Long,
         val firstInk: Long,
