@@ -405,8 +405,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
             val color = input.readInt(); val size = input.readFloat(); val epsilon = input.readFloat()
             require(size.isFinite() && size in 0.1f..100f && epsilon.isFinite() && epsilon > 0 && epsilon <= size)
             val count = input.readInt(); require(count > 0 && count == input.available())
-            val payload = ByteArray(count); input.readFully(payload)
-            val inputs = StrokeInputBatch.decode(ByteArrayInputStream(payload))
+            val inputs = StrokeInputBatch.decode(input)
             return EditorStroke(Stroke(Brush.createWithColorIntArgb(family, color, size, epsilon), inputs), storageId)
         }
     }
