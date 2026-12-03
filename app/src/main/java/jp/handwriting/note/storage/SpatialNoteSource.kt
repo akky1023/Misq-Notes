@@ -12,6 +12,6 @@ internal class SpatialNoteSource(private val store: ImmutableNoteStore, private 
     fun allRecords(checkpoint: () -> Unit) = store.read(root, manifest.strokes.sortedBy { it.id }, checkpoint)
     fun <T> load(top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit = {}, decode: (StrokeRef, ByteArray) -> T): List<T> =
         records(top, bottom, loaded, checkpoint).map { decode(it.first, it.second) }
-    fun <T> next(top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit, decode: (StrokeRef, ByteArray) -> T): List<T> =
-        store.visible(root, top, bottom, loaded, checkpoint, onePage = true).map { decode(it.first, it.second) }
+    fun nextRecords(top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit = {}) =
+        store.visible(root, top, bottom, loaded, checkpoint, onePage = true)
 }

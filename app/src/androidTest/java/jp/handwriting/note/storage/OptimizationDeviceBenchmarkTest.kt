@@ -136,6 +136,46 @@ class OptimizationDeviceBenchmarkTest {
         }
     }
 
+    @Test fun decodeDenseRegionAheadOfViewport() = runBlocking(Dispatchers.IO) {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("measureNextRegionDecode") == "true")
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        val directory = kotlin.io.path.createTempDirectory(context.cacheDir.toPath(), "next-region-decode-").toFile()
+        try {
+            val files = NoteFiles.open(File(directory, "notes"))
+            val note = saveDenseNote(files, "Dense region ahead")
+            val repository = NoteRepository(files)
+            assertTrue(repository.loadVisible(note.info.id, 1f, ViewPosition(top = 1000f)).entries.isEmpty())
+            val source = checkNotNull(files.spatial(note.info.id))
+            val top = 0f
+            val bottom = 1000f
+            val previous = setOf(1L)
+            repeat(5) { trial ->
+                for (parallel in listOf(trial % 2 != 0, trial % 2 == 0)) {
+                    val start = System.nanoTime()
+                    val entries = if (parallel) {
+                        repository.loadNextRegion(note.info.id, top, bottom, previous) {}
+                    } else {
+                        source.nextRecords(top, bottom, previous).map { (ref, bytes) ->
+                            OrderedEdits.Entry(ref.id, NoteRepository.decodeStroke(ref.storageId, bytes))
+                        }
+                    }
+                    val bounds = entries.map { checkNotNull(it.value.bounds) }
+                    val elapsed = (System.nanoTime() - start) / 1_000_000.0
+                    assertEquals(note.strokes.drop(1), entries.map { StrokeRef(it.id, it.value.storageId) })
+                    assertEquals(entries.size, bounds.size)
+                    instrumentation.sendStatus(0, Bundle().apply {
+                        putString("stream", "\nNEXT_REGION trial=$trial parallel=$parallel elapsedMs=$elapsed\n")
+                    })
+                }
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     private fun saveDenseNote(files: NoteFiles, title: String): NoteManifest {
         val base = files.create(title)
         val brush = Brush.createWithColorIntArgb(StockBrushes.marker(), 0x99202b33.toInt(), 3f, .01f)

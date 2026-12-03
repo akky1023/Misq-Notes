@@ -202,7 +202,10 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         return source?.pending(top, bottom, loaded) == true
     }
 
-    private suspend fun decodeVisible(records: List<Pair<StrokeRef, ByteArray>>): List<OrderedEdits.Entry<EditorStroke>> = coroutineScope {
+    private suspend fun decodeVisible(
+        records: List<Pair<StrokeRef, ByteArray>>,
+        checkpoint: () -> Unit = {},
+    ): List<OrderedEdits.Entry<EditorStroke>> = coroutineScope {
         if (records.isEmpty()) return@coroutineScope emptyList()
         // Each worker owns its decoded strokes until the ordered results reach the editor.
         val balancedBatchSize = (records.size - 1) / VISIBLE_DECODE_WORKERS + 1
@@ -215,20 +218,21 @@ class NoteRepository internal constructor(private val files: NoteFiles,
             async(visibleDecodeDispatcher) {
                 batch.map { (ref, bytes) ->
                     ensureActive()
+                    checkpoint()
                     val stroke = decodeStroke(ref.storageId, bytes)
                     // The main thread needs the bounds to insert each stroke in the spatial index.
                     stroke.bounds
                     OrderedEdits.Entry(ref.id, stroke)
                 }
             }
-        }.awaitAll().flatten()
+        }.awaitAll().flatten().also { checkpoint() }
     }
-    internal fun loadNextRegion(id: String, top: Float, bottom: Float, loaded: Set<Long>,
+    internal suspend fun loadNextRegion(id: String, top: Float, bottom: Float, loaded: Set<Long>,
         checkpoint: () -> Unit): List<OrderedEdits.Entry<EditorStroke>> {
         val source = synchronized(this) { checkNotNull(spatialSource?.takeIf { it.manifest.info.id == id }) }
-        val records = source.next(top, bottom, loaded, checkpoint) { ref, bytes -> ref to bytes }
+        val records = source.nextRecords(top, bottom, loaded, checkpoint)
         // Native outline generation must not hold the repository lock while the user saves/navigates.
-        return records.map { (ref, bytes) -> checkpoint(); OrderedEdits.Entry(ref.id, decodeStroke(ref.storageId, bytes)) }.sortedBy { it.id }
+        return decodeVisible(records, checkpoint)
     }
 
     internal suspend fun loadForExport(id: String): LoadedNote {
