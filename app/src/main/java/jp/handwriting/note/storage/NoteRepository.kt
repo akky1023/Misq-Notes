@@ -23,6 +23,7 @@ import jp.handwriting.note.editor.ViewPosition
 import jp.handwriting.note.editor.Viewport
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.*
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -211,25 +212,46 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         checkpoint: () -> Unit = {},
     ): List<OrderedEdits.Entry<EditorStroke>> = coroutineScope {
         if (records.isEmpty()) return@coroutineScope emptyList()
-        // Each worker owns its decoded strokes until the ordered results reach the editor.
+        suspend fun decode(record: Pair<StrokeRef, ByteArray>): OrderedEdits.Entry<EditorStroke> {
+            currentCoroutineContext().ensureActive()
+            checkpoint()
+            val (ref, bytes) = record
+            val stroke = decodeStroke(ref.storageId, bytes)
+            // The main thread needs the bounds to insert each stroke in the spatial index.
+            stroke.bounds
+            return OrderedEdits.Entry(ref.id, stroke)
+        }
         val balancedBatchSize = (records.size - 1) / VISIBLE_DECODE_WORKERS + 1
-        // A small count of long strokes can dominate native mesh creation. The encoded ink
-        // body size is available before decode. Keep small ink and embedded images batched.
         val dense = records.any { (_, bytes) -> bytes.size >= DENSE_INK_BYTES &&
             java.nio.ByteBuffer.wrap(bytes).int == INK_HEADER }
-        val batchSize = if (dense) balancedBatchSize else maxOf(32, balancedBatchSize)
-        records.chunked(batchSize).map { batch ->
-            async(visibleDecodeDispatcher) {
-                batch.map { (ref, bytes) ->
-                    ensureActive()
-                    checkpoint()
-                    val stroke = decodeStroke(ref.storageId, bytes)
-                    // The main thread needs the bounds to insert each stroke in the spatial index.
-                    stroke.bounds
-                    OrderedEdits.Entry(ref.id, stroke)
+        val batches = records.chunked(if (dense) balancedBatchSize else maxOf(32, balancedBatchSize))
+        val batchWeights = if (dense) batches.map { batch -> batch.sumOf { it.second.size.toLong() } } else emptyList()
+        // Fixed batches avoid per-stroke scheduling when their estimated costs are comparable.
+        val redistribute = batchWeights.isNotEmpty() && batchWeights.max() * batchWeights.size * 2 > batchWeights.sum() * 3
+        val entries = if (redistribute) {
+            // Long strokes often have consecutive IDs. Start larger bodies first and let each
+            // worker take another record as it finishes, then return entries in their saved order.
+            val work = records.indices.sortedByDescending { records[it].second.size }
+            val next = AtomicInteger()
+            val decoded = arrayOfNulls<OrderedEdits.Entry<EditorStroke>>(records.size)
+            List(minOf(VISIBLE_DECODE_WORKERS, records.size)) {
+                async(visibleDecodeDispatcher) {
+                    while (true) {
+                        val task = next.getAndIncrement()
+                        if (task >= work.size) break
+                        val index = work[task]
+                        decoded[index] = decode(records[index])
+                    }
                 }
-            }
-        }.awaitAll().flatten().also { checkpoint() }
+            }.awaitAll()
+            decoded.map { checkNotNull(it) }
+        } else {
+            batches.map { batch ->
+                async(visibleDecodeDispatcher) { batch.map { decode(it) } }
+            }.awaitAll().flatten()
+        }
+        checkpoint()
+        entries
     }
     internal suspend fun loadNextRegion(id: String, top: Float, bottom: Float, loaded: Set<Long>,
         checkpoint: () -> Unit): List<OrderedEdits.Entry<EditorStroke>> {

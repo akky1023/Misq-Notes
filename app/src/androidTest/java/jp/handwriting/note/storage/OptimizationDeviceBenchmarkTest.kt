@@ -213,16 +213,48 @@ class OptimizationDeviceBenchmarkTest {
         }
     }
 
-    private fun saveDenseNote(files: NoteFiles, title: String): NoteManifest {
+    @Test fun initialViewportWithUnevenStrokes() = runBlocking(Dispatchers.IO) {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("measureUnevenViewport") == "true")
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        val directory = kotlin.io.path.createTempDirectory(context.cacheDir.toPath(), "uneven-viewport-").toFile()
+        try {
+            val files = NoteFiles.open(File(directory, "notes"))
+            val uniformCounts = List(24) { 8000 }
+            val unevenCounts = List(72) { if (it < 18) 8000 else 24 }
+            val uniform = saveDenseNote(files, "Uniform strokes", uniformCounts)
+            val uneven = saveDenseNote(files, "Uneven strokes", unevenCounts)
+            repeat(5) { trial ->
+                for (mixedLengths in listOf(trial % 2 != 0, trial % 2 == 0)) {
+                    val (note, counts) = if (mixedLengths) uneven to unevenCounts else uniform to uniformCounts
+                    val repository = NoteRepository(files)
+                    val start = System.nanoTime()
+                    val loaded = repository.loadVisible(note.info.id, 1f)
+                    val elapsed = (System.nanoTime() - start) / 1_000_000.0
+                    assertFalse(loaded.partial)
+                    assertEquals(note.strokes, loaded.entries.map { StrokeRef(it.id, it.value.storageId) })
+                    assertEquals(counts, loaded.entries.map { it.value.ink.inputs.size })
+                    instrumentation.sendStatus(0, Bundle().apply {
+                        putString("stream", "\nUNEVEN_VIEW trial=$trial mixedLengths=$mixedLengths elapsedMs=$elapsed\n")
+                    })
+                }
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    private fun saveDenseNote(files: NoteFiles, title: String, pointCounts: List<Int> = List(24) { 8000 }): NoteManifest {
         val base = files.create(title)
         val brush = Brush.createWithColorIntArgb(StockBrushes.marker(), 0x99202b33.toInt(), 3f, .01f)
-        val entries = List(24) { index ->
+        val entries = pointCounts.mapIndexed { index, count ->
             val x = 40f + index % 12 * 70
             val y = 40f + index / 12 * 40
             val inputs = MutableStrokeInputBatch()
-            repeat(8_000) { point ->
-                inputs.add(InputToolType.STYLUS, x + point * 50f / 8_000,
-                    y + kotlin.math.sin(point * .2f) * 12f, point * 8L, pressure = .3f + .4f * point / 8_000)
+            repeat(count) { point ->
+                inputs.add(InputToolType.STYLUS, x + point * 50f / count,
+                    y + kotlin.math.sin(point * .2f) * 12f, point * 8L, pressure = .3f + .4f * point / count)
             }
             OrderedEdits.Entry(index + 1L, EditorStroke(Stroke(brush, inputs)))
         }

@@ -196,13 +196,15 @@ class InitialStrokeDrawingTest {
         val compareWorkerCounts = args.getString("comparePictureWorkers") == "true"
         val compareTileGeometry = args.getString("compareTileGeometry") == "true"
         val compareInitialPrefix = args.getString("compareInitialPrefix") == "true"
+        val uneven = args.getString("unevenInitialFrame") == "true"
         val modes = when {
             compareInitialPrefix -> listOf("all-at-once" to null, "ordered-prefix" to null)
             compareTileGeometry -> listOf("tiles-rebuild" to 4, "tiles-reuse" to 4)
             compareWorkerCounts -> listOf("prepared-picture-2" to 2, "prepared-picture-4" to 4)
+            uneven -> listOf("prepared-picture" to null)
             else -> listOf("synchronous-vectors" to null, "prepared-picture" to null)
         }
-        withDenseNote { directory, id ->
+        withDenseNote(uneven = uneven) { directory, id ->
             repeat(trials) { trial ->
                 val order = if (trial % 2 == 0) modes else modes.asReversed()
                 for ((tag, workers) in order) {
@@ -398,7 +400,7 @@ class InitialStrokeDrawingTest {
         } finally { if (sharedStore == null) ins.runOnMainSync { store.clear() } }
     }
 
-    private fun withDenseNote(action: (File, String) -> Unit) {
+    private fun withDenseNote(uneven: Boolean = false, action: (File, String) -> Unit) {
         val context = ins.targetContext
         check(context.packageName == "net.neomenia.misqnotes.probe")
         AppMessages.configure(context)
@@ -406,10 +408,11 @@ class InitialStrokeDrawingTest {
         try {
             val files = NoteFiles.open(File(directory, "notes"))
             val manifest = files.create("Dense first frame")
-            val entries = List(24) { index ->
+            val entries = List(if (uneven) 72 else 24) { index ->
                 val x = 40f + index % 12 * 70
                 val y = 40f + index / 12 * 40
-                OrderedEdits.Entry(index + 1L, EditorStroke(stroke(x, y, 8000, 0x99202b33.toInt())))
+                val count = if (uneven && index >= 18) 24 else 8000
+                OrderedEdits.Entry(index + 1L, EditorStroke(stroke(x, y, count, 0x99202b33.toInt())))
             }
             val refs = entries.map { StrokeRef(it.id, it.value.storageId) }
             NoteRepository(files).save(NoteSnapshot(manifest.copy(strokes = refs, nextId = entries.size + 1L), entries))
