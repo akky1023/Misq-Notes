@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Picture
 import androidx.ink.strokes.Stroke
+import java.util.Collections
 import java.util.IdentityHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -43,6 +44,7 @@ internal object InitialStrokeDrawing {
         transform: Matrix,
         workerLimit: Int? = null,
         maxGeometryBytes: Long = geometryBudget,
+        previousGeometry: Map<Stroke, LocalStrokeGeometry> = emptyMap(),
         onPrefix: ((Picture) -> Unit)? = null,
     ): Recording = coroutineScope {
         require(workerLimit == null || workerLimit == DEFAULT_WORKERS || workerLimit == MAX_WORKERS)
@@ -67,7 +69,7 @@ internal object InitialStrokeDrawing {
                         if (image != null) EmbeddedImages.draw(canvas, image)
                         else {
                             val stroke = entry.ink
-                            val geometry = prepared[stroke] ?: renderer.geometry(stroke)
+                            val geometry = prepared[stroke] ?: previousGeometry[stroke] ?: renderer.geometry(stroke)
                             renderer.drawPrepared(canvas, geometry, matrix)
                             if (bytes < groupBudget && stroke !in prepared) {
                                 val weight = geometryBytes(geometry)
@@ -90,7 +92,7 @@ internal object InitialStrokeDrawing {
         } }.awaitAll()
         val prepared = IdentityHashMap<Stroke, LocalStrokeGeometry>()
         recorded.forEach { prepared.putAll(it.geometry) }
-        Recording(recorded.flatMap { it.pictures }, prepared)
+        Recording(recorded.flatMap { it.pictures }, Collections.unmodifiableMap(prepared))
     }
 
     fun draw(canvas: Canvas, pictures: List<Picture>) {

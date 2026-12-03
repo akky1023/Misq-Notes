@@ -2,6 +2,7 @@ package jp.handwriting.note.editor
 
 import net.neomenia.misqnotes.drawing.CircularEraser
 import net.neomenia.misqnotes.drawing.InkBrushes
+import net.neomenia.misqnotes.drawing.LocalStrokeGeometry
 import net.neomenia.misqnotes.drawing.PressureCurve
 import net.neomenia.misqnotes.drawing.StrokeFidelity
 import net.neomenia.misqnotes.drawing.WorldPoint
@@ -217,6 +218,10 @@ class EditorViewModel : ViewModel() {
     private var openEditsRevision = -1L
     private var closedStrokeTiles: StrokeTileCache.ClosedTiles? = null
     private var closedStrokeTilesExpiry: Job? = null
+    internal class InitialGeometry internal constructor(
+        val noteId: String?, val strokes: Map<Stroke, LocalStrokeGeometry>,
+    )
+    private var initialGeometry = InitialGeometry(null, emptyMap())
     internal var closedTileDisk: ClosedStrokeTileDisk? = null
     internal var closedTileDiskWrite: Job? = null
         private set
@@ -225,6 +230,15 @@ class EditorViewModel : ViewModel() {
         closedStrokeTilesExpiry?.cancel()
         closedStrokeTilesExpiry = null
         return closedStrokeTiles.also { closedStrokeTiles = null }
+    }
+
+    // Main exchanges these snapshots. Workers read the immutable recording map.
+    internal fun initialGeometryFor(noteId: String): InitialGeometry? =
+        initialGeometry.takeIf { it.noteId == noteId }
+
+    internal fun retainInitialGeometry(previous: InitialGeometry, strokes: Map<Stroke, LocalStrokeGeometry>) {
+        if (initialGeometry === previous && mutableWorkspace.value.current?.id == previous.noteId)
+            initialGeometry = InitialGeometry(previous.noteId, strokes)
     }
 
     private fun cacheClosedStrokeTiles() {
@@ -593,6 +607,7 @@ class EditorViewModel : ViewModel() {
     }
     override fun onCleared() {
         takeClosedStrokeTiles()
+        initialGeometry = InitialGeometry(null, emptyMap())
         mergeJob?.cancel(); mutableMergeReview.value.session?.close()
         super.onCleared()
     }
@@ -600,6 +615,7 @@ class EditorViewModel : ViewModel() {
         if (mutableWorkspace.value.working || mutableWorkspace.value.current != null) return
         val storage = notebookStorage ?: return
         takeClosedStrokeTiles()
+        initialGeometry = InitialGeometry(null, emptyMap())
         clearClosedTileDisk()
         beginWork(R.string.saving)
         viewModelScope.launch {
@@ -673,6 +689,7 @@ class EditorViewModel : ViewModel() {
     }
     fun openNote(id: String) {
         if (mutableWorkspace.value.working || repository == null) return
+        if (initialGeometry.noteId != id) initialGeometry = InitialGeometry(id, emptyMap())
         stopBackgroundLoading(); regionJob?.cancel()
         beginWork(R.string.loading_note)
         val aspect = if (viewport.width > 1f) viewport.height / viewport.width else initialAspect
@@ -691,6 +708,8 @@ class EditorViewModel : ViewModel() {
     }
     private fun enter(note: LoadedNote, position: ViewPosition? = null) {
         if (mutableWorkspace.value.current?.id != note.manifest.info.id) detachedStrokeTiles = null
+        if (initialGeometry.noteId != note.manifest.info.id)
+            initialGeometry = InitialGeometry(note.manifest.info.id, emptyMap())
         stopBackgroundLoading()
         prefetchIdle.interaction()
         regionRun++
@@ -744,9 +763,17 @@ class EditorViewModel : ViewModel() {
                 paletteSaves?.let { queue -> if (queue.state.value.latest > 0) queue.flush() }
                 // Local queues are durable now; external publication continues independently.
                 workMessage(R.string.operation_loading_library)
-                withContext(Dispatchers.IO) {
+                val geometryAtClose = initialGeometry
+                val keepGeometry = withContext(Dispatchers.IO) {
                     notebookStorage?.keepOpen(null)
+                    val noteId = geometryAtClose.noteId
+                    noteId != null && geometryAtClose.strokes.isNotEmpty() &&
+                        repository?.retainsDecodedStrokes(noteId, geometryAtClose.strokes.keys) == true
                 }
+                // A closed bitmap cache can outlive the editor. Keep native geometry only when
+                // the repository already retains the exact source strokes under its own budget.
+                if (!keepGeometry || initialGeometry !== geometryAtClose)
+                    initialGeometry = InitialGeometry(null, emptyMap())
                 cacheClosedStrokeTiles()
                 openStrokeContentId = null
                 restoring = true
@@ -764,7 +791,10 @@ class EditorViewModel : ViewModel() {
     private fun listAction(clearTileDisk: Boolean = false, action: () -> Unit) {
         if (mutableWorkspace.value.working || mutableWorkspace.value.current != null) return
         takeClosedStrokeTiles()
-        if (clearTileDisk) clearClosedTileDisk()
+        if (clearTileDisk) {
+            initialGeometry = InitialGeometry(null, emptyMap())
+            clearClosedTileDisk()
+        }
         beginWork(R.string.saving)
         viewModelScope.launch {
             try {

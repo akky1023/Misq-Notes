@@ -300,6 +300,7 @@ class InkCanvasView(
         val scope = prefetchScope ?: return null
         val request = InitialInkFrame(viewport, visible)
         val matrix = Matrix(strokeToView)
+        val previousGeometry = if (reuseInitialGeometryForTiles) model.initialGeometryFor(noteId) else null
         initialInkFrame = request
         initialInkStatus(true)
         initialInkJob = scope.launch {
@@ -327,12 +328,15 @@ class InkCanvasView(
                     }
                 } else null
                 val recording = InitialStrokeDrawing.record(request.entries, viewport.width, viewport.height, matrix,
-                    initialInkWorkerLimit, budget, onPrefix = publishPrefix)
+                    initialInkWorkerLimit, budget, previousGeometry = previousGeometry?.strokes.orEmpty(), onPrefix = publishPrefix)
                 beforeInitialInkPublish?.invoke()
+                if (initialInkFrame !== request) return@launch
                 request.pictures = recording.pictures
                 request.prefix = null
                 request.geometry = recording.geometry
-                if (initialInkFrame === request) completed.postInvalidateOnAnimation()
+                if (previousGeometry != null && model.onCanvasChange === changeListener)
+                    model.retainInitialGeometry(previousGeometry, recording.geometry)
+                completed.postInvalidateOnAnimation()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { failInitialInk(request, e) }
             catch (e: OutOfMemoryError) { failInitialInk(request, e) }
@@ -367,6 +371,9 @@ class InkCanvasView(
                 model.detachedStrokeTiles.also { model.detachedStrokeTiles = null }
             } else null
             val noteId = model.workspace.value.current?.id
+            val retainedGeometry = if (cacheOwner && reuseInitialGeometryForTiles && noteId != null) {
+                model.initialGeometryFor(noteId)?.strokes.orEmpty()
+            } else emptyMap()
             val restored = noteId != null && cacheOwner && model.selectionBounds == null && tileCache.restoreAfterReopen(
                 model.takeClosedStrokeTiles(), noteId, model.openStrokeContentId, model.viewport.position, width, height, visible)
             val initial = prepareInitialFrame(noteId, visible, useTileCache && canvas.isHardwareAccelerated && detachedTiles == null && !restored)
@@ -375,7 +382,12 @@ class InkCanvasView(
                 target.concat(strokeToView)
                 if (selected) target.translate(model.selectionOffset.x, model.selectionOffset.y)
                 if (entry.image != null) EmbeddedImages.draw(target, if (selected) entry.image.resized(model.selectionScale) else entry.image)
-                else renderer.draw(target, entry.ink, strokeToView)
+                else {
+                    val stroke = entry.ink
+                    val prepared = retainedGeometry[stroke]
+                    if (prepared == null) renderer.draw(target, stroke, strokeToView)
+                    else renderer.drawPrepared(target, prepared, strokeToView)
+                }
                 target.restore()
             }
             fun drawTail(target: Canvas, frame: InitialInkFrame) {
@@ -419,9 +431,13 @@ class InkCanvasView(
                 }
             }
             if (useTileCache) {
+                val preparedGeometry = if (reuseInitialGeometryForTiles) {
+                    initial?.takeGeometry()?.takeIf { it.isNotEmpty() }
+                        ?: retainedGeometry
+                } else emptyMap()
                 tileCache.draw(canvas, visible, model.viewport.position, width, height, model.selectionOffset,
                     model::isSelected, model.selectionScale, fingerStart != null, noteId, detachedTiles,
-                    initial?.takeGeometry().orEmpty(), ::drawStroke, ::drawVectors)
+                    preparedGeometry, ::drawStroke, ::drawVectors)
                 completed.removeCallbacks(refineTiles)
                 if (tileCache.needsRefinement) completed.postDelayed(refineTiles, 160)
                 if (tileCache.isReady) clearInitialInkFrame()

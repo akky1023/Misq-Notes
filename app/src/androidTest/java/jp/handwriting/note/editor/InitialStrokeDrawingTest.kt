@@ -58,7 +58,8 @@ class InitialStrokeDrawingTest {
             4L to EditorStroke(stroke(71f, 200052f, 144, 0x9933a744.toInt())),
         )
         val transform = Matrix().apply { setTranslate(0f, -200000f) }
-        val pictures = runBlocking { InitialStrokeDrawing.record(strokes, 256, 256, transform).pictures }
+        val initial = runBlocking { InitialStrokeDrawing.record(strokes, 256, 256, transform) }
+        val pictures = initial.pictures
         val parallelPictures = runBlocking { InitialStrokeDrawing.record(strokes, 256, 256, transform, workerLimit = 4).pictures }
         var publishedPrefix: android.graphics.Picture? = null
         val progressivePictures = runBlocking {
@@ -68,6 +69,18 @@ class InitialStrokeDrawingTest {
         assertEquals(2, pictures.size)
         assertEquals(4, parallelPictures.size)
         assertSame(prefix, progressivePictures.first())
+        val old = strokes.last().second
+        val replacement = Stroke(old.ink.brush, old.ink.inputs)
+        val resized = strokes.dropLast(1) + (strokes.last().first to EditorStroke(replacement, old.storageId))
+        val resizedTransform = Matrix().apply { setTranslate(7f, -199996f) }
+        val resizedCold = runBlocking { InitialStrokeDrawing.record(resized, 280, 282, resizedTransform) }
+        val resizedWarm = runBlocking {
+            InitialStrokeDrawing.record(resized, 280, 282, resizedTransform, previousGeometry = initial.geometry)
+        }
+        val unchanged = strokes.first().second.ink
+        assertSame(initial.geometry.getValue(unchanged), resizedWarm.geometry.getValue(unchanged))
+        assertNotSame(initial.geometry.getValue(old.ink), resizedWarm.geometry.getValue(replacement))
+        assertFalse(resizedWarm.geometry.containsKey(old.ink))
         ActivityScenario.launch(PerformanceActivity::class.java).use { scenario ->
             lateinit var view: View
             var recorded = emptyList<android.graphics.Picture>()
@@ -126,6 +139,12 @@ class InitialStrokeDrawingTest {
                 try { assertTrue("The partial frame must contain the first stroke only", firstStroke.sameAs(partial)) }
                 finally { partial.recycle() }
             } finally { firstStroke.recycle() }
+            val resizedReference = capture(resizedCold.pictures)
+            try {
+                val reused = capture(resizedWarm.pictures)
+                try { assertTrue("Reusing geometry changed the resized viewport pixels", resizedReference.sameAs(reused)) }
+                finally { reused.recycle() }
+            } finally { resizedReference.recycle() }
         }
     }
 
@@ -187,6 +206,35 @@ class InitialStrokeDrawingTest {
                 assertFalse(model.edits.busy)
                 assertEquals(EditorTool.PEN, model.effectiveTool())
             })
+    }
+
+    @Test fun compareDenseGeometryAfterResize() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("measureResizeGeometry") == "true")
+        withDenseNote { directory, id ->
+            val files = NoteFiles.open(directory.resolve("notes"))
+            val entries = runBlocking(Dispatchers.IO) { NoteRepository(files).loadVisible(id, 1f) }
+                .entries.map { it.id to it.value }
+            val retained = runBlocking {
+                InitialStrokeDrawing.record(entries, 1000, 1000, Matrix(), workerLimit = 4).geometry
+            }
+            assertTrue(retained.isNotEmpty())
+            val resized = Matrix().apply { setScale(.8f, .8f) }
+            repeat(3) { trial ->
+                for (reuse in listOf(trial % 2 != 0, trial % 2 == 0)) {
+                    val start = SystemClock.elapsedRealtimeNanos()
+                    val recording = runBlocking {
+                        InitialStrokeDrawing.record(entries, 800, 900, resized, workerLimit = 4,
+                            previousGeometry = if (reuse) retained else emptyMap())
+                    }
+                    val duration = SystemClock.elapsedRealtimeNanos() - start
+                    val reused = recording.geometry.count { (stroke, geometry) -> retained[stroke] === geometry }
+                    assertEquals(if (reuse) retained.size else 0, reused)
+                    ins.sendStatus(0, Bundle().apply {
+                        putString("stream", "\nRESIZE_GEOMETRY trial=$trial reuse=$reuse reused=$reused elapsedUs=${duration / 1000}\n")
+                    })
+                }
+            }
+        }
     }
 
     @Test fun profileColdDrawingStages() {

@@ -216,6 +216,14 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         }
         return true
     }
+
+    internal suspend fun retainsDecodedStrokes(noteId: String, strokes: Set<Stroke>): Boolean = opening.withLock {
+        val viewport = lastDecodedViewport?.takeIf { it.noteId == noteId } ?: return@withLock false
+        val retained = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Stroke, Boolean>())
+        viewport.entries.forEach { entry -> entry.value.inkOrNull?.let(retained::add) }
+        retained.containsAll(strokes)
+    }
+
     internal suspend fun loadRegion(id: String, top: Float, bottom: Float, loaded: Set<Long>): List<OrderedEdits.Entry<EditorStroke>> {
         val source = synchronized(this) { checkNotNull(spatialSource?.takeIf { it.manifest.info.id == id }) }
         val context = currentCoroutineContext()

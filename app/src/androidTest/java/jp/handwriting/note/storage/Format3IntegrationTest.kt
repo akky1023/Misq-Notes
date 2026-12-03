@@ -119,6 +119,7 @@ class Format3IntegrationTest {
             val repeated = repository.loadVisible(id, 1f, position)
             assertEquals(listOf(1L), repeated.entries.map { it.id })
             assertSame(first.entries.single().value, repeated.entries.single().value)
+            assertTrue(repository.retainsDecodedStrokes(id, setOf(first.entries.single().value.ink)))
 
             val shifted = position.copy(left = 60f)
             val moved = repository.loadVisible(id, 1f, shifted)
@@ -131,6 +132,7 @@ class Format3IntegrationTest {
             val lower = repository.loadVisible(id, 1f, shifted.copy(top = 320f))
             assertEquals(listOf(2L), lower.entries.map { it.id })
             assertSame(expanded.entries.last().value, lower.entries.single().value)
+            assertFalse(repository.retainsDecodedStrokes(id, setOf(first.entries.single().value.ink)))
 
             val returned = repository.loadVisible(id, 1f, shifted)
             assertNotSame(moved.entries.single().value, returned.entries.single().value)
