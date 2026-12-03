@@ -1,6 +1,7 @@
 package jp.handwriting.note.storage
 
 import java.io.DataInputStream
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.util.UUID
@@ -20,7 +21,9 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
     private val snapshot = ThreadLocal<Snapshot>()
     init { store.fetch = ::openLogical }
 
-    private class Snapshot(val publication: PublicationProbe? = null)
+    private class Snapshot(val revision: Long, val publication: PublicationProbe? = null) {
+        val verifiedAdvertisements = mutableSetOf<String>()
+    }
     private class InventoryRefreshRequired : IOException()
     private inner class PublicationProbe(private val expectedRevision: Long) {
         private val checked = mutableSetOf<String>()
@@ -56,7 +59,7 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         if (snapshot.get() != null) return block()
         completedSnapshot = false
         refresh()
-        usingSnapshot(Snapshot(), block)
+        usingSnapshot(Snapshot(inventoryRevision), block)
     }
 
     /** Publish against known document IDs when their presence can be confirmed cheaply. */
@@ -67,7 +70,7 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         if (fastPublication != null) {
             val (probe, checkedBodies) = fastPublication
             try {
-                usingSnapshot(Snapshot(probe)) {
+                usingSnapshot(Snapshot(inventoryRevision, probe)) {
                     // The acknowledged closure boundary skips traversal of these dependencies.
                     checkedBodies.forEach { body ->
                         probe.requireListed(body)
@@ -163,6 +166,19 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
             received.contentEquals(expected) && input.read() == -1
         }
     }.getOrDefault(false)
+
+    private fun matchesAdvertisement(name: String, expected: ByteArray): Boolean = remote.openRead(name).use { raw ->
+        val input = DataInputStream(raw)
+        val buffer = ByteArray(minOf(8192, expected.size))
+        var offset = 0
+        while (offset < expected.size) {
+            val count = minOf(buffer.size, expected.size - offset)
+            try { input.readFully(buffer, 0, count) } catch (_: EOFException) { return false }
+            for (i in 0 until count) if (buffer[i] != expected[offset + i]) return false
+            offset += count
+        }
+        input.read() == -1
+    }
     private fun openLogical(id: String): InputStream {
         val body = sealedBody(id) ?: when {
             snapshot.get() == null -> {
@@ -176,7 +192,8 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
     }
     fun publish(root: ImmutableNoteStore.Root, checkpoint: () -> Unit = {}) = syncLock.withLock {
         refresh()
-        val probe = snapshot.get()?.publication
+        val pass = snapshot.get()
+        val probe = pass?.publication
         probe?.requireCurrentRevision()
         // A refresh clears this boundary if any previously checked dependency disappears.
         val boundary = acknowledged
@@ -196,15 +213,18 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         val hash = root.id.removePrefix("o-")
         val bytes = store.objectBytes(root.id)
         probe?.requireCurrentRevision()
-        val alreadyPublished = commitCopies(root.info.id, hash).any { name ->
+        val existing = commitCopies(root.info.id, hash).firstOrNull { name ->
             probe?.requireListed(name)
-            runCatching { remote.read(name).contentEquals(bytes) }.getOrDefault(false)
+            runCatching { matchesAdvertisement(name, bytes) }.getOrDefault(false)
         }
-        if (!alreadyPublished) {
+        val verified = existing ?: run {
             val name = "commit-${root.info.id}-$hash-${UUID.randomUUID()}"
-            remote.write(name, bytes); check(remote.read(name).contentEquals(bytes)) { "External commit verification failed" }
+            remote.write(name, bytes)
+            check(matchesAdvertisement(name, bytes)) { "External commit verification failed" }
             rememberCommit(name)
+            name
         }
+        pass?.verifiedAdvertisements?.add(verified)
         boundary += closure
     }
     fun receive(name: String, checkpoint: () -> Unit = {}): ImmutableNoteStore.Root {
@@ -302,9 +322,17 @@ internal class ImmutableNoteTransport(private val store: ImmutableNoteStore, pri
         return oldestFirst.asReversed()
     }
 
-    private fun readCommit(id: String, names: List<String>): ImmutableNoteStore.Root? = names.firstNotNullOfOrNull { name ->
-        val bytes = runCatching { remote.read(name) }.getOrNull() ?: return@firstNotNullOfOrNull null
-        store.importCommit(id, bytes)
+    private fun readCommit(id: String, names: List<String>): ImmutableNoteStore.Root? {
+        val pass = snapshot.get()
+        if (pass != null && pass.revision == inventoryRevision && names.any(pass.verifiedAdvertisements::contains)) {
+            // The same pass already compared these remote bytes to the SHA-verified local object.
+            // Still authenticate the local root and verify the received head's dependency closure.
+            store.localRoot(id)?.let { return it }
+        }
+        return names.firstNotNullOfOrNull { name ->
+            val bytes = runCatching { remote.read(name) }.getOrNull() ?: return@firstNotNullOfOrNull null
+            store.importCommit(id, bytes)
+        }
     }
     companion object {
         // Random SAF lookups are preferable to listing large folders only for small closures.

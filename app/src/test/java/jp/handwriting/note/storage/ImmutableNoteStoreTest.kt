@@ -310,6 +310,27 @@ class ImmutableNoteStoreTest {
         }
     }
 
+    @Test fun receiveReusesAPublicationCheckOnlyWithinTheSameInventoryPass() {
+        val store = ImmutableNoteStore(temp.newFolder())
+        val root = store.create(NoteInfo(UUID.randomUUID().toString(), "Local note", 0, 0))
+        val remote = Memory()
+        val transport = ImmutableNoteTransport(store, remote)
+        transport.publishAll(listOf(root))
+        val advertisement = remote.data.keys.single { it.startsWith("commit-") }
+        remote.reads.clear()
+
+        transport.withInventorySnapshot {
+            transport.publish(root)
+            assertEquals(root.id, transport.heads(root.info.id).single().id)
+        }
+        assertEquals(1, remote.reads.count { it == advertisement })
+
+        remote.data[advertisement] = byteArrayOf(1)
+        remote.reads.clear()
+        assertTrue(transport.withInventorySnapshot { transport.heads(root.info.id) }.isEmpty())
+        assertEquals(1, remote.reads.count { it == advertisement })
+    }
+
     @Test fun concurrentRemoteFetchRefreshesThePublicationInventoryBeforeContinuing() {
         val store = ImmutableNoteStore(temp.newFolder())
         val root = store.create(NoteInfo(UUID.randomUUID().toString(), "Local note", 0, 0))

@@ -13,6 +13,57 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class ExternalSyncBenchmarkTest {
+    @Test fun unchangedPublishAndReceiveReadsAdvertisements() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("measureCombinedSync") == "true")
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        val name = "combined-sync-${UUID.randomUUID()}"
+        val directory = File(context.cacheDir, "working-set-provider/$name")
+        val remote = File(directory, "misq-v3").also { check(it.mkdirs()) }
+        File(remote, ".virtual-object-count").writeText("4000")
+        val local = File(context.cacheDir, "combined-store-$name")
+        try {
+            val tree = android.provider.DocumentsContract.buildTreeDocumentUri(
+                "net.neomenia.misqnotes.probe.tests.working-set", name)
+            val files = PackedDocumentFiles(context.contentResolver, tree, "misq-v3")
+            val listings = TimedCalls("listing")
+            val advertisements = TimedCalls("advertisement")
+            val counted = object : PackedFiles by files {
+                override fun names(): Set<String> = listings.measure(files::names)
+                override fun read(name: String): ByteArray = if (name.startsWith("commit-")) {
+                    advertisements.measure { files.read(name) }
+                } else files.read(name)
+                override fun openRead(name: String): InputStream = if (name.startsWith("commit-")) {
+                    advertisements.measureStream { files.openRead(name) }
+                } else files.openRead(name)
+            }
+            val store = ImmutableNoteStore(local)
+            val transport = ImmutableNoteTransport(store, counted)
+            val roots = List(128) { store.create(NoteInfo(UUID.randomUUID().toString(), "Note $it", 0, 0)) }
+            transport.publishAll(roots)
+            repeat(5) { trial ->
+                val oldListing = listings.snapshot()
+                val oldAdvertisements = advertisements.snapshot()
+                val start = System.nanoTime()
+                transport.withInventorySnapshot {
+                    roots.forEach { transport.publish(it) }
+                    roots.forEach { check(transport.heads(it.info.id).single().id == it.id) }
+                }
+                val elapsed = (System.nanoTime() - start) / 1_000_000.0
+                val listing = (listings.snapshot().nanos - oldListing.nanos) / 1_000_000.0
+                val reads = advertisements.snapshot().calls - oldAdvertisements.calls
+                instrumentation.sendStatus(0, Bundle().apply {
+                    putString("stream", "\nCOMBINED_SYNC trial=$trial notes=${roots.size} totalMs=$elapsed listingMs=$listing advertisementReads=$reads\n")
+                })
+            }
+        } finally {
+            directory.deleteRecursively()
+            local.deleteRecursively()
+        }
+    }
+
     @Test fun discoverAppendInLargeInventory() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("measureInventoryAppend") == "true")
