@@ -197,7 +197,10 @@ class Format3IntegrationTest {
             local.install(repacked)
 
             val reopened = repository.loadVisible(manifest.info.id, 1f)
-            assertNotEquals(first.strokeContentId, reopened.strokeContentId)
+            assertNotEquals(first.immutableRevisionId, reopened.immutableRevisionId)
+            fun visibleId(note: LoadedNote) = checkNotNull(jp.handwriting.note.editor.StrokeTileCache.visibleContentId(
+                note.entries.map { it.id to it.value }))
+            assertNotEquals(visibleId(first), visibleId(reopened))
             assertSame(first.entries[0].value, reopened.entries[0].value)
             assertEquals(first.entries[1].value.storageId, reopened.entries[1].value.storageId)
             assertNotSame(first.entries[1].value, reopened.entries[1].value)

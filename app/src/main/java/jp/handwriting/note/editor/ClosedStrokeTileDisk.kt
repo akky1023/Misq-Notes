@@ -154,8 +154,8 @@ internal class ClosedStrokeTileDisk(private val directory: File) {
 
     private companion object {
         // Increment when the renderer, bitmap composition or cache format changes.
-        const val VERSION = 2
-        const val MAX_STROKES = 4096
+        const val VERSION = 3
+        const val MAX_STROKES = StrokeTileCache.MAX_REOPEN_STROKES
         const val TILE_SIZE = StrokeTileCache.SIZE + 2 * StrokeTileCache.PAD
         const val PIXEL_BYTES = TILE_SIZE * TILE_SIZE * 4
         const val MAX_FILE_BYTES = 20L * 1024 * 1024

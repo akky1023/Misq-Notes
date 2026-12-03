@@ -38,8 +38,7 @@ import kotlinx.coroutines.sync.withLock
 data class NoteSnapshot(val manifest: NoteManifest, val entries: List<OrderedEdits.Entry<EditorStroke>>,
     val loadedIds: Set<Long>? = null, val addedSince: Long = Long.MAX_VALUE)
 data class LoadedNote(val manifest: NoteManifest, val entries: List<OrderedEdits.Entry<EditorStroke>>, val recovered: Boolean,
-    val partial: Boolean = false, val contentBottom: Float = 0f, val immutableRevisionId: String? = null,
-    internal val strokeContentId: String? = null)
+    val partial: Boolean = false, val contentBottom: Float = 0f, val immutableRevisionId: String? = null)
 
 class NoteRepository internal constructor(private val files: NoteFiles,
     private val persist: (() -> Unit) -> Unit = { it() }) {
@@ -177,7 +176,6 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         val viewport = position ?: manifest.info.position
         val top = viewport.top
         val bottom = top + Viewport.WIDTH * aspect / viewport.zoom
-        val contentId = source.strokeContentId
         val previous = lastDecodedViewport?.takeIf { it.noteId == id }
         lastDecodedViewport = null
         val context = currentCoroutineContext()
@@ -188,7 +186,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         if (canRetainViewport(entries)) lastDecodedViewport = DecodedViewport(id, entries, records.map { it.bodyHash })
         synchronized(this) { spatialSource = source }
         LoadedNote(manifest, entries, source.recovered, partial = entries.size < manifest.strokes.size,
-            contentBottom = source.bottom, immutableRevisionId = source.revisionId, strokeContentId = contentId)
+            contentBottom = source.bottom, immutableRevisionId = source.revisionId)
     }
 
     private suspend fun reuseDecodedViewport(
@@ -244,8 +242,8 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         suspend fun decode(record: ImmutableNoteStore.VerifiedStroke): OrderedEdits.Entry<EditorStroke> {
             currentCoroutineContext().ensureActive()
             checkpoint()
-            val (ref, bytes) = record
-            val stroke = decodeStroke(ref.storageId, bytes)
+            val (ref, bytes, bodyHash) = record
+            val stroke = decodeStroke(ref.storageId, bytes).withVerifiedBodyHash(bodyHash)
             // The main thread needs the bounds to insert each stroke in the spatial index.
             stroke.bounds
             return OrderedEdits.Entry(ref.id, stroke)

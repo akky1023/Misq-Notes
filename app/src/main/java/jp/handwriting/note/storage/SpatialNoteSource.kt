@@ -5,13 +5,6 @@ internal class SpatialNoteSource(private val store: ImmutableNoteStore, private 
     val recovered: Boolean = false) {
     val manifest = store.manifest(root)
     val revisionId get() = root.id
-    // The page objects bind stroke IDs, placements and body hashes. Titles and thumbnails
-    // can change without changing any of those objects.
-    val strokeContentId by lazy {
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-        root.pages.forEach { digest.update(it.objectId.toByteArray(Charsets.US_ASCII)) }
-        ContentHash.hex(digest.digest())
-    }
     val bottom get() = root.bottom
     fun pending(top: Float, bottom: Float, loaded: Set<Long>) = store.pending(root, top, bottom, loaded)
     fun records(top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit = {}) =

@@ -306,16 +306,18 @@ class InkCanvasView(
         initialInkJob = scope.launch {
             try {
                 val disk = model.closedTileDisk
-                val revision = model.openStrokeContentId
-                if (!initialInkDiskTried && disk != null && revision != null && !model.workspace.value.recovered) {
+                if (!initialInkDiskTried && disk != null && !model.workspace.value.recovered) {
                     initialInkDiskTried = true
-                    val resolution = tileCache.resolutionFor(viewport.position, viewport.width, viewport.height)
-                    val strokes = request.entries.map { (id, stroke) -> StrokeTileCache.StrokeIdentity(id, stroke.storageId) }
-                    val cached = disk.read(noteId, revision, viewport.position, viewport.width, viewport.height, resolution, strokes)
-                    if (cached != null && initialInkFrame === request && request.entries == model.visibleStrokeEntries()) {
-                        request.closedTiles = cached
-                        completed.postInvalidateOnAnimation()
-                        return@launch
+                    val revision = StrokeTileCache.visibleContentId(request.entries)
+                    if (revision != null) {
+                        val resolution = tileCache.resolutionFor(viewport.position, viewport.width, viewport.height)
+                        val strokes = request.entries.map { (id, stroke) -> StrokeTileCache.StrokeIdentity(id, stroke.storageId) }
+                        val cached = disk.read(noteId, revision, viewport.position, viewport.width, viewport.height, resolution, strokes)
+                        if (cached != null && initialInkFrame === request && request.entries == model.visibleStrokeEntries()) {
+                            request.closedTiles = cached
+                            completed.postInvalidateOnAnimation()
+                            return@launch
+                        }
                     }
                 }
                 val budget = if (reuseInitialGeometryForTiles) InitialStrokeDrawing.geometryBudget else 0L
@@ -374,8 +376,11 @@ class InkCanvasView(
             val retainedGeometry = if (cacheOwner && reuseInitialGeometryForTiles && noteId != null) {
                 model.initialGeometryFor(noteId)?.strokes.orEmpty()
             } else emptyMap()
-            val restored = noteId != null && cacheOwner && model.selectionBounds == null && tileCache.restoreAfterReopen(
-                model.takeClosedStrokeTiles(), noteId, model.openStrokeContentId, model.viewport.position, width, height, visible)
+            val closed = if (noteId != null && cacheOwner && model.selectionBounds == null && !model.workspace.value.recovered) {
+                model.takeClosedStrokeTiles()
+            } else null
+            val restored = closed != null && tileCache.restoreAfterReopen(
+                closed, noteId, StrokeTileCache.visibleContentId(visible), model.viewport.position, width, height, visible)
             val initial = prepareInitialFrame(noteId, visible, useTileCache && canvas.isHardwareAccelerated && detachedTiles == null && !restored)
             fun drawStroke(target: Canvas, entry: EditorStroke, selected: Boolean) {
                 target.save()
@@ -399,7 +404,8 @@ class InkCanvasView(
             val pictures = initial?.pictures
             val diskRestored = initial?.closedTiles?.let { cached ->
                 initial.closedTiles = null
-                tileCache.restoreAfterReopen(cached, noteId, model.openStrokeContentId, model.viewport.position, width, height, visible)
+                tileCache.restoreAfterReopen(cached, noteId, StrokeTileCache.visibleContentId(visible),
+                    model.viewport.position, width, height, visible)
             } == true
             if (diskRestored) restoredInitialDiskTiles = true
             if (initialInkPreparing && pictures == null && !diskRestored) {
@@ -716,9 +722,12 @@ class InkCanvasView(
         prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         retentionState = null
         model.onCanvasChange = changeListener
-        model.captureClosedStrokeTiles = { noteId, revision ->
+        model.captureClosedStrokeTiles = { noteId ->
             if (useTileCache && isAttachedToWindow && completedState == currentCompletedState() && model.selectionBounds == null) {
-                tileCache.captureForReopen(noteId, revision, model.viewport.position, width, height, model.visibleStrokeEntries())
+                val entries = model.visibleStrokeEntries()
+                StrokeTileCache.visibleContentId(entries)?.let { revision ->
+                    tileCache.captureForReopen(noteId, revision, model.viewport.position, width, height, entries)
+                }
             } else null
         }
         completed.invalidate()

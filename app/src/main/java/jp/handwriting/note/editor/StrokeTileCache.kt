@@ -10,6 +10,9 @@ import androidx.ink.strokes.Stroke
 import androidx.core.graphics.withSave
 import androidx.core.graphics.createBitmap
 import kotlinx.coroutines.*
+import jp.handwriting.note.storage.ContentHash
+import java.nio.ByteBuffer
+import java.security.MessageDigest
 import kotlin.math.floor
 
 /** Screen-resolution pixels, rather than replayed vector commands, for completed ink only. */
@@ -19,7 +22,27 @@ internal class StrokeTileCache(
     private val maxBytes: Long = minOf(80L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 3),
 ) {
     init { require(maxBytes >= 8L * 1024 * 1024) }
-    companion object { internal const val SIZE = 256; internal const val PAD = 2 }
+    companion object {
+        internal const val SIZE = 256
+        internal const val PAD = 2
+        internal const val MAX_REOPEN_STROKES = 4096
+
+        /** Only strokes restored from verified bodies may identify saved pixels. */
+        internal fun visibleContentId(entries: List<Pair<Long, EditorStroke>>): String? {
+            if (entries.size !in 1..MAX_REOPEN_STROKES) return null
+            val digest = MessageDigest.getInstance("SHA-256")
+            val idBytes = ByteBuffer.allocate(Long.SIZE_BYTES)
+            for ((id, stroke) in entries) {
+                val hash = stroke.verifiedBodyHash ?: return null
+                // The verified storage ID and body SHA are fixed-length ASCII fields.
+                idBytes.putLong(0, id)
+                digest.update(idBytes.array())
+                digest.update(stroke.storageId.toByteArray(Charsets.US_ASCII))
+                digest.update(hash.toByteArray(Charsets.US_ASCII))
+            }
+            return ContentHash.hex(digest.digest())
+        }
+    }
     private data class Key(val x: Int, val y: Int)
     private data class Item(val id: Long, val stroke: EditorStroke, val selected: Boolean,
         val dx: Float, val dy: Float, val factor: Float)

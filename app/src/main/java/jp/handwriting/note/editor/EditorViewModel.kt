@@ -50,10 +50,12 @@ data class EditorUi(
     val loadingRest: Boolean = false,
     val partialContent: Boolean = false,
 )
-class EditorStroke private constructor(val inkOrNull: Stroke?, val image: ImageRecord?, val storageId: String) {
+class EditorStroke private constructor(val inkOrNull: Stroke?, val image: ImageRecord?, val storageId: String,
+    internal val verifiedBodyHash: String? = null) {
     constructor(ink: Stroke, storageId: String = UUID.randomUUID().toString()) : this(ink, null, storageId)
     constructor(image: ImageRecord, storageId: String = UUID.randomUUID().toString()) : this(null, image, storageId)
     val ink: Stroke get() = checkNotNull(inkOrNull)
+    internal fun withVerifiedBodyHash(hash: String) = EditorStroke(inkOrNull, image, storageId, hash)
     val bounds: Box? by lazy { image?.let { androidx.ink.geometry.ImmutableBox.fromTwoPoints(
         androidx.ink.geometry.ImmutableVec(it.left, it.top), androidx.ink.geometry.ImmutableVec(it.left + it.width, it.top + it.height))
     } ?: inkOrNull?.shape?.computeBoundingBox() }
@@ -212,9 +214,7 @@ class EditorViewModel : ViewModel() {
     private var lastGeneration: Long? = null
     var onCanvasChange: (() -> Unit)? = null
     internal var detachedStrokeTiles: StrokeTileCache.CompletedTiles? = null
-    internal var captureClosedStrokeTiles: ((String, String) -> StrokeTileCache.ClosedTiles?)? = null
-    internal var openStrokeContentId: String? = null
-        private set
+    internal var captureClosedStrokeTiles: ((String) -> StrokeTileCache.ClosedTiles?)? = null
     private var openEditsRevision = -1L
     private var closedStrokeTiles: StrokeTileCache.ClosedTiles? = null
     private var closedStrokeTilesExpiry: Job? = null
@@ -244,9 +244,8 @@ class EditorViewModel : ViewModel() {
     private fun cacheClosedStrokeTiles() {
         takeClosedStrokeTiles()
         val id = mutableWorkspace.value.current?.id ?: return
-        val revision = openStrokeContentId ?: return
         if (edits.revision != openEditsRevision || mutableWorkspace.value.recovered) return
-        val tiles = captureClosedStrokeTiles?.invoke(id, revision) ?: return
+        val tiles = captureClosedStrokeTiles?.invoke(id) ?: return
         closedStrokeTiles = tiles
         val disk = closedTileDisk
         if (disk != null && InitialStrokeDrawing.needsPreparation(visibleStrokeEntries())) {
@@ -730,7 +729,6 @@ class EditorViewModel : ViewModel() {
         mutableUi.value = EditorUi(color = penColor, size = penSize)
         refreshBrushes()
         edits.restore(note.entries, note.manifest.nextId)
-        openStrokeContentId = note.strokeContentId
         openEditsRevision = edits.revision
         lastRevision = edits.revision
         mutableWorkspace.value = mutableWorkspace.value.copy(current = note.manifest.info, working = false, error = null, recovered = note.recovered)
@@ -775,7 +773,6 @@ class EditorViewModel : ViewModel() {
                 if (!keepGeometry || initialGeometry !== geometryAtClose)
                     initialGeometry = InitialGeometry(null, emptyMap())
                 cacheClosedStrokeTiles()
-                openStrokeContentId = null
                 restoring = true
                 mutableWorkspace.value = mutableWorkspace.value.copy(current = null, recovered = false)
                 regionJob?.cancel()
