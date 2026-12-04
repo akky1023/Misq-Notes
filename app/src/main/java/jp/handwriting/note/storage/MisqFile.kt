@@ -71,8 +71,7 @@ internal class MisqFile(val file: File, private val readOnlyAlias: Boolean = fal
     }
     internal fun index() = readIndexes(all = false).first()
     /** Stable note content identity, excluding display preferences and disposable previews. */
-    internal fun contentKey(): String {
-        val index = index()
+    internal fun contentKey(index: Index = index()): String {
         val manifest = index.manifest
         val content = manifest.copy(info = manifest.info.copy(updatedAt = 0,
             position = jp.handwriting.note.editor.ViewPosition(), color = 0xFF202B33.toInt(), size = 3f))

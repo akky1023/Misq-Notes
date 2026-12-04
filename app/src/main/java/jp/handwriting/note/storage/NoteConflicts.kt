@@ -15,20 +15,23 @@ internal val conflictVersionOrder = compareByDescending<NoteConflict> { it.updat
 /** Different contents with the same embedded ID; names and sync vendor conventions are irrelevant. */
 internal class NoteConflicts(private val notes: File, private val state: File,
     private val remoteContains: (String) -> Boolean = { false }, private val ensure: (String) -> Unit = {}, private val includeHistory: Boolean = false) {
-    private data class Version(val source: ConflictSource, val index: MisqFile.Index, val key: String)
-    private data class Cached(val stamp: NoteFileStamp, val version: Version)
+    private data class Summary(val noteId: String, val title: String, val updatedAt: Long, val strokes: Int, val key: String)
+    private data class Cached(val stamp: NoteFileStamp, val summary: Summary)
     private val cache = mutableMapOf<String, Cached>()
     private val imports = File(state, "opened.hwp")
-    private fun version(source: ConflictSource): Version {
-        val stamp = source.file.noteStamp()
-        val path = source.file.absolutePath
-        cache[path]?.takeIf { stamp.identity != null && it.stamp == stamp }?.let { return it.version.copy(source = source) }
-        val reader = MisqFile(source.file, readOnlyAlias = true)
+    private fun summary(file: File): Summary {
+        val stamp = file.noteStamp()
+        val path = file.absolutePath
+        cache[path]?.takeIf { stamp.identity != null && it.stamp == stamp }?.let { return it.summary }
+        val reader = MisqFile(file, readOnlyAlias = true)
         val index = reader.index()
         val history = if (includeHistory) ":" + ContentHash.digest((index.events.sortedBy { it.version }.joinToString { it.copy(parents = it.parents.sorted()).toString() } +
             index.records.toSortedMap().entries.joinToString { it.key + ":" + it.value.hash }).toByteArray(Charsets.UTF_8)) else ""
-        val key = reader.contentKey() + history
-        return Version(source, index, key).also { cache[path] = Cached(stamp, it) }
+        val manifest = index.manifest
+        val info = manifest.info
+        val key = reader.contentKey(index) + history
+        // A foreground scan runs throughout the session. Retain only what conflict detection needs.
+        return Summary(info.id, info.title, info.updatedAt, manifest.strokes.size, key).also { cache[path] = Cached(stamp, it) }
     }
     private fun opened(): JSONObject = if (!imports.exists()) JSONObject() else JSONObject(String(NoteFiles.readEnvelope(imports), Charsets.UTF_8))
 
@@ -36,26 +39,25 @@ internal class NoteConflicts(private val notes: File, private val state: File,
         var sources = notes.listFiles().orEmpty().filter { it.isFile && it.extension.equals("misq", true) }
             .map { ConflictSource(it, primary = runCatching { UUID.fromString(it.nameWithoutExtension).toString() == it.nameWithoutExtension }.getOrDefault(false)) } + additional
         // Only aliases that actually exist need their external primary for comparison.
-        val ids = sources.mapNotNull { runCatching { version(it).index.manifest.info.id }.getOrNull() }.distinct()
+        val ids = sources.mapNotNull { runCatching { summary(it.file).noteId }.getOrNull() }.distinct()
         ids.filter { remoteContains(it) && !File(notes, "$it.misq").exists() }.forEach { id ->
             ensure(id)
             sources = sources + ConflictSource(File(notes, "$id.misq"), primary = true)
         }
         cache.keys.retainAll(sources.map { it.file.absolutePath }.toSet())
-        val versions = sources.mapNotNull { source -> runCatching { version(source) }.getOrNull() }
+        val versions = sources.mapNotNull { source -> runCatching { source to summary(source.file) }.getOrNull() }
         val handled = opened()
-        return versions.groupBy { it.index.manifest.info.id }.values.flatMap { group ->
-            val distinct = group.distinctBy { it.key }
-            val original = group.firstOrNull { it.source.primary && it.source.file.nameWithoutExtension == it.index.manifest.info.id }
-            val provisional = original == null && !File(notes, "${group.first().index.manifest.info.id}.misq").exists()
+        return versions.groupBy { it.second.noteId }.flatMap { (noteId, group) ->
+            val distinct = group.distinctBy { it.second.key }
+            val original = group.firstOrNull { (source, _) -> source.primary && source.file.nameWithoutExtension == noteId }
+            val provisional = original == null && !File(notes, "$noteId.misq").exists()
             if (!provisional && distinct.size < 2) return@flatMap emptyList()
-            distinct.filter { it.key != original?.key }.filter { item ->
-                val id = handled.optString(item.key)
+            distinct.filter { it.second.key != original?.second?.key }.filter { (_, version) ->
+                val id = handled.optString(version.key)
                 provisional || id.isEmpty() || !File(notes, "$id.misq").isFile
-            }.map { item ->
-                val manifest = item.index.manifest
-                NoteConflict(item.key, manifest.info.id, manifest.info.title, item.source.name,
-                    manifest.info.updatedAt, manifest.strokes.size, item.source.file, provisional)
+            }.map { (source, version) ->
+                NoteConflict(version.key, noteId, version.title, source.name,
+                    version.updatedAt, version.strokes, source.file, provisional)
             }
         }.sortedWith(conflictVersionOrder)
     }
@@ -65,7 +67,7 @@ internal class NoteConflicts(private val notes: File, private val state: File,
     /** Recheck the selected version and choose the current working file or newest provisional version. */
     @Synchronized fun mergeSources(conflict: NoteConflict, provisionalBase: NoteConflict? = null): Pair<File, File> {
         cache.remove(conflict.file.absolutePath)
-        check(version(ConflictSource(conflict.file, conflict.filename)).key == conflict.key) { AppMessages.text(R.string.conflict_version_changed) }
+        check(summary(conflict.file).key == conflict.key) { AppMessages.text(R.string.conflict_version_changed) }
         val original = File(notes, "${conflict.noteId}.misq")
         if (!original.exists() && remoteContains(conflict.noteId)) ensure(conflict.noteId)
         if (conflict.provisional && !original.exists()) {
@@ -73,7 +75,7 @@ internal class NoteConflicts(private val notes: File, private val state: File,
                 .minWithOrNull(conflictVersionOrder) ?: conflict
             require(latest.noteId == conflict.noteId)
             cache.remove(latest.file.absolutePath)
-            check(version(ConflictSource(latest.file, latest.filename)).key == latest.key) { AppMessages.text(R.string.conflict_version_changed) }
+            check(summary(latest.file).key == latest.key) { AppMessages.text(R.string.conflict_version_changed) }
             return latest.file to conflict.file
         }
         check(original.isFile && MisqFile(original).readManifest().manifest.info.id == conflict.noteId) {
@@ -100,9 +102,9 @@ internal class NoteConflicts(private val notes: File, private val state: File,
             alias.inputStream().use { input -> snapshot.outputStream().use { input.copyTo(it, 65536) } }
             val remote = MisqFile(snapshot, readOnlyAlias = true)
             val b = remote.index()
-            check(version(ConflictSource(snapshot)).key == conflict.key) { AppMessages.text(R.string.conflict_version_changed) }
+            check(summary(snapshot).key == conflict.key) { AppMessages.text(R.string.conflict_version_changed) }
             cache.remove(alias.absolutePath)
-            check(version(ConflictSource(alias, conflict.filename)).key == conflict.key) { AppMessages.text(R.string.conflict_version_changed) }
+            check(summary(alias).key == conflict.key) { AppMessages.text(R.string.conflict_version_changed) }
             if (!AppendOnlyMerge.canMerge(a, b)) return null
             if (b.manifest.strokes.size <= a.manifest.strokes.size) {
                 committed(a.manifest)
@@ -130,7 +132,7 @@ internal class NoteConflicts(private val notes: File, private val state: File,
 
     @Synchronized fun copy(conflict: NoteConflict, title: String): NoteManifest {
         cache.remove(conflict.file.absolutePath)
-        check(version(ConflictSource(conflict.file, conflict.filename)).key == conflict.key) { AppMessages.text(R.string.conflict_version_changed) }
+        check(summary(conflict.file).key == conflict.key) { AppMessages.text(R.string.conflict_version_changed) }
         val source = MisqFile(conflict.file, readOnlyAlias = true)
         val manifest = source.readManifest().manifest
         val id = UUID.randomUUID().toString()
@@ -144,7 +146,7 @@ internal class NoteConflicts(private val notes: File, private val state: File,
             target.validate()
             // Detect a writer replacing the alias while it was read. Never publish mixed inputs.
             cache.remove(conflict.file.absolutePath)
-            check(version(ConflictSource(conflict.file, conflict.filename)).key == conflict.key) { AppMessages.text(R.string.conflict_version_changed) }
+            check(summary(conflict.file).key == conflict.key) { AppMessages.text(R.string.conflict_version_changed) }
             java.nio.file.Files.move(temporary.toPath(), File(notes, "$id.misq").toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
             return copy
         } finally { temporary.delete() }

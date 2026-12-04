@@ -105,6 +105,7 @@ class InkCanvasView(
     private val pendingStarClassifications = mutableSetOf<EditorStroke>()
     private val detectedStars = mutableMapOf<Long, EditorStroke>()
     private var starNoteId: String? = null
+    private var starEditRevision = -1L
 
     private fun classifyVisibleStars(visible: List<Pair<Long, EditorStroke>>) {
         val noteId = model.workspace.value.current?.id ?: return
@@ -136,9 +137,10 @@ class InkCanvasView(
                     }
                 }
                 if (model.workspace.value.current?.id == noteId) {
+                    val current = model.edits.indexedSnapshot()
                     results.forEach { (entry, star) ->
                         starClassifications[entry.second] = star
-                        if (star) detectedStars[entry.first] = entry.second
+                        if (star && current.value(entry.first) === entry.second) detectedStars[entry.first] = entry.second
                     }
                     completed.invalidate()
                 }
@@ -697,6 +699,11 @@ class InkCanvasView(
     private fun currentCompletedState() = CompletedState(model.canvasRevision, model.viewport.position, width, height,
         model.workspace.value.current?.paper, model.selectionOffset, model.library.value.value.strokeCache)
     private val changeListener: () -> Unit = {
+        if (starEditRevision != model.edits.revision) {
+            starEditRevision = model.edits.revision
+            val current = model.edits.indexedSnapshot()
+            detectedStars.entries.removeAll { (id, stroke) -> current.value(id) !== stroke }
+        }
         updateTransforms()
         val state = currentCompletedState()
         if (state != completedState) {

@@ -103,6 +103,9 @@ class SaveQueueTest {
             assertTrue(withTimeout(5000) { queue.await(queue.state.value.latest) })
             assertEquals(listOf(7), values)
             assertNull(queue.state.value.error)
+            val saved = queue.state.value.latest
+            queue.retry()
+            assertEquals("A successful snapshot should no longer be eligible for retry", saved, queue.state.value.latest)
         } finally { scope.cancel() }
     }
     @Test fun keepsInFlightWriteAndConflatesOnlyWaitingSnapshots() = runBlocking {

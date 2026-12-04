@@ -48,7 +48,11 @@ class SaveQueue<T>(scope: CoroutineScope, private val batchMillis: Long = 0, pri
                 }
                 try {
                     write(request.value)
-                    mutableState.update { it.copy(saved = request.generation, saving = request.generation < it.latest, error = null) }
+                    synchronized(this@SaveQueue) {
+                        // Release the saved payload while preserving any newer snapshot for retry.
+                        if (request.generation == mutableState.value.latest) lastValue = null
+                        mutableState.update { it.copy(saved = request.generation, saving = request.generation < it.latest, error = null) }
+                    }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     mutableState.update { it.copy(failed = request.generation,

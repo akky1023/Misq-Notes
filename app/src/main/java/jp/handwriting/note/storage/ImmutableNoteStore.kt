@@ -757,24 +757,28 @@ internal class ImmutableNoteStore(
         closure(root, emptySet(), verified)
 
     private fun closure(root: Root, stop: Set<String>, verified: Map<String, RootDependencies>): Set<String> {
-        val found = linkedSetOf<String>(); val pending = java.util.ArrayDeque<Pair<String, String>>(); pending.add(root.id to "root")
+        val found = linkedSetOf<String>()
+        val pending = java.util.ArrayDeque<Pair<String, String>>()
+        fun visit(id: String, kind: String) {
+            // Record dependencies in discovery order and queue only objects that need parsing.
+            if (found.add(id) && kind != "body" && id !in stop) pending.add(id to kind)
+        }
+        visit(root.id, "root")
         while (pending.isNotEmpty()) {
-            val (id, kind) = pending.removeFirst(); if (!found.add(id)) continue
-            if (id in stop) continue
-            if (kind == "body") continue
+            val (id, kind) = pending.removeFirst()
             when (kind) {
                 "root" -> (verified[id] ?: RootDependencies(this.root(id))).let { r ->
                     require(r.noteId == root.info.id) { "Invalid cross-notebook ancestor" }
-                    r.pages.forEach { pending.add(it to "page") }
-                    r.tombstones.forEach { pending.add(it to "tombstones") }
-                    r.parents.forEach { pending.add(it to "root") }
-                    r.history?.let { pending.add(it to "history") }; r.thumbnail?.let { pending.add(it to "body") }
+                    r.pages.forEach { visit(it, "page") }
+                    r.tombstones.forEach { visit(it, "tombstones") }
+                    r.parents.forEach { visit(it, "root") }
+                    r.history?.let { visit(it, "history") }; r.thumbnail?.let { visit(it, "body") }
                 }
-                "page" -> json(id, kind).getJSONArray("rows").let { rows -> repeat(rows.length()) { pending.add(rows.getJSONObject(it).getString("object") to "body") } }
+                "page" -> json(id, kind).getJSONArray("rows").let { rows -> repeat(rows.length()) { visit(rows.getJSONObject(it).getString("object"), "body") } }
                 "history" -> {
                     val value = json(id, kind)
-                    value.optString("parent").takeIf { it.isNotEmpty() }?.let { pending.add(it to "history") }
-                    value.getJSONObject("bodies").let { records -> records.keys().forEach { pending.add(records.getJSONObject(it).getString("object") to "body") } }
+                    value.optString("parent").takeIf { it.isNotEmpty() }?.let { visit(it, "history") }
+                    value.getJSONObject("bodies").let { records -> records.keys().forEach { visit(records.getJSONObject(it).getString("object"), "body") } }
                 }
                 else -> json(id, kind)
             }
