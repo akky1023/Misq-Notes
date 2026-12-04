@@ -143,6 +143,59 @@ class OrderedEditsTest {
         doc.undo(); doc.undo(); doc.undo()
         assertEquals(listOf("A"), doc.entries.toList())
     }
+
+    @Test fun defaultLimitKeeps128UndoAndRedoSteps() {
+        val doc = OrderedEdits<String>()
+        val strokes = List(130) { "stroke $it" }
+        strokes.forEach { doc.add(it) }
+        repeat(129) { doc.undo() }
+        assertEquals(strokes.take(2), doc.entries.toList())
+        assertFalse(doc.canUndo)
+        repeat(129) { doc.redo() }
+        assertEquals(strokes, doc.entries.toList())
+        assertFalse(doc.canRedo)
+    }
+
+    @Test fun reducingLimitKeepsTheClosestUndoAndRedoStepsWithinOneCapacity() {
+        val doc = OrderedEdits<String>()
+        listOf("A", "B", "C", "D").forEach { doc.add(it) }
+        doc.undo()
+        doc.undo()
+        doc.redo()
+
+        doc.historyLimit = 2
+        assertTrue(doc.canUndo)
+        assertTrue(doc.canRedo)
+        doc.historyLimit = 1
+        assertTrue(doc.canUndo)
+        assertFalse(doc.canRedo)
+        doc.undo()
+        assertEquals(listOf("A", "B"), doc.entries.toList())
+        assertFalse(doc.canUndo)
+        doc.redo()
+        assertEquals(listOf("A", "B", "C"), doc.entries.toList())
+    }
+
+    @Test fun zeroLimitDisablesHistoryWithoutDisablingEdits() {
+        val doc = OrderedEdits<String>()
+        doc.add("A")
+        doc.add("B")
+        doc.undo()
+        doc.historyLimit = 0
+        assertFalse(doc.canUndo)
+        assertFalse(doc.canRedo)
+
+        val beforeAdd = doc.revision
+        doc.add("C")
+        assertEquals(beforeAdd + 1, doc.revision)
+        assertFalse(doc.canUndo)
+        doc.historyLimit = 2
+        doc.add("D")
+        doc.undo()
+        assertEquals(listOf("A", "C"), doc.entries.toList())
+        assertFalse(doc.canUndo)
+    }
+
     @Test fun restorePreservesIdsAndNextIdWithoutSharingUndoBetweenNotebooks() {
         val doc = OrderedEdits<String>()
         doc.add("old note")

@@ -436,17 +436,26 @@ class Format3IntegrationTest {
                 assertEquals(listOf(1L), model.edits.snapshot().map { it.id })
                 withContext(Dispatchers.Main) { model.edits.addAll(listOf(stroke(99, 150f).value)) }
                 waitFor { !model.workspace.value.saving }
+                assertEquals("Autosave keeps the persisted edit available to undo", listOf(1L, 4L), model.edits.snapshot().map { it.id })
+                assertTrue("Autosave must retain undo history", model.edits.canUndo)
                 withContext(Dispatchers.Main) { model.edits.undo() }
                 waitFor { !model.workspace.value.saving }
                 assertEquals(listOf(1L), model.edits.snapshot().map { it.id })
+                assertTrue("Autosaved undo must retain redo history", model.edits.canRedo)
                 withContext(Dispatchers.Main) { model.edits.redo() }
                 waitFor { !model.workspace.value.saving }
+                assertEquals(listOf(1L, 4L), model.edits.snapshot().map { it.id })
+                assertTrue("Autosaved redo must retain undo history", model.edits.canUndo)
                 withContext(Dispatchers.Main) { model.closeNote() }
                 waitFor { model.workspace.value.current == null && !model.workspace.value.working }
+                assertFalse("Closing a note clears undo history", model.edits.canUndo)
+                assertFalse("Closing a note clears redo history", model.edits.canRedo)
                 assertFalse(File(folder, "format3-working/notes/${manifest.info.id}.misq").exists())
                 withContext(Dispatchers.Main) { model.openNote(manifest.info.id) }
                 waitFor { model.workspace.value.current != null && !model.ui.value.busy && !model.workspace.value.working }
                 assertEquals(listOf(1L, 4L), model.edits.snapshot().map { it.id })
+                assertFalse("Reopening saved ink does not restore undo history", model.edits.canUndo)
+                assertFalse("Reopening saved ink does not restore redo history", model.edits.canRedo)
                 assertEquals(4, model.ui.value.strokes)
                 val exported = withContext(Dispatchers.Main) { model.exportSnapshot(manifest.info.id) }
                 assertEquals(listOf(1L, 2L, 3L, 4L), exported.entries.map { it.id })

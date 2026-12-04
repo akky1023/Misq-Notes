@@ -343,10 +343,10 @@ class EditorViewModel : ViewModel() {
                     mutablePalette.value = mutablePalette.value.copy(saving = state.saving,
                         error = state.error?.let { AppMessages.text(R.string.palette_save_failed, it) } ?: mutablePalette.value.error?.takeIf { state.latest == 0L })
                 } }
-                mutablePreferences.value = toolSettings.fold(
+                applyPreferences(toolSettings.fold(
                     onSuccess = { ToolPreferencesUi(it) },
                     onFailure = { ToolPreferencesUi(error = AppMessages.text(R.string.widths_load_failed, it.localizedMessage)) },
-                )
+                ))
                 preferenceSaves = SaveQueue(viewModelScope) { value -> withContext(Dispatchers.IO) {
                     notebookStorage?.write { preferencesFile.write(value) } ?: preferencesFile.write(value)
                 } }
@@ -415,7 +415,7 @@ class EditorViewModel : ViewModel() {
             if (notebookStorage?.localSettingsEdited == false && notebookStorage?.settingsRevision == revision) {
                 mutableLibrary.value = mutableLibrary.value.copy(value = settings.first)
                 savedPalettes = settings.second; refreshPalette()
-                mutablePreferences.value = mutablePreferences.value.copy(value = settings.third)
+                applyPreferences(mutablePreferences.value.copy(value = settings.third))
             }
         }
         refreshList(finishWork = false)
@@ -654,7 +654,7 @@ class EditorViewModel : ViewModel() {
                     mutableLibrary.value = mutableLibrary.value.copy(value = value)
                     val imported = withContext(Dispatchers.IO) { SavedColors(File(storageDirectory!!, "palette.hwp")).read() to ToolPreferencesFile(File(storageDirectory!!, "tools.hwp")).read() }
                     savedPalettes = imported.first; refreshPalette()
-                    mutablePreferences.value = mutablePreferences.value.copy(value = imported.second)
+                    applyPreferences(mutablePreferences.value.copy(value = imported.second))
                     refreshList()
                 }
             } catch (e: Exception) { fail(e) }
@@ -671,7 +671,8 @@ class EditorViewModel : ViewModel() {
                     savedPalettes = SavedColors(File(directory, "palette.hwp")).read()
                 }
                 mutableLibrary.value = LibraryUi(withContext(Dispatchers.IO) { LibraryPreferencesFile(File(directory, "library.hwp")).read() })
-                mutablePreferences.value = ToolPreferencesUi(withContext(Dispatchers.IO) { ToolPreferencesFile(File(directory, "tools.hwp")).read() })
+                val tools = withContext(Dispatchers.IO) { ToolPreferencesFile(File(directory, "tools.hwp")).read() }
+                applyPreferences(ToolPreferencesUi(tools))
                 refreshPalette(); refreshStorageLocation(); refreshList()
             } catch (e: Exception) { fail(e) }
         }
@@ -1025,6 +1026,8 @@ class EditorViewModel : ViewModel() {
         updateLibrary(mutableLibrary.value.value.copy(strokeCache = mode))
         onCanvasChange?.invoke()
     }
+    internal fun undoRedoHistoryLimit(limit: Int) =
+        updatePreferences(mutablePreferences.value.value.copy(undoRedoHistoryLimit = limit))
     internal fun theme(mode: jp.handwriting.note.storage.AppThemeMode) = updateLibrary(mutableLibrary.value.value.copy(theme = mode))
     internal fun amoled(enabled: Boolean) = updateLibrary(mutableLibrary.value.value.copy(amoled = enabled))
     internal suspend fun thumbnail(id: String): android.graphics.Bitmap? = withContext(Dispatchers.IO) {
@@ -1049,9 +1052,13 @@ class EditorViewModel : ViewModel() {
     }
     internal val eraserRadius get() = mutablePreferences.value.value.eraserSize / 2f
     internal fun retryPreferences() { preferenceSaves?.request(mutablePreferences.value.value) }
+    private fun applyPreferences(state: ToolPreferencesUi) {
+        mutablePreferences.value = state
+        edits.historyLimit = state.value.undoRedoHistoryLimit
+    }
     private fun updatePreferences(value: ToolPreferences) {
         notebookStorage?.settingsEdited()
-        mutablePreferences.value = mutablePreferences.value.copy(value = value)
+        applyPreferences(mutablePreferences.value.copy(value = value))
         preferenceSaves?.request(value)
     }
     internal fun chooseLassoMode(mode: LassoMode) {

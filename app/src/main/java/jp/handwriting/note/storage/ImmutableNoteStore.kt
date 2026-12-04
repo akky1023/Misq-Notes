@@ -659,18 +659,19 @@ internal class ImmutableNoteStore(
         if (batch.isNotEmpty()) newBodies += pack(batch)
         batch = linkedMapOf(); bytes = 0
         }
+        // Keep the compatible event encoding, but omit wall-clock information from new stroke events.
         (observed + oldRows.keys.filter { it >= addedSince } + incoming.keys).forEach { id ->
             val old = oldRows[id]; val entry = incoming[id]
             if (entry == null) {
                 if (old != null) {
                     retained.remove(id)
-                    val version = MisqFile.Event(UUID.randomUUID().toString(), old.entity, old.heads, null, old.order, info.updatedAt)
+                    val version = MisqFile.Event(UUID.randomUUID().toString(), old.entity, old.heads, null, old.order)
                     events += version; removed[id] = Tombstone(id, old.entity, listOf(version.version), old.order)
                 }
             } else {
                 val dead = removed.remove(id)
                 val entity = old?.entity ?: dead?.entity ?: entry.first.storageId; val order = old?.order ?: dead?.order ?: ++lastOrder
-                val version = if (old?.ref == entry.first) null else MisqFile.Event(UUID.randomUUID().toString(), entity, old?.heads ?: dead?.heads.orEmpty(), entry.first.storageId, order, info.updatedAt)
+                val version = if (old?.ref == entry.first) null else MisqFile.Event(UUID.randomUUID().toString(), entity, old?.heads ?: dead?.heads.orEmpty(), entry.first.storageId, order)
                 if (version != null) { events += version; entities[id] = entity }
                 retained[id] = Row(entry.first, entity, entry.second.first, if (version == null) checkNotNull(old).body else newBodies.getValue(entry.first.storageId), version?.let { listOf(it.version) } ?: checkNotNull(old).heads, order)
             }

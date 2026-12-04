@@ -207,6 +207,8 @@
     <string name="stroke_cache_nearby">On screen and one screen above and below (default)</string>
     <string name="stroke_cache_all">Entire note</string>
     <string name="stroke_cache_help">Keeping more strokes improves scrolling and uses more memory. Off-screen strokes are prepared between interactions.</string>
+    <string name="undo_redo_history_limit">Undo/Redo history limit</string>
+    <string name="undo_redo_history_limit_help">History is cleared when you close the note. Set to 0 to disable history.</string>
     <string name="paper_college_ruled">College ruled</string>
     <string name="margin_color">Vertical line color</string>
     <string name="margin_width">Vertical line width: %1$s</string>

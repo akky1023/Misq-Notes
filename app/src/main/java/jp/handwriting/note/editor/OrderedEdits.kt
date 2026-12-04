@@ -3,8 +3,12 @@ package jp.handwriting.note.editor
 import java.util.TreeMap
 
 /** Main-thread document operations. An asynchronous Ink handoff never reorders edits. */
-class OrderedEdits<T : Any>(private val historyLimit: Int = 256) {
-    init { require(historyLimit > 0) }
+class OrderedEdits<T : Any>(historyLimit: Int = DEFAULT_HISTORY_LIMIT) {
+    companion object {
+        const val DEFAULT_HISTORY_LIMIT = 128
+    }
+
+    init { require(historyLimit >= 0) }
     data class Entry<T>(val id: Long, val value: T)
     private data class Edit<T>(val before: List<Entry<T>>, val after: List<Entry<T>>)
     private sealed interface Pending<T>
@@ -39,6 +43,27 @@ class OrderedEdits<T : Any>(private val historyLimit: Int = 256) {
     val canRedo: Boolean get() = !busy && redo.isNotEmpty()
     var onChange: () -> Unit = {}
     var onContentChange: (List<Entry<T>>, List<Entry<T>>) -> Unit = { _, _ -> }
+    var historyLimit: Int = historyLimit
+        set(value) {
+            require(value >= 0)
+            field = value
+            if (undo.size + redo.size > value) {
+                trimHistory()
+                onChange()
+            }
+        }
+
+    private fun trimHistory() {
+        while (undo.size + redo.size > historyLimit) {
+            // Keep the steps closest to the current state, preferring undo at equal depth.
+            if (undo.size > redo.size) {
+                undo.removeFirst()
+            } else {
+                redo.removeFirst()
+            }
+        }
+    }
+
     fun snapshot(): List<Entry<T>> = content
     internal fun indexedSnapshot(): PersistentEntries<T> = content
     fun restore(entries: List<Entry<T>>, next: Long = (entries.maxOfOrNull { it.id } ?: 0) + 1) {
@@ -90,12 +115,13 @@ class OrderedEdits<T : Any>(private val historyLimit: Int = 256) {
         (pending[id] as? Erase<T>)?.let { it.ended = true; it.canceled = canceled }
         drain()
     }
-    private fun commit(edit: Edit<T>) {
-        if (edit.before.isEmpty() && edit.after.isEmpty()) return
+    private fun commit(before: List<Entry<T>>, after: List<Entry<T>>) {
+        if (before.isEmpty() && after.isEmpty()) return
         revision++
-        undo.addLast(edit)
-        if (undo.size > historyLimit) undo.removeFirst()
         redo.clear()
+        if (historyLimit == 0) return
+        undo.addLast(Edit(before, after))
+        trimHistory()
     }
     private fun drain() {
         while (pending.isNotEmpty()) {
@@ -106,8 +132,9 @@ class OrderedEdits<T : Any>(private val historyLimit: Int = 256) {
                     if (!op.canceled) {
                         val value = checkNotNull(op.value)
                         content = content.with(id, value)
-                        onContentChange(listOf(Entry(id, value)), emptyList())
-                        commit(Edit(emptyList(), listOf(Entry(id, value))))
+                        val added = listOf(Entry(id, value))
+                        onContentChange(added, emptyList())
+                        commit(emptyList(), added)
                     }
                     pending.remove(id)
                 }
@@ -130,7 +157,7 @@ class OrderedEdits<T : Any>(private val historyLimit: Int = 256) {
                         op.removed.forEach { content = content.with(it.id, it.value) }
                         onContentChange(op.removed, emptyList())
                     }
-                    else commit(Edit(op.removed.toList(), emptyList()))
+                    else commit(op.removed.toList(), emptyList())
                     pending.remove(id)
                 }
             }
@@ -160,20 +187,20 @@ class OrderedEdits<T : Any>(private val historyLimit: Int = 256) {
         val before = values.keys.sorted().map { Entry(it, checkNotNull(content.value(it))) }
         val after = before.map { Entry(it.id, values.getValue(it.id)) }
         if (before == after) return
-        apply(before, after); commit(Edit(before, after)); onChange()
+        apply(before, after); commit(before, after); onChange()
     }
     fun delete(ids: Set<Long>) {
         check(!busy)
         val before = ids.sorted().mapNotNull { id -> content.value(id)?.let { Entry(id, it) } }
         if (before.isEmpty()) return
-        apply(before, emptyList()); commit(Edit(before, emptyList())); onChange()
+        apply(before, emptyList()); commit(before, emptyList()); onChange()
     }
     /** A pasted group is a single undo step, preserving relative order. */
     fun addAll(values: List<T>): List<Long> {
         check(!busy)
         val added = values.map { Entry(nextId++, it) }
         if (added.isEmpty()) return emptyList()
-        apply(emptyList(), added); commit(Edit(emptyList(), added)); onChange()
+        apply(emptyList(), added); commit(emptyList(), added); onChange()
         return added.map { it.id }
     }
     private fun apply(before: List<Entry<T>>, after: List<Entry<T>>) {

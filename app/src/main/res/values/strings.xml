@@ -207,6 +207,8 @@
     <string name="stroke_cache_nearby">画面内＋前後1画面（標準）</string>
     <string name="stroke_cache_all">ノート全体</string>
     <string name="stroke_cache_help">保持量を増やすとスクロールが滑らかになり、メモリ使用量が増えます。画面外の筆跡は操作の合間に準備します。</string>
+    <string name="undo_redo_history_limit">元に戻す・やり直す履歴数</string>
+    <string name="undo_redo_history_limit_help">履歴はノートを閉じると消去されます。0 にすると履歴を無効にします。</string>
     <string name="paper_college_ruled">カレッジ罫</string>
     <string name="margin_color">縦罫線の色</string>
     <string name="margin_width">縦罫線の太さ：%1$s</string>
