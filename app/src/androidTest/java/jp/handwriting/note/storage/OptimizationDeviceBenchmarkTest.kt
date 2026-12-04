@@ -2,6 +2,7 @@ package jp.handwriting.note.storage
 
 import java.util.UUID
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import android.os.Bundle
 import androidx.ink.brush.Brush
 import androidx.ink.brush.InputToolType
@@ -264,10 +265,138 @@ class OptimizationDeviceBenchmarkTest {
         }
     }
 
+    @Test fun coldOpenDenseNoteByPackLayout() = runBlocking(Dispatchers.IO) {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("measureDensePackOpen") == "true")
+        val trials = (args.getString("densePackOpenTrials") ?: "5").toInt().also { require(it in 1..10) }
+        val fetchDelayMs = (args.getString("densePackFetchDelayMs") ?: "0").toLong().also { require(it >= 0L) }
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        val directory = kotlin.io.path.createTempDirectory(context.cacheDir.toPath(), "dense-pack-open-").toFile()
+        data class Seed(val directory: File, val id: String, val packIds: Set<String>)
+        try {
+            val points = List(24) { 8000 }
+            val bodySnapshots = File(directory, "body-snapshots")
+            if (fetchDelayMs > 0) check(bodySnapshots.mkdir())
+            val (refs, batched, incremental) = run {
+                val entries = denseEntries(points)
+                val refs = entries.map { StrokeRef(it.id, it.value.storageId) }
+                fun seed(incremental: Boolean): Seed {
+                    val path = File(directory, if (incremental) "incremental" else "batched")
+                    val files = NoteFiles.open(path)
+                    val note = files.create("Dense pack opening")
+                    val repository = NoteRepository(files)
+                    if (incremental) {
+                        for ((index, entry) in entries.withIndex()) {
+                            val ref = refs[index]
+                            val edit = note.copy(strokes = listOf(ref), nextId = ref.id + 1)
+                            repository.save(NoteSnapshot(edit, listOf(entry), loadedIds = setOf(ref.id)))
+                        }
+                    } else {
+                        repository.save(NoteSnapshot(note.copy(strokes = refs, nextId = refs.last().id + 1), entries))
+                    }
+                    val store = files.format3.store
+                    val root = checkNotNull(store.current(note.info.id))
+                    val rows = root.pages.flatMap(store::rows).sortedBy { it.ref.id }
+                    assertEquals(refs, rows.map { it.ref })
+                    val packIds = rows.map { it.body.objectId }.toSet()
+                    if (incremental) assertEquals(entries.size, packIds.size)
+                    else assertTrue("Batched seed used ${packIds.size} packs", packIds.size in 1..2)
+                    if (fetchDelayMs > 0) for (id in packIds) {
+                        val snapshot = File(bodySnapshots, id)
+                        if (!snapshot.exists()) File(store.directory, "objects/$id").copyTo(snapshot)
+                        assertEquals(id.removePrefix("o-"), ContentHash.digest(snapshot))
+                    }
+                    return Seed(path, note.info.id, packIds)
+                }
+                Triple(refs, seed(incremental = false), seed(incremental = true))
+            }
+
+            fun readRecords(files: NoteFiles, id: String) = checkNotNull(files.spatial(id)).records(0f, 1000f, emptySet())
+            val expected = readRecords(NoteFiles.open(batched.directory), batched.id)
+            assertEquals(refs, expected.map { it.ref })
+            val bodyHashes = expected.map { it.bodyHash }
+            val modes = listOf("batched" to batched, "incremental" to incremental)
+            val readSamples = modes.associate { (mode, _) -> mode to mutableListOf<Double>() }
+            val openSamples = modes.associate { (mode, _) -> mode to mutableListOf<Double>() }
+            fun openForMeasurement(seed: Seed, fetches: AtomicInteger): NoteFiles = NoteFiles.open(seed.directory).also { files ->
+                if (fetchDelayMs == 0L) return@also
+                val store = files.format3.store
+                // Remove only the body packs produced by this fixture. Its head and index stay local.
+                for (id in seed.packIds) {
+                    val local = File(store.directory, "objects/$id")
+                    check(!local.exists() || (local.isFile && local.delete())) { "Could not clear fixture body pack $id" }
+                }
+                store.fetch = { id ->
+                    check(id in seed.packIds) { "Unexpected missing fixture object $id" }
+                    fetches.incrementAndGet()
+                    Thread.sleep(fetchDelayMs)
+                    File(bodySnapshots, id).inputStream()
+                }
+            }
+            repeat(trials) { trial ->
+                val order = if (trial % 2 == 0) modes else modes.asReversed()
+                for ((mode, seed) in order) {
+                    // Fresh repository and store instances exclude decoded strokes and page indexes.
+                    // The operating system's file cache is shared across the alternating trials.
+                    val openFetches = AtomicInteger()
+                    val repository = NoteRepository(openForMeasurement(seed, openFetches))
+                    val openStart = System.nanoTime()
+                    val loaded = repository.loadVisible(seed.id, 1f, ViewPosition())
+                    val openMs = (System.nanoTime() - openStart) / 1_000_000.0
+                    assertFalse(loaded.partial)
+                    assertEquals(refs, loaded.entries.map { StrokeRef(it.id, it.value.storageId) })
+                    assertEquals(bodyHashes, loaded.entries.map { it.value.verifiedBodyHash })
+                    assertEquals(points, loaded.entries.map { it.value.ink.inputs.size })
+
+                    val readFetches = AtomicInteger()
+                    val files = openForMeasurement(seed, readFetches)
+                    val readStart = System.nanoTime()
+                    val records = readRecords(files, seed.id)
+                    val readMs = (System.nanoTime() - readStart) / 1_000_000.0
+                    assertEquals(refs, records.map { it.ref })
+                    assertEquals(bodyHashes, records.map { it.bodyHash })
+                    records.zip(expected).forEach { (actual, original) -> assertArrayEquals(original.bytes, actual.bytes) }
+                    val expectedFetches = if (fetchDelayMs == 0L) 0 else seed.packIds.size
+                    assertEquals(expectedFetches, openFetches.get())
+                    assertEquals(expectedFetches, readFetches.get())
+                    readSamples.getValue(mode).add(readMs)
+                    openSamples.getValue(mode).add(openMs)
+                    instrumentation.sendStatus(0, Bundle().apply {
+                        putString("stream", "\nDENSE_PACK_OPEN trial=$trial mode=$mode packs=${seed.packIds.size} " +
+                            "fetchDelayMs=$fetchDelayMs readFetches=${readFetches.get()} openFetches=${openFetches.get()} " +
+                            "readMs=$readMs totalMs=$openMs\n")
+                    })
+                }
+            }
+            fun median(sorted: List<Double>) = (sorted[(sorted.size - 1) / 2] + sorted[sorted.size / 2]) / 2
+            for ((mode, seed) in modes) {
+                val reads = readSamples.getValue(mode).sorted()
+                val opens = openSamples.getValue(mode).sorted()
+                instrumentation.sendStatus(0, Bundle().apply {
+                    putString("stream", "\nDENSE_PACK_OPEN mode=$mode packs=${seed.packIds.size} fetchDelayMs=$fetchDelayMs " +
+                        "strokes=${refs.size} points=${points.sum()} " +
+                        "medianReadMs=${median(reads)} medianTotalMs=${median(opens)} readMs=$reads totalMs=$opens\n")
+                })
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     private fun saveDenseNote(files: NoteFiles, title: String, pointCounts: List<Int> = List(24) { 8000 }): NoteManifest {
         val base = files.create(title)
+        val entries = denseEntries(pointCounts)
+        val refs = entries.map { StrokeRef(it.id, it.value.storageId) }
+        return base.copy(strokes = refs, nextId = entries.size + 1L).also {
+            NoteRepository(files).save(NoteSnapshot(it, entries))
+        }
+    }
+
+    private fun denseEntries(pointCounts: List<Int>): List<OrderedEdits.Entry<EditorStroke>> {
         val brush = Brush.createWithColorIntArgb(StockBrushes.marker(), 0x99202b33.toInt(), 3f, .01f)
-        val entries = pointCounts.mapIndexed { index, count ->
+        return pointCounts.mapIndexed { index, count ->
             val x = 40f + index % 12 * 70
             val y = 40f + index / 12 * 40
             val inputs = MutableStrokeInputBatch()
@@ -276,10 +405,6 @@ class OptimizationDeviceBenchmarkTest {
                     y + kotlin.math.sin(point * .2f) * 12f, point * 8L, pressure = .3f + .4f * point / count)
             }
             OrderedEdits.Entry(index + 1L, EditorStroke(Stroke(brush, inputs)))
-        }
-        val refs = entries.map { StrokeRef(it.id, it.value.storageId) }
-        return base.copy(strokes = refs, nextId = entries.size + 1L).also {
-            NoteRepository(files).save(NoteSnapshot(it, entries))
         }
     }
 

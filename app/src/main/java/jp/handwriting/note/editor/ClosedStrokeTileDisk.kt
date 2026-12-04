@@ -27,6 +27,18 @@ import kotlin.math.floor
 internal class ClosedStrokeTileDisk(private val directory: File) {
     private val file = File(directory, "closed-stroke-tiles.bin")
 
+    /** A header match is only a hint to prioritize verifying a possible preview. */
+    fun mightHaveFrame(noteId: String): Boolean = try {
+        DataInputStream(file.inputStream().buffered()).use { input ->
+            input.readInt() == VERSION && input.readInt() == BuildConfig.VERSION_CODE &&
+                input.readUTF() == Build.FINGERPRINT && input.readIdentifier() == noteId
+        }
+    } catch (_: java.io.IOException) {
+        false
+    } catch (_: IllegalArgumentException) {
+        false
+    }
+
     suspend fun clear() {
         latestWrite.incrementAndGet()
         withContext(Dispatchers.IO) {

@@ -3,6 +3,7 @@ package jp.handwriting.note.storage
 import java.io.*
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.util.Collections
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
@@ -362,10 +363,58 @@ internal class ImmutableNoteStore(
     fun verifiedVisible(root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit, onePage: Boolean = false): List<VerifiedStroke> =
         readVisible(root, top, bottom, loaded, checkpoint, onePage, ::VerifiedStroke)
 
+    fun planVisible(root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit): VisibleRead =
+        VisibleRead(selectVisibleRows(root, top, bottom, loaded, checkpoint, onePage = false), checkpoint)
+
+    inner class VisibleRead internal constructor(selected: List<Row>, checkpoint: () -> Unit) {
+        /** Selected metadata in stroke-ID order. The bodies still need to be read and verified. */
+        val rows: List<Row> = Collections.unmodifiableList(selected)
+        private val packs: Map<String, List<IndexedValue<Row>>>
+        val packCount get() = packs.size
+
+        init {
+            val storageIds = HashSet<String>()
+            packs = rows.withIndex().groupBy { (_, row) ->
+                checkpoint()
+                require(storageIds.add(row.ref.storageId)) { "Duplicate stroke storage ID" }
+                row.body.objectId
+            }
+        }
+
+        fun read(checkpoint: () -> Unit): List<VerifiedStroke> {
+            val bytes = HashMap<String, ByteArray>()
+            for ((objectId, members) in packs) {
+                readOnePack(objectId, requestedBodies(members), bytes, checkpoint)
+            }
+            return rows.map { row -> VerifiedStroke(row.ref, bytes.getValue(row.ref.storageId), row.body.hash) }
+        }
+
+        suspend fun forEachVerifiedPack(
+            checkpoint: () -> Unit,
+            consume: suspend (List<IndexedValue<VerifiedStroke>>) -> Unit,
+        ) {
+            for ((objectId, members) in packs) {
+                val bytes = HashMap<String, ByteArray>()
+                readOnePack(objectId, requestedBodies(members), bytes, checkpoint)
+                checkpoint()
+                consume(members.map { (index, row) ->
+                    IndexedValue(index, VerifiedStroke(row.ref, bytes.getValue(row.ref.storageId), row.body.hash))
+                })
+            }
+        }
+
+        private fun requestedBodies(members: List<IndexedValue<Row>>): Map<String, Body> =
+            members.associate { (_, row) -> row.ref.storageId to row.body }
+    }
+
     private fun <T> readVisible(
         root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit, onePage: Boolean,
         result: (StrokeRef, ByteArray, String) -> T,
-    ): List<T> {
+    ): List<T> = readVisibleRows(selectVisibleRows(root, top, bottom, loaded, checkpoint, onePage), checkpoint, result)
+
+    private fun selectVisibleRows(
+        root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit, onePage: Boolean,
+    ): List<Row> {
         if (root.deleted) return emptyList()
         val pages = root.pages.filter { it.bottom >= top && it.top <= bottom }.sortedBy { kotlin.math.abs((it.top.toDouble() + it.bottom) / 2 - (top.toDouble() + bottom) / 2) }
         val selected = mutableListOf<Row>()
@@ -377,6 +426,9 @@ internal class ImmutableNoteStore(
         }
         selected.sortBy { it.ref.id }
         require((1 until selected.size).none { selected[it - 1].ref.id == selected[it].ref.id }) { "Duplicate visible stroke ID" }
+        return selected
+    }
+    private fun <T> readVisibleRows(selected: List<Row>, checkpoint: () -> Unit, result: (StrokeRef, ByteArray, String) -> T): List<T> {
         val wanted = uniqueBodies(selected)
         val bodies = readBodies(wanted, checkpoint)
         return selected.map { result(it.ref, bodies.getValue(it.ref.storageId), it.body.hash) }
@@ -427,27 +479,32 @@ internal class ImmutableNoteStore(
         val result = mutableMapOf<String, ByteArray>()
         wanted.entries.groupBy { it.value.objectId }.forEach { (objectId, members) ->
             val requested = members.associate { it.key to it.value }
-            val index = synchronized(packIndexes) { packIndexes[objectId] }
-            val digest = java.security.MessageDigest.getInstance("SHA-256")
-            val scanned = java.security.DigestInputStream(openObject(objectId, checkpoint).buffered(), digest).use { stream ->
-                // The index skips repeated record parsing. Every byte, including unrequested
-                // payloads and headers, still passes through the digest on every read.
-                val pack = PackReader(stream, checkpoint)
-                if (index != null && requested.size <= index.records.size / PACK_INDEX_SKIP_FACTOR) {
-                    pack.read(index, requested, result)
-                    null
-                } else pack.scan(requested, result, cacheIndex = index == null)
-            }
-            require(ContentHash.hex(digest.digest()) == objectId.removePrefix("o-")) { "Damaged body pack" }
-            require(requested.keys.all { it in result })
-            if (scanned != null) synchronized(packIndexes) { packIndexes[objectId] = scanned }
+            readOnePack(objectId, requested, result, checkpoint)
         }
         return result
     }
 
+    private fun readOnePack(objectId: String, requested: Map<String, Body>, result: MutableMap<String, ByteArray>,
+        checkpoint: () -> Unit) {
+        val index = synchronized(packIndexes) { packIndexes[objectId] }
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val scanned = java.security.DigestInputStream(openObject(objectId, checkpoint).buffered(), digest).use { stream ->
+            // The index skips repeated record parsing. Every byte, including unrequested
+            // payloads and headers, still passes through the digest on every read.
+            val pack = PackReader(stream, checkpoint)
+            if (index != null && requested.size <= index.records.size / PACK_INDEX_SKIP_FACTOR) {
+                pack.read(index, requested, result)
+                null
+            } else pack.scan(requested, result, cacheIndex = index == null)
+        }
+        require(ContentHash.hex(digest.digest()) == objectId.removePrefix("o-")) { "Damaged body pack" }
+        require(requested.keys.all { it in result })
+        if (scanned != null) synchronized(packIndexes) { packIndexes[objectId] = scanned }
+    }
+
     private class PackReader(stream: InputStream, private val checkpoint: () -> Unit) {
         private var input = DataInputStream(stream)
-        private val buffer = ByteArray(8192)
+        private val buffer by lazy(LazyThreadSafetyMode.NONE) { ByteArray(8192) }
 
         private fun consume(bytes: Long) {
             var remaining = bytes

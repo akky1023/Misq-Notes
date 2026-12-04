@@ -29,6 +29,60 @@ class Format3IntegrationTest {
             .add(androidx.ink.brush.InputToolType.STYLUS, 120f, y + 20, 20, pressure = .5f)
         return OrderedEdits.Entry(id, EditorStroke(androidx.ink.strokes.Stroke(brush, inputs)))
     }
+
+    @Test fun openingMultiplePacksRejectsCorruptionBeforePublishingAnyStrokes() = runBlocking {
+        fixture { _, storage, _, _ ->
+            val files = storage.noteFiles()
+            val store = files.format3.store
+            val note = files.create("Incrementally saved dense note")
+            val repository = NoteRepository(files)
+            val brush = androidx.ink.brush.Brush.createWithColorIntArgb(androidx.ink.brush.StockBrushes.marker(),
+                0xff202b33.toInt(), 3f, .01f)
+            fun dense(id: Long, y: Float): OrderedEdits.Entry<EditorStroke> {
+                val inputs = androidx.ink.strokes.MutableStrokeInputBatch()
+                repeat(3200) { i ->
+                    inputs.add(androidx.ink.brush.InputToolType.STYLUS, 100f + i * .02f,
+                        y + kotlin.math.sin(i * .2f) * 12, i * 8L, pressure = .3f + i % 31 * .01f)
+                }
+                return OrderedEdits.Entry(id, EditorStroke(androidx.ink.strokes.Stroke(brush, inputs)))
+            }
+            val groups = listOf(listOf(dense(1, 90f), dense(3, 90f)), listOf(dense(2, 90f), dense(4, 90f)),
+                listOf(dense(5, 90f), dense(6, 90f), stroke(7, 500f)))
+            for (group in groups) {
+                val refs = group.map { StrokeRef(it.id, it.value.storageId) }
+                repository.save(NoteSnapshot(note.copy(strokes = refs, nextId = 8L), group, loadedIds = refs.map { it.id }.toSet()))
+            }
+            val noteId = note.info.id
+            val root = checkNotNull(store.current(noteId))
+            val rows = store.find(root, (1L..7L).toSet())
+            val visible = (1L..6L).map { rows.getValue(it) }
+            assertTrue(visible.all { it.body.size >= 2048 })
+            assertEquals(3, visible.map { it.body.objectId }.toSet().size)
+            assertEquals(rows.getValue(6).body.objectId, rows.getValue(7).body.objectId)
+            val pack = File(store.directory, "objects/${rows.getValue(7).body.objectId}")
+            val position = ViewPosition(zoom = 6f)
+            java.io.RandomAccessFile(pack, "rw").use { damaged ->
+                val offset = damaged.length() - 1
+                damaged.seek(offset)
+                val original = damaged.readUnsignedByte()
+                try {
+                    damaged.seek(offset)
+                    damaged.write(original xor 1)
+                    val failure = runCatching { repository.loadVisible(noteId, 1f, position) }.exceptionOrNull()
+                    assertEquals("Damaged body pack", failure?.message)
+                    assertFalse(repository.regionPending(noteId, 0f, 1000f, emptySet()))
+                    assertFalse(repository.retainsDecodedStrokes(noteId, emptySet()))
+                } finally {
+                    damaged.seek(offset)
+                    damaged.write(original)
+                }
+            }
+            val reopened = repository.loadVisible(noteId, 1f, position)
+            assertTrue(reopened.partial)
+            assertEquals(visible.map { it.ref }, reopened.entries.map { StrokeRef(it.id, it.value.storageId) })
+            assertEquals(visible.map { it.body.hash }, reopened.entries.map { it.value.verifiedBodyHash })
+        }
+    }
     private suspend fun fixture(external: Boolean = false, secondStrokeY: Float = 10000f,
         test: suspend (File, NotebookStorage, NoteManifest, List<OrderedEdits.Entry<EditorStroke>>) -> Unit) {
         check(context.packageName == "net.neomenia.misqnotes.probe"); AppMessages.configure(context)

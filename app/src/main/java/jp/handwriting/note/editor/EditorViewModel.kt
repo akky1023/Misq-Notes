@@ -705,15 +705,17 @@ class EditorViewModel : ViewModel() {
                 val (loaded, position) = withContext(Dispatchers.IO) {
                     val position = viewPositions?.read(id)
                     notebookStorage?.keepOpen(id)
-                    val loaded = repository!!.loadVisible(id, aspect, position, viewportSize, if (disk == null) null else {
-                        info, viewport, bottom, records ->
-                        val key = StrokeTileCache.verifiedContentId(records)
-                        if (key != null) {
-                            val identities = records.map { StrokeTileCache.StrokeIdentity(it.ref.id, it.ref.storageId) }
-                            val frame = disk.readPreview(id, key, viewport, bottom, identities)
-                            if (frame != null) mutableOpeningNotePreview.value = OpeningNotePreview(info.paper, frame)
-                        }
-                    })
+                    val loaded = repository!!.loadVisible(id, aspect, position, viewportSize,
+                        if (disk?.mightHaveFrame(id) == true) {
+                            { info, viewport, bottom, records ->
+                                val key = StrokeTileCache.verifiedContentId(records)
+                                if (key != null) {
+                                    val identities = records.map { StrokeTileCache.StrokeIdentity(it.ref.id, it.ref.storageId) }
+                                    val frame = disk.readPreview(id, key, viewport, bottom, identities)
+                                    if (frame != null) mutableOpeningNotePreview.value = OpeningNotePreview(info.paper, frame)
+                                }
+                            }
+                        } else null)
                     loaded to position
                 }
                 openingDiskTiles = mutableOpeningNotePreview.value?.frame

@@ -29,6 +29,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -186,24 +187,68 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         val bottom = if (viewportSize == null) top + Viewport.WIDTH * aspect / viewport.zoom
             else top + viewportSize.second / (viewportSize.first / Viewport.WIDTH * viewport.zoom)
         val context = currentCoroutineContext()
-        // Even a cache hit must verify the current on-disk pack and each requested body.
-        val records = source.records(top, bottom, emptySet()) { context.ensureActive() }
-        val entries = if (previous == null) coroutineScope {
-            val preview = if (onVerified != null && !source.recovered && records.any(::isDenseInk)) {
-                launch { onVerified(manifest.info, viewport, bottom, records) }
-            } else null
-            try {
-                decodeVisible(records, openingViewport = true)
-            } finally {
-                // A late cache read should not delay the editable frame.
-                preview?.cancel()
-            }
-        } else reuseDecodedViewport(records, previous)
+        val checkpoint = { context.ensureActive() }
+        val entries = if (previous == null && onVerified == null && !source.recovered) {
+            val plan = source.plan(top, bottom, emptySet(), checkpoint)
+            if (canOverlapDecode(plan)) decodeVerifiedPacks(plan)
+            else decodeVisible(plan.read(checkpoint), openingViewport = true)
+        } else {
+            // Even a cache hit verifies the whole pack and each requested body.
+            val records = source.records(top, bottom, emptySet(), checkpoint)
+            if (previous != null) reuseDecodedViewport(records, previous)
+            else decodeOpenViewport(records, onVerified?.takeUnless { source.recovered }?.let { preview ->
+                suspend { preview(manifest.info, viewport, bottom, records) }
+            })
+        }
         context.ensureActive()
         retainDecodedViewport(id, entries)
         synchronized(this) { spatialSource = source }
         LoadedNote(manifest, entries, source.recovered, partial = entries.size < manifest.strokes.size,
             contentBottom = source.bottom, immutableRevisionId = source.revisionId)
+    }
+
+    private suspend fun decodeOpenViewport(
+        records: List<ImmutableNoteStore.VerifiedStroke>,
+        onVerified: (suspend () -> Unit)?,
+    ): List<OrderedEdits.Entry<EditorStroke>> = coroutineScope {
+        val preview = if (onVerified != null && records.any(::isDenseInk)) launch { onVerified() } else null
+        try {
+            decodeVisible(records, openingViewport = true)
+        } finally {
+            // A late cache read should not delay the editable frame.
+            preview?.cancel()
+        }
+    }
+
+    private fun canOverlapDecode(plan: ImmutableNoteStore.VisibleRead): Boolean =
+        plan.packCount > 1 && plan.rows.count { it.body.size >= DENSE_INK_BYTES } >= VISIBLE_DECODE_WORKERS &&
+            plan.rows.all { it.body.size <= MAX_PIPELINED_BODY_BYTES }
+
+    private suspend fun decodeVerifiedPacks(
+        plan: ImmutableNoteStore.VisibleRead,
+    ): List<OrderedEdits.Entry<EditorStroke>> = coroutineScope {
+        val jobs = Channel<IndexedValue<ImmutableNoteStore.VerifiedStroke>>(Channel.RENDEZVOUS)
+        val entries = arrayOfNulls<OrderedEdits.Entry<EditorStroke>>(plan.rows.size)
+        val decoders = List(minOf(openingDecodeWorkers, entries.size)) {
+            async(visibleDecodeDispatcher) {
+                for ((index, record) in jobs) {
+                    ensureActive()
+                    entries[index] = decodeVerifiedStroke(record)
+                }
+            }
+        }
+        try {
+            val context = currentCoroutineContext()
+            plan.forEachVerifiedPack({ context.ensureActive() }) { pack ->
+                // Each handoff waits for a free worker. The reader holds one
+                // verified pack while other packs' strokes are decoded.
+                for (record in pack) jobs.send(record)
+            }
+        } finally {
+            jobs.close()
+        }
+        decoders.awaitAll()
+        entries.map { checkNotNull(it) }
     }
 
     private suspend fun reuseDecodedViewport(
@@ -270,11 +315,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         suspend fun decode(record: ImmutableNoteStore.VerifiedStroke): OrderedEdits.Entry<EditorStroke> {
             currentCoroutineContext().ensureActive()
             checkpoint()
-            val (ref, bytes, bodyHash) = record
-            val stroke = decodeStroke(ref.storageId, bytes).withVerifiedBodyHash(bodyHash)
-            // The main thread needs the bounds to insert each stroke in the spatial index.
-            stroke.bounds
-            return OrderedEdits.Entry(ref.id, stroke)
+            return decodeVerifiedStroke(record)
         }
         val dense = records.any(::isDenseInk)
         // Keep the wider worker pool for expensive foreground opens. Prefetch
@@ -309,6 +350,14 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         }
         checkpoint()
         entries
+    }
+
+    private fun decodeVerifiedStroke(record: ImmutableNoteStore.VerifiedStroke): OrderedEdits.Entry<EditorStroke> {
+        val (ref, bytes, bodyHash) = record
+        val stroke = decodeStroke(ref.storageId, bytes).withVerifiedBodyHash(bodyHash)
+        // Prepare the spatial index bounds off the main thread.
+        stroke.bounds
+        return OrderedEdits.Entry(ref.id, stroke)
     }
     internal suspend fun loadNextRegion(id: String, top: Float, bottom: Float, loaded: Set<Long>,
         checkpoint: () -> Unit): List<OrderedEdits.Entry<EditorStroke>> {
@@ -404,6 +453,7 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     companion object {
         private const val VISIBLE_DECODE_WORKERS = 4
         private const val DENSE_INK_BYTES = 2048
+        private const val MAX_PIPELINED_BODY_BYTES = 4 * 1024 * 1024
         private const val MAX_CACHED_VIEWPORTS = 4
         private const val MAX_CACHED_STROKES = 4096
         private const val MAX_CACHED_POINTS = 256_000L
