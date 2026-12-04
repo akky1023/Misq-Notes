@@ -7,6 +7,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.test.platform.app.InstrumentationRegistry
 import jp.handwriting.note.AppMessages
+import jp.handwriting.note.R
 import jp.handwriting.note.editor.*
 import java.io.File
 import java.util.UUID
@@ -16,6 +17,135 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Format3OnlyStorageTest {
+    @Test fun selectingCurrentExternalFolderListsOnceForPublicationAndReceive() = runBlocking {
+        withDestination { context, folder, scope, provider, tree ->
+            val storage = NotebookStorage(context, folder, scope)
+            storage.initialize()
+            val local = storage.noteFiles().create("Local note")
+            val peer = ImmutableNoteStore(File(folder, "peer"))
+            val incoming = peer.create(NoteInfo(UUID.randomUUID().toString(), "Peer note", 0, 0))
+            ImmutableNoteTransport(peer, PackedDocumentFiles(context.contentResolver, tree, "misq-v3")).publish(incoming)
+            val settings = LibraryPreferencesFile(File(folder, "library.hwp"))
+            val grid = !settings.read().grid
+            var flushes = 0
+            var updates = 0
+            storage.beforeExternalSave = {
+                flushes++
+                settings.write(settings.read().copy(grid = grid))
+            }
+            storage.onRemoteUpdate = { updates++ }
+            val treeId = DocumentsContract.getTreeDocumentId(tree)
+            fun count(mode: String) = context.contentResolver.call(provider, "test-count-format3-queries", treeId,
+                android.os.Bundle().apply { putString("mode", mode) })!!.getInt("count")
+            count("start")
+            try {
+                storage.change(tree)
+                assertTrue(storage.awaitSync())
+                assertEquals(2, count("read"))
+                assertEquals(1, flushes)
+                assertEquals(1, updates)
+                assertEquals(grid, settings.read().grid)
+                assertFalse(File(folder, ".notes-pending").exists())
+                val reopened = NotebookStorage(context, folder, scope)
+                assertTrue(reopened.initialize())
+                val stored = reopened.noteFiles().format3.store
+                assertNotNull(stored.current(local.info.id))
+                assertEquals(incoming.id, stored.current(incoming.info.id)?.id)
+            } finally { count("stop") }
+        }
+    }
+
+    @Test fun failedInitialExternalPublicationKeepsPendingAndSkipsReceiveUpdate() = runBlocking {
+        withDestination { context, folder, scope, provider, tree ->
+            val storage = NotebookStorage(context, folder, scope)
+            storage.initialize()
+            val local = storage.noteFiles().create("Local note")
+            var updates = 0
+            storage.onRemoteUpdate = { updates++ }
+            fun failWrites(fail: Boolean) = context.contentResolver.call(provider, "test-fail-writes", null,
+                android.os.Bundle().apply { putBoolean("fail", fail) })
+            failWrites(true)
+            try {
+                val error = runCatching { storage.change(tree) }.exceptionOrNull()
+                assertEquals(AppMessages.text(R.string.wait_note), error?.message)
+                assertEquals(0, updates)
+                assertTrue(File(folder, ".notes-pending").exists())
+                assertTrue(storage.contains(local.info.id))
+                assertEquals(tree, storage.uri)
+            } finally { failWrites(false) }
+        }
+    }
+
+    @Test fun initialReceiveFailureStillAcknowledgesSuccessfulPublication() = runBlocking {
+        withDestination { context, folder, scope, _, tree ->
+            val storage = NotebookStorage(context, folder, scope)
+            storage.initialize()
+            val local = storage.noteFiles().create("Local note")
+            val peer = ImmutableNoteStore(File(folder, "peer"))
+            val incoming = peer.create(NoteInfo(UUID.randomUUID().toString(), "Incomplete note", 0, 0))
+            val remote = PackedDocumentFiles(context.contentResolver, tree, "misq-v3")
+            ImmutableNoteTransport(peer, remote).publish(incoming)
+            remote.delete(remote.names().single { it.startsWith("seal-${incoming.id.removePrefix("o-")}-") })
+            var updates = 0
+            storage.onRemoteUpdate = { updates++ }
+
+            val error = runCatching { storage.change(tree) }.exceptionOrNull()
+            assertEquals("Incomplete incoming state; previous state has been retained", error?.message)
+            assertEquals(1, updates)
+            assertFalse(File(folder, ".notes-pending").exists())
+            assertFalse(storage.contains(incoming.info.id))
+            assertFalse(storage.awaitSync())
+            assertTrue(remote.names().any { it.startsWith("commit-${local.info.id}-") })
+        }
+    }
+
+    @Test fun noteSavedDuringDestinationSelectionIsIncludedBeforeSelectionReturns() = runBlocking {
+        withDestination { context, folder, scope, provider, tree ->
+            val storage = NotebookStorage(context, folder, scope)
+            storage.initialize()
+            val initial = storage.noteFiles().create("Initial note")
+            val peer = ImmutableNoteStore(File(folder, "peer"))
+            val incoming = peer.create(NoteInfo(UUID.randomUUID().toString(), "Peer note", 0, 0))
+            val remote = PackedDocumentFiles(context.contentResolver, tree, "misq-v3")
+            ImmutableNoteTransport(peer, remote).publish(incoming)
+            fun holdReads(hold: Boolean) = context.contentResolver.call(provider, "test-hold-reads", null,
+                android.os.Bundle().apply { putBoolean("hold", hold) })
+            holdReads(true)
+            val selection = async(Dispatchers.IO) { storage.change(tree) }
+            try {
+                withTimeout(10000) {
+                    while (context.contentResolver.call(provider, "test-read-waiting", null, null)?.getBoolean("waiting") != true) delay(5)
+                }
+                val concurrent = storage.write { storage.noteFiles().create("Concurrent note") }
+                holdReads(false)
+                withTimeout(30000) { selection.await() }
+                assertTrue(storage.awaitSync())
+                assertEquals(setOf(initial.info.id, concurrent.info.id, incoming.info.id), storage.noteFiles().list().map { it.id }.toSet())
+                assertTrue(remote.names().any { it.startsWith("commit-${concurrent.info.id}-") })
+                assertFalse(File(folder, ".notes-pending").exists())
+            } finally {
+                holdReads(false)
+                selection.cancelAndJoin()
+            }
+        }
+    }
+
+    private suspend fun withDestination(test: suspend (Context, File, CoroutineScope, Uri, Uri) -> Unit) =
+        isolated { context, folder, scope ->
+            val resolver = context.contentResolver
+            val provider = Uri.parse("content://net.neomenia.misqnotes.probe.tests.working-set")
+            @Suppress("DEPRECATION")
+            val tree = checkNotNull(resolver.call(provider, "test-new-tree", null, null)?.getParcelable<Uri>("tree"))
+            val grant = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            resolver.takePersistableUriPermission(tree, grant)
+            try { test(context, folder, scope, provider, tree) }
+            finally {
+                val root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+                DocumentsContract.deleteDocument(resolver, root)
+                runCatching { resolver.releasePersistableUriPermission(tree, grant) }
+            }
+        }
+
     private suspend fun slowRemoteStartup(editSettings: Boolean, openNote: Boolean = false) = isolated { context, folder, scope ->
         val provider = Uri.parse("content://net.neomenia.misqnotes.probe.tests.working-set")
         fun control(method: String, hold: Boolean = false) = context.contentResolver.call(provider, method, null,
@@ -84,6 +214,68 @@ class Format3OnlyStorageTest {
     @Test fun settingsChangedDuringStartupSyncKeepTheirLatestValue() = runBlocking { slowRemoteStartup(true) }
     @Test fun noteOpenedDuringStartupSyncStaysOpenAndReceivesNewNotesAfterClosing() = runBlocking { slowRemoteStartup(false, true) }
 
+    @Test fun unchangedExternalHeadsKeepTheirLocalFilesAndRecoverADamagedHead() = runBlocking {
+        isolated { context, folder, scope ->
+            val provider = Uri.parse("content://net.neomenia.misqnotes.probe.tests.working-set")
+            @Suppress("DEPRECATION")
+            val tree = checkNotNull(context.contentResolver.call(provider, "test-new-tree", null, null))
+                .getParcelable<Uri>("tree")!!
+            val grant = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            context.contentResolver.takePersistableUriPermission(tree, grant)
+            try {
+                val storage = NotebookStorage(context, folder, scope)
+                storage.initialize()
+                val files = storage.noteFiles()
+                val notes = List(32) { files.create("Sync note $it").info.id }
+                storage.change(tree)
+                val heads = File(files.format3.store.directory, "heads")
+                val stableFiles = (notes + Format3Library.SETTINGS_ID).map { File(heads, it) }
+                val settingsFiles = listOf("library.hwp", "library.json", "palette.hwp", "tools.hwp").map { File(folder, it) }
+                val timestamp = 1_700_000_000_000L
+                (stableFiles + settingsFiles).forEach { assertTrue(it.setLastModified(timestamp)) }
+
+                val samples = List(3) {
+                    val started = android.os.SystemClock.elapsedRealtime()
+                    storage.initializeRemote()
+                    val elapsed = android.os.SystemClock.elapsedRealtime() - started
+                    assertTrue(storage.awaitSync())
+                    elapsed
+                }.sorted()
+                val rewritten = stableFiles.count { it.lastModified() != timestamp }
+                val rewrittenSettings = settingsFiles.count { it.lastModified() != timestamp }
+                InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply {
+                    putString("stream", "\nSTABLE_HEADS notes=${notes.size} rewritten=$rewritten settingsRewritten=$rewrittenSettings medianMs=${samples[1]} samplesMs=$samples\n")
+                })
+                assertEquals("An unchanged remote revision should keep the committed head", 0, rewritten)
+                assertEquals("Identical settings should keep their existing files", 0, rewrittenSettings)
+
+                val palette = settingsFiles.single { it.name == "palette.hwp" }
+                val paletteBytes = palette.readBytes()
+                palette.copyTo(File(palette.path + ".bak"), overwrite = true)
+                palette.writeBytes(byteArrayOf(7))
+                storage.initializeRemote()
+                assertTrue(storage.awaitSync())
+                assertArrayEquals(paletteBytes, palette.readBytes())
+
+                val damaged = stableFiles.first()
+                val backup = File(heads, "${damaged.name}.bak")
+                val original = NoteFiles.readEnvelope(damaged)
+                damaged.copyTo(backup, overwrite = true)
+                damaged.writeBytes(byteArrayOf(7))
+                checkNotNull(files.format3.store.current(damaged.name))
+                assertTrue(storage.recovered)
+                storage.initializeRemote()
+                assertTrue(storage.awaitSync())
+                assertArrayEquals(original, NoteFiles.readEnvelope(damaged))
+                assertFalse(files.format3.store.recovered(damaged.name))
+                assertFalse(storage.recovered)
+            } finally {
+                DocumentsContract.deleteDocument(context.contentResolver, DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree)))
+                runCatching { context.contentResolver.releasePersistableUriPermission(tree, grant) }
+            }
+        }
+    }
+
     private suspend fun isolated(test: suspend (Context, File, CoroutineScope) -> Unit) {
         val base = InstrumentationRegistry.getInstrumentation().targetContext
         AppMessages.configure(base)
@@ -131,7 +323,7 @@ class Format3OnlyStorageTest {
             assertEquals(manifest, MisqFile(exported, readOnlyAlias = true).index().manifest)
             restored.delete(manifest.info.id)
             assertFalse(restarted.contains(manifest.info.id))
-            assertTrue(manifest.info.id in restarted.deletedNoteIds())
+            assertTrue(manifest.info.id in restored.listWithDeleted().deleted)
         }
     }
     @Test fun editorCanCreateAndCloseItsFirstNoteWithoutALegacyListCache() = runBlocking {

@@ -26,18 +26,29 @@ internal data class LibraryPreferences(val folders: List<NoteFolder> = emptyList
     val theme: AppThemeMode = AppThemeMode.SYSTEM, val amoled: Boolean = false,
     val strokeCache: StrokeCacheMode = StrokeCacheMode.NEARBY,
     val previewOnRight: Boolean = false, val previewWidthDp: Float = 0f, val previewHandlePosition: Float = 0.5f) {
+    private val foldersById: Map<String, NoteFolder>
+
     init {
         require(previewWidthDp.isFinite() && previewWidthDp >= 0f)
         require(previewHandlePosition.isFinite() && previewHandlePosition in 0f..1f)
         require(folders.size <= 10000 && locations.size <= 100000)
-        val ids = folders.map { it.id }.toSet()
+        foldersById = folders.associateBy { it.id }
+        val ids = foldersById.keys
         require(ids.size == folders.size)
         folders.forEach { folder ->
             require(UUID.fromString(folder.id).toString() == folder.id)
             NoteFiles.validTitle(folder.name)
             require(folder.parent == null || folder.parent in ids)
-            val seen = mutableSetOf(folder.id); var parent = folder.parent
-            while (parent != null) { require(seen.add(parent)); parent = folders.first { it.id == parent }.parent }
+        }
+        val visited = HashMap<String, Int>()
+        folders.forEachIndexed { index, folder ->
+            var id: String? = folder.id
+            while (id != null) {
+                val previous = visited.putIfAbsent(id, index)
+                require(previous != index)
+                if (previous != null) break
+                id = foldersById.getValue(id).parent
+            }
         }
         locations.forEach { (note, folder) -> require(UUID.fromString(note).toString() == note && folder in ids) }
         require(sorts.size <= 10001 && orders.size <= 10001)
@@ -46,8 +57,14 @@ internal data class LibraryPreferences(val folders: List<NoteFolder> = emptyList
         orders.forEach { (_, notes) -> require(notes.distinct().size == notes.size); notes.forEach { require(UUID.fromString(it).toString() == it) } }
     }
     fun path(id: String): String {
-        val folder = folders.first { it.id == id }
-        return folder.parent?.let { path(it) + " / " } .orEmpty() + folder.name
+        val names = ArrayList<String>()
+        var current: String? = id
+        while (current != null) {
+            val folder = foldersById.getValue(current)
+            names.add(folder.name)
+            current = folder.parent
+        }
+        return names.asReversed().joinToString(" / ")
     }
     fun added(name: String, parent: String?): LibraryPreferences = copy(folders = folders + NoteFolder(UUID.randomUUID().toString(), NoteFiles.validTitle(name), parent))
     fun sortFor(folder: String?) = sorts[folder.orEmpty()] ?: NoteSort.UPDATED_DESC
@@ -110,7 +127,7 @@ internal class LibraryPreferencesFile(private val file: File) {
             out.writeFloat(value.previewWidthDp)
             out.writeFloat(value.previewHandlePosition)
         } }.toByteArray()
-        NoteFiles.atomicWrite(file, bytes)
+        NoteFiles.atomicWrite(file, bytes, skipUnchanged = true)
         LibraryJson.write(File(file.parentFile, "library.json"), value)
     }
     private fun decode(bytes: ByteArray): LibraryPreferences = DataInputStream(ByteArrayInputStream(bytes)).use { input ->

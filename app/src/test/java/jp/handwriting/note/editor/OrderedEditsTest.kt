@@ -4,6 +4,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class OrderedEditsTest {
+    @Test fun saveSnapshotSelectsChangedIdsInOrderWithoutReadingLaterEdits() {
+        val doc = OrderedEdits<String>()
+        doc.restore((1L..1000L).map { OrderedEdits.Entry(it, "original $it") })
+        val captured = doc.indexedSnapshot()
+        doc.delete(setOf(12L, 30L))
+        val added = doc.reserveStroke()
+        doc.resolveStroke(added, "new")
+
+        val sparse = setOf(900L, added, 12L)
+        assertEquals(listOf(12L, 900L), captured.selected(sparse).map { it.id })
+        assertEquals(listOf(900L, added), doc.indexedSnapshot().selected(sparse).map { it.id })
+        val many = (1000L downTo 1L step 3).toSet()
+        assertEquals(captured.filter { it.id in many }, captured.selected(many))
+        assertTrue(captured.selected(emptySet()).isEmpty())
+    }
+
     @Test fun externalAppendSurvivesLocalUndoAndRedo() {
         val doc = OrderedEdits<String>()
         doc.addAll(listOf("local"))
@@ -66,6 +82,27 @@ class OrderedEditsTest {
         doc.undo()
         assertEquals(listOf("A"), doc.entries.toList())
     }
+
+    @Test fun delayedStrokePreparationSeesOnlyEarlierEditsAndIsNotRerunOnRedo() {
+        val doc = OrderedEdits<String>()
+        val heading = doc.reserveStroke()
+        val underline = doc.reserveStroke()
+        val laterInk = doc.reserveStroke()
+        var prepared = 0
+        doc.resolveStroke(laterInk, "later ink")
+        doc.resolveStroke(underline, "underline") { line ->
+            prepared++
+            assertEquals(listOf("heading"), doc.entries.toList())
+            "$line marked"
+        }
+        assertEquals(0, prepared)
+        doc.resolveStroke(heading, "heading")
+        assertEquals(listOf("heading", "underline marked", "later ink"), doc.entries.toList())
+        repeat(2) { doc.undo() }
+        doc.redo()
+        assertEquals(listOf("heading", "underline marked"), doc.entries.toList())
+        assertEquals(1, prepared)
+    }
     @Test fun eraserWaitsForPendingInkAndIsOneUndoOperation() {
         val doc = OrderedEdits<String>()
         doc.add("A")
@@ -127,6 +164,59 @@ class OrderedEditsTest {
         doc.undo(); doc.undo(); doc.undo()
         assertEquals(listOf("A"), doc.entries.toList())
     }
+
+    @Test fun defaultLimitKeeps128UndoAndRedoSteps() {
+        val doc = OrderedEdits<String>()
+        val strokes = List(130) { "stroke $it" }
+        strokes.forEach { doc.add(it) }
+        repeat(129) { doc.undo() }
+        assertEquals(strokes.take(2), doc.entries.toList())
+        assertFalse(doc.canUndo)
+        repeat(129) { doc.redo() }
+        assertEquals(strokes, doc.entries.toList())
+        assertFalse(doc.canRedo)
+    }
+
+    @Test fun reducingLimitKeepsTheClosestUndoAndRedoStepsWithinOneCapacity() {
+        val doc = OrderedEdits<String>()
+        listOf("A", "B", "C", "D").forEach { doc.add(it) }
+        doc.undo()
+        doc.undo()
+        doc.redo()
+
+        doc.historyLimit = 2
+        assertTrue(doc.canUndo)
+        assertTrue(doc.canRedo)
+        doc.historyLimit = 1
+        assertTrue(doc.canUndo)
+        assertFalse(doc.canRedo)
+        doc.undo()
+        assertEquals(listOf("A", "B"), doc.entries.toList())
+        assertFalse(doc.canUndo)
+        doc.redo()
+        assertEquals(listOf("A", "B", "C"), doc.entries.toList())
+    }
+
+    @Test fun zeroLimitDisablesHistoryWithoutDisablingEdits() {
+        val doc = OrderedEdits<String>()
+        doc.add("A")
+        doc.add("B")
+        doc.undo()
+        doc.historyLimit = 0
+        assertFalse(doc.canUndo)
+        assertFalse(doc.canRedo)
+
+        val beforeAdd = doc.revision
+        doc.add("C")
+        assertEquals(beforeAdd + 1, doc.revision)
+        assertFalse(doc.canUndo)
+        doc.historyLimit = 2
+        doc.add("D")
+        doc.undo()
+        assertEquals(listOf("A", "C"), doc.entries.toList())
+        assertFalse(doc.canUndo)
+    }
+
     @Test fun restorePreservesIdsAndNextIdWithoutSharingUndoBetweenNotebooks() {
         val doc = OrderedEdits<String>()
         doc.add("old note")

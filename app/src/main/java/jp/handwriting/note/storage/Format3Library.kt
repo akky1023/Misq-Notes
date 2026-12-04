@@ -4,41 +4,66 @@ import java.io.File
 import java.util.UUID
 import jp.handwriting.note.editor.ViewPosition
 
+internal data class NoteListing(val notes: List<NoteSummary>, val deleted: Set<String>)
+
 /** Application facade. It keeps daily edits on shared packs; MISQ0002 is an export boundary. */
 internal class Format3Library(val store: ImmutableNoteStore, private val notes: File) {
     fun contains(id: String) = store.current(id)?.deleted == false
     fun manifest(id: String) = store.manifest(checkNotNull(store.current(id)).also { check(!it.deleted) })
-    fun summaries() = store.ids().filter { it != SETTINGS_ID }.mapNotNull { id ->
-        try {
-        val root = checkNotNull(store.current(id)); if (root.deleted) return@mapNotNull null
-        NoteSummary(id, root.info.title, root.info.updatedAt, root.count, createdAt = root.info.createdAt, paper = root.info.paper,
-            thumbnail = File(notes, "${root.info.id}/thumbnail-v2.png").takeIf { it.exists() }?.path)
-        } catch (_: Exception) { NoteSummary(id, jp.handwriting.note.AppMessages.text(jp.handwriting.note.R.string.unreadable_note), 0, 0,
-            problem = jp.handwriting.note.AppMessages.text(jp.handwriting.note.R.string.note_data_read_failed)) }
-    }.sortedByDescending { it.updatedAt }
-    fun create(title: String, paper: NotePaper, now: Long): NoteManifest {
-        val root = store.create(NoteInfo(UUID.randomUUID().toString(), NoteFiles.validTitle(title), now, now, paper = paper))
-        store.install(root, validate = false)
+    fun listing(): NoteListing {
+        val deleted = mutableSetOf<String>()
+        val summaries = store.ids().mapNotNull { id ->
+            if (id == SETTINGS_ID) return@mapNotNull null
+            try {
+                val root = checkNotNull(store.current(id))
+                if (root.deleted) {
+                    deleted.add(id)
+                    return@mapNotNull null
+                }
+                NoteSummary(id, root.info.title, root.info.updatedAt, root.count, createdAt = root.info.createdAt, paper = root.info.paper,
+                    thumbnail = File(notes, "$id/thumbnail-v2.png").takeIf { it.exists() }?.path)
+            } catch (_: Exception) {
+                NoteSummary(id, jp.handwriting.note.AppMessages.text(jp.handwriting.note.R.string.unreadable_note), 0, 0,
+                    problem = jp.handwriting.note.AppMessages.text(jp.handwriting.note.R.string.note_data_read_failed))
+            }
+        }
+        return NoteListing(summaries.sortedByDescending { it.updatedAt }, deleted)
+    }
+    fun create(title: String, paper: NotePaper, now: Long, id: String = UUID.randomUUID().toString()): NoteManifest {
+        val info = NoteInfo(id, NoteFiles.validTitle(title), now, now, paper = paper)
+        val root = store.installEdit { store.create(info) }
         return store.manifest(root)
     }
     fun save(note: NoteManifest, placements: Map<String, StrokePlacement>, loaded: Set<Long>? = null,
         addedSince: Long = Long.MAX_VALUE, encode: (String) -> ByteArray) {
         val base = checkNotNull(store.current(note.info.id)); check(!base.deleted)
         val observed = loaded ?: store.manifest(base).strokes.map { it.id }.toSet()
-        val old = store.find(base, note.strokes.map { it.id }.toSet())
+        val ids = note.strokes.map { it.id }.toSet()
+        val appending = loaded != null && addedSince == Long.MAX_VALUE && ids.isNotEmpty() &&
+            ids.all { it >= base.nextId } && observed.all { it >= base.nextId }
+        val old = store.find(base, ids, appending)
         val entries = note.strokes.map { ref ->
             val prior = old[ref.id]
             val p = placements[ref.storageId] ?: prior?.takeIf { it.ref == ref }?.placement ?: error("Missing placement for changed stroke")
             ref to (p to if (prior?.ref == ref) ByteArray(0) else encode(ref.storageId))
         }
-        store.installEdit { store.edit(base, note.info, note.nextId, observed, entries, addedSince) }
+        store.installEdit { store.edit(base, note.info, note.nextId, observed, entries, addedSince, appending) }
     }
+    fun prepareEditSession(id: String, openingRootId: String): ImmutableNoteStore.Root {
+        val base = store.root(openingRootId)
+        val draft = checkNotNull(store.current(id))
+        return store.batchObjectNames { store.squashEditSession(base, draft) }
+    }
+    fun installEditSession(root: ImmutableNoteStore.Root, openingRootId: String) = store.installEditSession(root, openingRootId)
+
     fun rename(id: String, title: String) {
         val root = checkNotNull(store.current(id))
-        val next = store.edit(root, root.info.copy(title = NoteFiles.validTitle(title), updatedAt = System.currentTimeMillis()), root.nextId, emptySet(), emptyList())
-        store.install(next, validate = false)
+        val info = root.info.copy(title = NoteFiles.validTitle(title), updatedAt = System.currentTimeMillis())
+        store.installEdit { store.edit(root, info, root.nextId, emptySet(), emptyList()) }
     }
-    fun delete(id: String) { store.current(id)?.let { store.install(store.remove(it), validate = false) } }
+    fun delete(id: String) {
+        store.current(id)?.let { root -> store.installEdit { store.remove(root) } }
+    }
     fun <T> read(id: String, refs: List<StrokeRef>, decode: (StrokeRef, ByteArray) -> T): List<T> =
         store.read(checkNotNull(store.current(id)), refs).map { (ref, bytes) -> decode(ref, bytes) }
     fun stroke(id: String, storageId: String): ByteArray {
@@ -99,7 +124,7 @@ internal class Format3Library(val store: ImmutableNoteStore, private val notes: 
         if (store.recovered(id)) return // A disposable preview cannot acknowledge recovery of an older head.
         if (expectedRevision != null && root.id != expectedRevision) return
         if (root.thumbnail == "o-${ContentHash.digest(bytes)}" && root.thumbnailKey == store.previewKey(root)) return
-        store.install(store.saveThumbnail(root, bytes), validate = false)
+        store.installEdit { store.saveThumbnail(root, bytes) }
     }
     fun source(id: String): SpatialNoteSource? = store.current(id)?.takeIf { !it.deleted }?.let { SpatialNoteSource(store, it, store.recovered(id)) }
     companion object { const val SETTINGS_ID = "00000000-0000-0000-0000-000000000003" }

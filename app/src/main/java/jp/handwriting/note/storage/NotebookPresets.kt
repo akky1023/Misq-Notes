@@ -7,8 +7,8 @@ internal data class NotebookPresets(val paper: NotePaper, val palettes: SavedPal
     val penWidths: List<Int>, val highlighterWidths: List<Int>, val eraserWidths: List<Int>) {
     fun applyTo(tools: ToolPreferences) = tools.copy(widths = penWidths, highlighterWidths = highlighterWidths, eraserWidths = eraserWidths)
     companion object {
-        fun write(file: File, paper: NotePaper, palettes: SavedPalettes, tools: ToolPreferences) {
-            val bytes = ByteArrayOutputStream().also { buffer -> DataOutputStream(buffer).use { out ->
+        fun encode(paper: NotePaper, palettes: SavedPalettes, tools: ToolPreferences): ByteArray =
+            ByteArrayOutputStream().also { buffer -> DataOutputStream(buffer).use { out ->
                 out.writeInt(2)
                 out.writeInt(paper.color); out.writeInt(paper.pattern.ordinal); out.writeInt(paper.lineColor); out.writeInt(paper.spacing); out.writeFloat(paper.lineWidth); paper.writeMargin(out)
                 for (colors in listOf(palettes.pen, palettes.highlighter)) {
@@ -16,8 +16,6 @@ internal data class NotebookPresets(val paper: NotePaper, val palettes: SavedPal
                 }
                 listOf(tools.widths, tools.highlighterWidths, tools.eraserWidths).forEach { it.forEach(out::writeInt) }
             } }.toByteArray()
-            NoteFiles.atomicWrite(file, bytes)
-        }
         fun read(file: File): NotebookPresets = decode(NoteFiles.readEnvelope(file))
         fun decode(bytes: ByteArray): NotebookPresets = DataInputStream(ByteArrayInputStream(bytes)).use { input ->
             val version = input.readInt(); require(version in 1..2)

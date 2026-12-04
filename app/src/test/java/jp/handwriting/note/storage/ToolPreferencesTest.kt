@@ -25,8 +25,8 @@ class ToolPreferencesTest {
         ToolPreferencesFile(file).write(value)
         assertEquals(value, ToolPreferencesFile(file).read())
         val current = NoteFiles.readEnvelope(file)
-        // Version 9 omits the lasso mode, media preferences, and shape preferences.
-        val previous = current.copyOf(current.size - 8)
+        // Version 9 omits the lasso mode, media and shape preferences, and history limit.
+        val previous = current.copyOf(current.size - 12)
         previous[3] = 9
         NoteFiles.atomicWrite(file, previous)
         val loaded = ToolPreferencesFile(file).read()
@@ -40,7 +40,7 @@ class ToolPreferencesTest {
         ToolPreferencesFile(file).write(value)
         assertEquals(value, ToolPreferencesFile(file).read())
         val current = NoteFiles.readEnvelope(file)
-        val previous = current.copyOf(current.size - 4)
+        val previous = current.copyOf(current.size - 8)
         previous[3] = 10
         NoteFiles.atomicWrite(file, previous)
         assertEquals(value.copy(pinchResizeMedia = true, lassoIncludeMedia = false), ToolPreferencesFile(file).read())
@@ -60,10 +60,22 @@ class ToolPreferencesTest {
         val file = File(temp.newFolder(), "tools.hwp")
         val old = ToolPreferences(pinchResizeMedia = false, lassoIncludeMedia = true, drawShapes = false, snapShapes = false)
         ToolPreferencesFile(file).write(old)
-        val bytes = NoteFiles.readEnvelope(file).let { it.copyOf(it.size - 2) }
+        val bytes = NoteFiles.readEnvelope(file).let { it.copyOf(it.size - 6) }
         bytes[3] = 11
         NoteFiles.atomicWrite(file, bytes)
         assertEquals(old.copy(drawShapes = true, snapShapes = true), ToolPreferencesFile(file).read())
+    }
+    @Test fun historyLimitSurvivesRestartAndVersionTwelveDefaultsTo128() {
+        val file = File(temp.newFolder(), "tools.hwp")
+        for (limit in listOf(25, 0)) {
+            ToolPreferencesFile(file).write(ToolPreferences(undoRedoHistoryLimit = limit))
+            assertEquals(limit, ToolPreferencesFile(file).read().undoRedoHistoryLimit)
+        }
+        val current = NoteFiles.readEnvelope(file)
+        val previous = current.copyOf(current.size - Int.SIZE_BYTES)
+        previous[3] = 12
+        NoteFiles.atomicWrite(file, previous)
+        assertEquals(128, ToolPreferencesFile(file).read().undoRedoHistoryLimit)
     }
     @Test fun shapeTogglesSurviveRestartIndependently() {
         val file = File(temp.newFolder(), "tools.hwp")

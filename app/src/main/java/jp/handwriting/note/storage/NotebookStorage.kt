@@ -8,6 +8,8 @@ import jp.handwriting.note.R
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 
 internal data class SettingsVersion(val id: String, val local: Boolean, val folders: Int, val locations: Int)
@@ -18,15 +20,24 @@ internal class NotebookStorage(private val context: Context, private val directo
     private var format3Uri: Uri? = null
     private var format3Transport: ImmutableNoteTransport? = null
     internal val usesImmutable get() = format3 != null
-    @Synchronized internal fun deletedNoteIds(): Set<String> = format3?.store?.let { store ->
-        store.ids().filter { id -> store.current(id)?.deleted == true }.toSet()
-    }.orEmpty()
     @Volatile var settingsVersions: List<SettingsVersion> = emptyList()
         private set
     private val pending = File(directory, ".notes-pending")
+    private val editSession = File(directory, ".note-edit-session")
+    private val editSessionBackup = File(directory, ".note-edit-session.bak")
+    private data class PreparedEdit(val base: String, val root: String)
+    private data class Draft(val note: String, val openingRoot: String?, val prepared: PreparedEdit? = null)
+    private var draft: Draft? = null
     @Volatile private var active: String? = null
     private var version = 0L
-    private var connection: Job? = null
+    @Volatile private var connection: Job? = null
+    private var remoteRefreshRequested = false
+    private class DestinationSync {
+        var incoming: IncomingResult? = null
+    }
+    private data class IncomingResult(val version: Long, val checkedIncoming: Boolean, val error: String?)
+    private var destinationSync: DestinationSync? = null
+    private val destinationChanges = Mutex()
     private val externalMode = MutableStateFlow(false)
     private val connectionState = MutableStateFlow(SaveState())
     var beforeExternalSave: suspend () -> Unit = {}
@@ -39,7 +50,7 @@ internal class NotebookStorage(private val context: Context, private val directo
     @Synchronized fun settingsSaved() { localSettingsEdited = false }
     private val queue = SaveQueue(scope, batchMillis = 750L) { _: Unit ->
         beforeExternalSave()
-        withContext(Dispatchers.IO) { syncFormat3(incoming = false) }
+        withContext(Dispatchers.IO) { saveToExternal() }
     }
     val syncState = combine(queue.state, connectionState, externalMode) { save, connect, external ->
         if (!external) SaveState() else save.copy(saving = save.saving || connect.saving, error = connect.error ?: save.error)
@@ -47,7 +58,7 @@ internal class NotebookStorage(private val context: Context, private val directo
     val uri: Uri? get() = format3Uri
     val label: String get() = if (uri == null) AppMessages.text(R.string.storage_default)
         else context.getSharedPreferences("note-storage", Context.MODE_PRIVATE).getString("format3-label", null) ?: AppMessages.text(R.string.storage_selected)
-    val recovered get() = format3?.store?.let { store -> store.ids().any(store::recovered) } == true
+    val recovered get() = format3?.store?.hasRecoveredHead() == true
     var blockedByRemoteChange = false
         private set
 
@@ -67,27 +78,111 @@ internal class NotebookStorage(private val context: Context, private val directo
         format3Uri = preferences.getString("format3-tree", null)?.let(Uri::parse)
         val store = storage.open()
         format3 = Format3Library(store, File(directory, "format3-working/notes").also { check(it.isDirectory || it.mkdirs()) })
+        draft = readDraft()
+        // The previous editor is gone after a process restart. Seal its last durable autosave.
+        finishEditSession(requestSync = false)
         externalMode.value = uri != null
         return uri != null
     }
     suspend fun initializeRemote() {
-        var failure: String? = null
-        try {
+        val failure = try {
             withContext(Dispatchers.IO) { syncFormat3(incoming = true) }
+            null
         } catch (error: CancellationException) { throw error }
-        catch (error: Exception) { failure = error.localizedMessage }
-        try { onRemoteUpdate() }
+        catch (error: Exception) { error.localizedMessage }
+        finishRemoteUpdate(failure)
+    }
+
+    private suspend fun finishRemoteUpdate(syncError: String?) {
+        val failure = try {
+            onRemoteUpdate()
+            syncError
+        }
         catch (error: CancellationException) { throw error }
-        catch (error: Exception) { failure = failure ?: error.localizedMessage }
+        catch (error: Exception) { syncError ?: error.localizedMessage }
         connectionState.value = SaveState(error = failure)
     }
     @Synchronized fun <T> write(block: () -> T): T {
         checkNotNull(format3) { AppMessages.text(R.string.storage_legacy_unsupported) }
-        if (uri != null && !pending.exists()) java.io.FileOutputStream(pending).use { it.write(1); it.fd.sync() }
+        if (uri != null) markPending()
         version++
         val result = block()
         if (uri != null) queue.request(Unit)
         return result
+    }
+    @Synchronized fun writeDraft(id: String, block: () -> Unit) {
+        val library = checkNotNull(format3)
+        if (draft?.prepared != null) finishEditSession()
+        check(draft == null || draft?.note == id)
+        if (draft == null) persistDraft(Draft(id, library.store.current(id)?.id))
+        block()
+    }
+
+    @Synchronized fun hasDraft(id: String): Boolean = draft?.note == id
+
+    @Synchronized fun finishEditSession() = finishEditSession(requestSync = true)
+
+    private fun finishEditSession(requestSync: Boolean) {
+        val session = draft ?: return
+        val library = checkNotNull(format3)
+        val prepared = session.prepared ?: run {
+            val current = library.store.current(session.note)
+            if (current?.id == session.openingRoot) {
+                clearDraft()
+                return
+            }
+            val base = session.openingRoot
+                ?: library.store.create(checkNotNull(current).info.let { it.copy(updatedAt = it.createdAt) }).id
+            val root = library.prepareEditSession(session.note, base)
+            PreparedEdit(base, root.id).also { persistDraft(session.copy(prepared = it)) }
+        }
+        val publish = uri != null && session.openingRoot != prepared.root
+        if (publish) markPending()
+        val root = library.store.root(prepared.root)
+        check(root.info.id == session.note)
+        library.installEditSession(root, prepared.base)
+        clearDraft()
+        if (publish) {
+            version++
+            if (requestSync) queue.request(Unit)
+        }
+    }
+
+    private fun persistDraft(session: Draft) {
+        val json = JSONObject().put("note", session.note).put("openingRoot", session.openingRoot ?: JSONObject.NULL)
+        session.prepared?.let { json.put("base", it.base).put("root", it.root) }
+        NoteFiles.atomicWrite(editSession, json.toString().toByteArray(Charsets.UTF_8))
+        syncNoteDirectory(directory)
+        draft = session
+    }
+
+    private fun readDraft(): Draft? {
+        val file = when {
+            editSession.exists() -> editSession
+            editSessionBackup.exists() -> editSessionBackup
+            else -> return null
+        }
+        val json = JSONObject(String(NoteFiles.readEnvelope(file), Charsets.UTF_8))
+        val note = json.getString("note")
+        require(java.util.UUID.fromString(note).toString() == note)
+        val openingRoot = if (json.isNull("openingRoot")) null else json.getString("openingRoot")
+        val prepared = if (json.has("root")) PreparedEdit(json.getString("base"), json.getString("root")) else null
+        return Draft(note, openingRoot, prepared)
+    }
+
+    private fun clearDraft() {
+        // Remove the fallback first so a stopped process cannot revive a completed draft.
+        check(!editSessionBackup.exists() || editSessionBackup.delete())
+        check(!editSession.exists() || editSession.delete())
+        syncNoteDirectory(directory)
+        draft = null
+    }
+
+    private fun markPending() {
+        if (!pending.exists()) {
+            java.io.FileOutputStream(pending).use { it.write(1); it.fd.sync() }
+            syncNoteDirectory(directory)
+        }
     }
     fun noteFiles(): NoteFiles {
         val library = checkNotNull(format3) { AppMessages.text(R.string.storage_legacy_unsupported) }
@@ -117,15 +212,31 @@ internal class NotebookStorage(private val context: Context, private val directo
         }
     }
     @Synchronized fun retryPending() {
-        if (uri != null && connection?.isActive != true) {
-            connectionState.value = SaveState(saving = true)
-            val generation = queue.state.value.latest
-            connection = scope.launch(Dispatchers.IO) { queue.await(generation); initializeRemote() }
+        if (uri == null) return
+        remoteRefreshRequested = true
+        if (connection != null) return
+        connection = scope.launch(Dispatchers.IO) {
+            while (true) {
+                val generation = synchronized(this@NotebookStorage) {
+                    if (!remoteRefreshRequested || uri == null) {
+                        connection = null
+                        return@launch
+                    }
+                    remoteRefreshRequested = false
+                    connectionState.value = SaveState(saving = true)
+                    val state = queue.state.value
+                    if (state.failed == state.latest && state.latest > state.saved && !state.saving) queue.retry()
+                    queue.state.value.latest
+                }
+                if (queue.await(generation)) initializeRemote()
+                else connectionState.value = SaveState()
+            }
         }
     }
     @android.annotation.SuppressLint("UseKtx")
-    suspend fun change(tree: Uri?) {
+    suspend fun change(tree: Uri?): Unit = destinationChanges.withLock {
         checkNotNull(format3) { AppMessages.text(R.string.storage_legacy_unsupported) }
+        finishEditSession()
         if (tree != null) {
             val modern = PackedDocumentFiles(context.contentResolver, tree, "misq-v3").names()
             val hasModernNotes = modern.any { it.startsWith("commit-") && !it.startsWith("commit-${Format3Library.SETTINGS_ID}-") }
@@ -147,21 +258,61 @@ internal class NotebookStorage(private val context: Context, private val directo
         } }
         val preferences = context.getSharedPreferences("note-storage", Context.MODE_PRIVATE)
         check(preferences.edit().putString("format3-tree", tree?.toString()).putString("format3-label", tree?.toString()).commit())
-        format3Uri = tree; format3Transport = null; externalMode.value = tree != null
-        if (tree != null) {
-            write {}; check(awaitSync()) { AppMessages.text(R.string.wait_note) }
-            initializeRemote(); check(connectionState.value.error == null) { checkNotNull(connectionState.value.error) }
+        val selection = tree?.let { DestinationSync() }
+        try {
+            synchronized(this) {
+                format3Uri = tree
+                format3Transport = null
+                externalMode.value = tree != null
+                destinationSync = selection
+                if (selection != null) write {}
+            }
+            if (selection != null) {
+                check(awaitSync()) { AppMessages.text(R.string.wait_note) }
+                val result = synchronized(this) {
+                    selection.incoming?.takeIf { it.version == version && (it.checkedIncoming || active != null) }
+                }
+                if (result == null) initializeRemote() else finishRemoteUpdate(result.error)
+                check(connectionState.value.error == null) { checkNotNull(connectionState.value.error) }
+            }
+        } finally {
+            synchronized(this) { destinationSync = null }
         }
     }
+
+    private fun saveToExternal() {
+        val selection = synchronized(this) { destinationSync?.takeIf { it.incoming == null } }
+        if (selection == null) {
+            syncFormat3(incoming = false)
+            return
+        }
+        var result: IncomingResult? = null
+        try {
+            syncFormat3(incoming = true) { publishedVersion, checkedIncoming ->
+                clearPending(publishedVersion)
+                result = IncomingResult(publishedVersion, checkedIncoming, null)
+            }
+        } catch (error: CancellationException) { throw error }
+        catch (error: Exception) {
+            val published = result ?: throw error
+            result = published.copy(error = error.localizedMessage)
+        }
+        synchronized(this) { selection.incoming = result }
+    }
+
+    @Synchronized private fun clearPending(captured: Long) {
+        if (captured == version) pending.delete()
+    }
+
     private fun format3Settings(): ByteArray {
         val library = LibraryPreferencesFile(File(directory, "library.hwp")).read()
         val folders = LibraryJson.envelope(NotebookFolders.encode(library))
-        val file = File(directory, ".format3-presets.tmp")
-        try {
-            NotebookPresets.write(file, library.paper, SavedColors(File(directory, "palette.hwp")).read(), ToolPreferencesFile(File(directory, "tools.hwp")).read())
-            return org.json.JSONObject().put("folders.hwp", java.util.Base64.getEncoder().encodeToString(folders))
-                .put("presets.hwp", java.util.Base64.getEncoder().encodeToString(file.readBytes())).toString().toByteArray(Charsets.UTF_8)
-        } finally { file.delete(); File(file.path + ".bak").delete() }
+        val palettes = SavedColors(File(directory, "palette.hwp")).read()
+        val tools = ToolPreferencesFile(File(directory, "tools.hwp")).read()
+        val presets = LibraryJson.envelope(NotebookPresets.encode(library.paper, palettes, tools))
+        val base64 = java.util.Base64.getEncoder()
+        return JSONObject().put("folders.hwp", base64.encodeToString(folders))
+            .put("presets.hwp", base64.encodeToString(presets)).toString().toByteArray(Charsets.UTF_8)
     }
     private fun applyFormat3Settings(bytes: ByteArray) {
         val json = org.json.JSONObject(String(bytes, Charsets.UTF_8))
@@ -173,7 +324,7 @@ internal class NotebookStorage(private val context: Context, private val directo
         SavedColors(File(directory, "palette.hwp")).write(presets.palettes)
         val tools = ToolPreferencesFile(File(directory, "tools.hwp")); tools.write(presets.applyTo(tools.read()))
     }
-    private fun syncFormat3(incoming: Boolean) {
+    private fun syncFormat3(incoming: Boolean, afterPublication: ((Long, Boolean) -> Unit)? = null) {
         val library: Format3Library; val store: ImmutableNoteStore; val roots: List<ImmutableNoteStore.Root>; val captured: Long
         synchronized(this) {
             library = checkNotNull(format3); store = library.store
@@ -184,26 +335,39 @@ internal class NotebookStorage(private val context: Context, private val directo
                 if (previous == null) store.install(base, validate = false)
                 store.install(store.saveThumbnail(base, settings), validate = false)
             }
-            roots = store.allRoots(); captured = version
+            val session = draft
+            roots = store.ids().mapNotNull { id ->
+                if (session != null && id == session.note) session.openingRoot?.let(store::root) else store.current(id)
+            }
+            captured = version
         }
         val tree = uri ?: return
-        val remote = PackedDocumentFiles(context.contentResolver, tree, "misq-v3")
-        val transport = format3Transport ?: ImmutableNoteTransport(store, remote).also { format3Transport = it }
-        transport.withInventorySnapshot {
+        val transport = synchronized(this) {
+            format3Transport ?: ImmutableNoteTransport(store, PackedDocumentFiles(context.contentResolver, tree, "misq-v3"))
+                .also { format3Transport = it }
+        }
+        if (!incoming) transport.publishAll(roots)
+        else transport.withInventorySnapshot {
             roots.forEach { transport.publish(it) }
-            if (incoming && active == null) {
+            val checkedIncoming = active == null
+            afterPublication?.invoke(captured, checkedIncoming)
+            if (checkedIncoming) {
+                val localHeads = roots.associateBy { it.info.id }
                 val noteIds = transport.noteIds()
                 val received = noteIds.associateWith(transport::heads)
                 for ((id, heads) in received) {
+                    if (hasDraft(id)) continue
                     // UI setting changes may still be waiting in their save queues.
                     if (id == Format3Library.SETTINGS_ID && localSettingsEdited) continue
                     if (heads.size == 1) {
                         val next = heads.single()
                         synchronized(this) {
-                            if (version == captured && store.current(id)?.id == roots.firstOrNull { it.info.id == id }?.id) {
-                                if (active != null || (id == Format3Library.SETTINGS_ID && localSettingsEdited)) return@synchronized
+                            val current = if (version == captured) store.current(id) else return@synchronized
+                            if (current?.id == localHeads[id]?.id) {
+                                if (active != null || draft?.note == id ||
+                                    (id == Format3Library.SETTINGS_ID && localSettingsEdited)) return@synchronized
                                 if (id == Format3Library.SETTINGS_ID) applyFormat3Settings(checkNotNull(store.thumbnail(next)))
-                                store.install(next, validate = false)
+                                if (current?.id != next.id || store.recovered(id)) store.install(next, validate = false)
                             }
                         }
                     } else if (heads.size > 1) {
@@ -214,7 +378,12 @@ internal class NotebookStorage(private val context: Context, private val directo
                             heads.all { store.equivalent(base, it) }
                         }
                         if (same) {
-                            synchronized(this) { if (version == captured) write { store.install(store.resolve(base, heads.map { it.id }), validate = false) } }
+                            synchronized(this) {
+                                if (version == captured && active == null && draft?.note != id &&
+                                    (id != Format3Library.SETTINGS_ID || !localSettingsEdited)) {
+                                    write { store.install(store.resolve(base, heads.map { it.id }), validate = false) }
+                                }
+                            }
                             continue
                         }
                         // Preserve the active branch and expose the alternatives to the existing review UI.
@@ -239,7 +408,7 @@ internal class NotebookStorage(private val context: Context, private val directo
                 }
             }
         }
-        synchronized(this) { if (captured == version) pending.delete() }
+        clearPending(captured)
     }
     @Synchronized fun resolveSettingsVersion(id: String) {
         val library = checkNotNull(format3); val store = library.store

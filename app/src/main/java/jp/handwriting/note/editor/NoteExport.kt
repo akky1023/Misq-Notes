@@ -25,10 +25,10 @@ internal object NoteExport {
         enlargedStrokes: Set<String> = emptySet()): Bitmap = preview(strokes.asIterable(), paper, bounds, enlargedStrokes)
 
     internal suspend fun preview(strokes: Iterable<EditorStroke>, paper: NotePaper, bounds: RectF,
-        enlargedStrokes: Set<String> = emptySet()): Bitmap {
-        val scale = minOf(360f / bounds.width(), 1200f / bounds.height())
-        val bitmap = createBitmap(ceil(bounds.width() * scale).toInt().coerceAtLeast(1),
-            ceil(bounds.height() * scale).toInt().coerceAtLeast(1))
+        enlargedStrokes: Set<String> = emptySet(), maxWidth: Int = 360, maxHeight: Int = 1200): Bitmap {
+        val scale = minOf(maxWidth / bounds.width(), maxHeight / bounds.height())
+        val bitmap = createBitmap(ceil(bounds.width() * scale).toInt().coerceIn(1, maxWidth),
+            ceil(bounds.height() * scale).toInt().coerceIn(1, maxHeight))
         val job = currentCoroutineContext()
         try {
             draw(Canvas(bitmap), strokes, paper, bounds, scale, previewPaper = true,
@@ -63,20 +63,21 @@ internal object NoteExport {
     private fun pdf(strokes: List<EditorStroke>, paper: NotePaper, output: OutputStream) {
         val scale = 595f / Viewport.WIDTH
         val pageHeight = 842f / scale
-        val bands = strokes.mapNotNull { stroke -> stroke.bounds?.let { b ->
+        val bands = strokes.map { stroke -> stroke.bounds?.let { b ->
             val padding = if (stroke.image == null) 1f else 0f
             ExportPagination.Band(b.yMin - padding, b.yMax + padding)
         } }
-        val pages = ExportPagination.pages(bands, pageHeight, noteBounds(strokes).bottom)
+        val pages = ExportPagination.pages(bands.filterNotNull(), pageHeight, noteBounds(strokes).bottom)
         val document = PdfDocument()
         val quality = StrokeFidelityCache(forExport = true)
         try {
-            for ((index, range) in pages.withIndex()) {
+            ExportPagination.drawPages(pages, bands) { index, range, active ->
                 val page = document.startPage(PdfDocument.PageInfo.Builder(595, 842, index + 1).create())
                 page.canvas.drawColor(paper.color)
                 page.canvas.withSave {
                     clipRect(0f, 0f, 595f, (range.bottom - range.top) * scale)
-                    draw(this, strokes, paper.copy(pattern = jp.handwriting.note.storage.PaperPattern.PLAIN), RectF(0f, range.top, Viewport.WIDTH, range.bottom), scale, quality)
+                    val visible = active.asSequence().map(strokes::get).asIterable()
+                    draw(this, visible, paper.copy(pattern = jp.handwriting.note.storage.PaperPattern.PLAIN), RectF(0f, range.top, Viewport.WIDTH, range.bottom), scale, quality)
                 }
                 document.finishPage(page)
             }

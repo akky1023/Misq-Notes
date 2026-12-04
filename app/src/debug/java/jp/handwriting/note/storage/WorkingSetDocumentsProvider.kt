@@ -12,12 +12,16 @@ import android.provider.DocumentsContract.Root
 import android.provider.DocumentsProvider
 import java.io.File
 import java.io.FileNotFoundException
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Disposable debug-only provider. No access to the user's selected folder or production files. */
 class WorkingSetDocumentsProvider : DocumentsProvider() {
     private val root get() = File(context!!.cacheDir, "working-set-provider").canonicalFile.also { it.mkdirs() }
     private var failWrites = false
     private var failReads = false
+    private val countedFormat3Folders = ConcurrentHashMap<String, AtomicInteger>()
     @Volatile private var writeGate: java.util.concurrent.CountDownLatch? = null
     @Volatile private var writeWaiting = false
     @Volatile private var readGate: java.util.concurrent.CountDownLatch? = null
@@ -48,8 +52,26 @@ class WorkingSetDocumentsProvider : DocumentsProvider() {
     }
     private fun cursor(projection: Array<out String>?) = MatrixCursor(projection ?: arrayOf(Document.COLUMN_DOCUMENT_ID,
         Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_FLAGS))
-    override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor = cursor(projection).also { row(it, file(documentId)) }
+    override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
+        val document = file(documentId)
+        if (!document.exists()) throw FileNotFoundException(documentId)
+        return cursor(projection).also { row(it, document) }
+    }
+    override fun findDocumentPath(parentDocumentId: String?, childDocumentId: String): DocumentsContract.Path {
+        val parent = parentDocumentId?.let(::file) ?: root
+        val child = file(childDocumentId)
+        if (!child.exists() || !child.toPath().startsWith(parent.toPath())) throw FileNotFoundException(childDocumentId)
+        val path = mutableListOf<String>()
+        var current = child
+        while (true) {
+            path.add(current.relativeTo(root).invariantSeparatorsPath.ifEmpty { "." })
+            if (current == parent) break
+            current = checkNotNull(current.parentFile)
+        }
+        return DocumentsContract.Path(if (parentDocumentId == null) "test" else null, path.asReversed())
+    }
     override fun queryChildDocuments(parentDocumentId: String, projection: Array<out String>?, sortOrder: String?): Cursor {
+        countedFormat3Folders[parentDocumentId]?.incrementAndGet()
         val parent = file(parentDocumentId)
         val config = File(parent, ".virtual-object-count")
         if (config.isFile) {
@@ -111,6 +133,18 @@ class WorkingSetDocumentsProvider : DocumentsProvider() {
         return ParcelFileDescriptor.open(file(documentId), ParcelFileDescriptor.parseMode(mode))
     }
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+        if (method == "test-count-format3-queries") {
+            val id = checkNotNull(arg)
+            require(UUID.fromString(id).toString() == id)
+            val folder = "$id/misq-v3"
+            return Bundle().apply {
+                putInt("count", when (extras?.getString("mode")) {
+                    "start" -> { countedFormat3Folders[folder] = AtomicInteger(); 0 }
+                    "stop" -> countedFormat3Folders.remove(folder)?.get() ?: 0
+                    else -> countedFormat3Folders[folder]?.get() ?: 0
+                })
+            }
+        }
         if (method == "test-fail-writes") { failWrites = extras!!.getBoolean("fail"); return Bundle() }
         if (method == "test-fail-reads") { failReads = extras!!.getBoolean("fail"); return Bundle() }
         if (method == "test-hold-reads") {

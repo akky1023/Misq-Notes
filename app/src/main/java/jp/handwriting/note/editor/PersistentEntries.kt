@@ -8,14 +8,22 @@ internal class PersistentEntries<T : Any> private constructor(private val root: 
         val count: Int = 1 + (left?.count ?: 0) + (right?.count ?: 0)
     }
     override val size get() = root?.count ?: 0
-    fun value(id: Long): T? {
+    fun value(id: Long): T? = entry(id)?.value
+
+    private fun entry(id: Long): OrderedEdits.Entry<T>? {
         var node = root
         while (node != null) node = when {
             id < node.entry.id -> node.left
             id > node.entry.id -> node.right
-            else -> return node.entry.value
+            else -> return node.entry
         }
         return null
+    }
+    fun selected(ids: Set<Long>): List<OrderedEdits.Entry<T>> {
+        if (ids.isEmpty()) return emptyList()
+        val height = root?.height ?: return emptyList()
+        return if (ids.size.toLong() * height < size) ids.sorted().mapNotNull(::entry)
+        else filter { it.id in ids }
     }
     override fun get(index: Int): OrderedEdits.Entry<T> {
         if (index < 0 || index >= size) throw IndexOutOfBoundsException("index=$index size=$size")

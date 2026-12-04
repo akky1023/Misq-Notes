@@ -81,13 +81,18 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
     LaunchedEffect(data.folders, working, folder) { if (!working && folder != null && current == null) onFolder(null) }
     BackHandler(folder != null) { onFolder(current?.parent) }
     BackHandler(actionNote != null) { actionNote = null }
-    val folders = data.folders.filter { it.parent == folder }.sortedBy { it.name }
-    val sorted = data.sorted(notes, folder)
+    val folders = remember(data.folders, folder) { data.folders.filter { it.parent == folder }.sortedBy { it.name } }
+    val sorted = remember(data.locations, data.sortFor(folder), data.orders[folder.orEmpty()], notes, folder) {
+        data.sorted(notes, folder)
+    }
     val drag = remember(folder) { NoteDrag() }
-    val visible = drag.order?.let { order ->
-        val ranks = order.withIndex().associate { it.value to it.index }
-        sorted.sortedBy { ranks[it.id] ?: Int.MAX_VALUE }
-    } ?: sorted
+    val dragOrder = drag.order
+    val visible = remember(dragOrder, sorted) {
+        dragOrder?.let { order ->
+            val ranks = order.withIndex().associate { it.value to it.index }
+            sorted.sortedBy { ranks[it.id] ?: Int.MAX_VALUE }
+        } ?: sorted
+    }
     val latestVisible by rememberUpdatedState(visible)
     val noteBounds = remember(folder) { mutableMapOf<String, Rect>() }
     val folderBounds = remember(folder) { mutableMapOf<String, Rect>() }

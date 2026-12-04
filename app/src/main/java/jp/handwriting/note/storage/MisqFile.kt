@@ -22,7 +22,7 @@ internal class MisqFile(val file: File, private val readOnlyAlias: Boolean = fal
     internal data class Record(val offset: Long, val size: Int, val hash: String)
     private data class Slot(val generation: Long, val index: Record, val thumbnail: Record?, val summary: Record?)
     internal data class Event(val version: String, val entity: String, val parents: List<String>,
-        val blob: String?, val order: Long, val at: Long)
+        val blob: String?, val order: Long, val at: Long = 0L)
     internal data class Index(val generation: Long, val manifest: NoteManifest, val records: Map<String, Record>,
         val events: List<Event>, val entities: Map<Long, String>, val thumbnail: Record? = null, val thumbnailKey: String? = null,
         val previousManifest: NoteManifest? = null, val placements: Map<String, StrokePlacement> = emptyMap())
@@ -71,8 +71,7 @@ internal class MisqFile(val file: File, private val readOnlyAlias: Boolean = fal
     }
     internal fun index() = readIndexes(all = false).first()
     /** Stable note content identity, excluding display preferences and disposable previews. */
-    internal fun contentKey(): String {
-        val index = index()
+    internal fun contentKey(index: Index = index()): String {
         val manifest = index.manifest
         val content = manifest.copy(info = manifest.info.copy(updatedAt = 0,
             position = jp.handwriting.note.editor.ViewPosition(), color = 0xFF202B33.toInt(), size = 3f))

@@ -360,6 +360,46 @@ class NotePreviewTest {
                     if (!sawBottom) SystemClock.sleep(100)
                 } while (!sawBottom && SystemClock.uptimeMillis() < renderDeadline)
                 assertTrue("Scrolling should reveal the blue stroke at the end of the preview", sawBottom)
+                val regionBeforeJump = model.visibleRegion.value
+                val positionBeforeJump = model.viewport.position
+                var blueStrokeY = -1
+                automation.takeScreenshot()?.let { shot ->
+                    try {
+                        for (y in left.top.coerceAtLeast(0) until minOf(left.bottom, shot.height)) {
+                            val pixel = shot.getPixel(left.centerX(), y)
+                            if (android.graphics.Color.blue(pixel) > 180 && android.graphics.Color.red(pixel) < 80) {
+                                blueStrokeY = y
+                                break
+                            }
+                        }
+                    } finally { shot.recycle() }
+                }
+                assertTrue("The visible blue stroke provides a known preview jump target", blueStrokeY >= left.top)
+                val tapX = left.centerX().toFloat()
+                val tapY = blueStrokeY.toFloat()
+                val firstTapTime = SystemClock.uptimeMillis()
+                fun tap(action: Int, eventTime: Long) {
+                    val event = android.view.MotionEvent.obtain(firstTapTime, eventTime, action, tapX, tapY, 0)
+                    try { automation.injectInputEvent(event, true) } finally { event.recycle() }
+                }
+                tap(android.view.MotionEvent.ACTION_DOWN, firstTapTime)
+                tap(android.view.MotionEvent.ACTION_UP, firstTapTime + 40)
+                tap(android.view.MotionEvent.ACTION_DOWN, firstTapTime + 120)
+                tap(android.view.MotionEvent.ACTION_UP, firstTapTime + 160)
+                val jumpDeadline = SystemClock.uptimeMillis() + 3000
+                while (model.viewport.position == positionBeforeJump && SystemClock.uptimeMillis() < jumpDeadline) {
+                    SystemClock.sleep(25)
+                }
+                val positionAfterJump = model.viewport.position
+                assertEquals("Double-tapping the scrolled preview must preserve zoom", positionBeforeJump.zoom,
+                    positionAfterJump.zoom, 0.01f)
+                assertEquals("Double-tapping the blue stroke should center its note position",
+                    (500f - (regionBeforeJump.right - regionBeforeJump.left) / 2f).coerceAtLeast(0f),
+                    positionAfterJump.left, 80f)
+                assertEquals("Double-tapping the blue stroke should center its note position",
+                    (4500f - (regionBeforeJump.bottom - regionBeforeJump.top) / 2f).coerceAtLeast(0f),
+                    positionAfterJump.top, 80f)
+                assertEquals(originalCount, model.edits.entries.size)
                 val settings = get(AppMessages.text(R.string.note_settings))
                 assertTrue(settings.performAction(AccessibilityNodeInfo.ACTION_CLICK))
                 get(AppMessages.text(R.string.export_pdf))

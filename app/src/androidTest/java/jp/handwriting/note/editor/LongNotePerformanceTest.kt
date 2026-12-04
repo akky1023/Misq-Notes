@@ -9,6 +9,10 @@ import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.SystemClock
 import android.view.FrameMetrics
+import android.view.ViewGroup
+import android.view.ViewTreeObserver
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ActivityScenario
 import androidx.ink.brush.Brush
 import androidx.ink.brush.InputToolType
@@ -18,8 +22,16 @@ import androidx.ink.strokes.MutableStrokeInputBatch
 import androidx.ink.strokes.Stroke
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.TreeMap
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import jp.handwriting.note.PerformanceActivity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -160,11 +172,119 @@ class LongNotePerformanceTest {
         }
     }
 
+    @Test fun recreateCanvasWithDenseTiles() {
+        val args = InstrumentationRegistry.getArguments()
+        org.junit.Assume.assumeTrue(args.getString("measureRecreatedTiles") == "true")
+        val trials = (args.getString("trials") ?: "3").toInt().also { require(it in 1..20) }
+        val brush = Brush.createWithColorIntArgb(StockBrushes.marker(), 0x99202b33.toInt(), 3f, .01f)
+        val entries = (0 until 24).map { index ->
+            val inputs = MutableStrokeInputBatch()
+            repeat(8000) { i ->
+                inputs.add(InputToolType.STYLUS, 40f + index % 12 * 70 + i / 160f,
+                    40f + index / 12 * 40 + kotlin.math.sin(i * .2f) * 12, i * 8L)
+            }
+            OrderedEdits.Entry(index + 1L, EditorStroke(Stroke(brush, inputs)))
+        }
+        val store = ViewModelStore()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val fixture = kotlin.io.path.createTempDirectory(instrumentation.targetContext.cacheDir.toPath(), "tile-recreation-").toFile()
+        val control = mutableListOf<Long>()
+        val reused = mutableListOf<Long>()
+        try {
+            val model = openTileTestNote(store, fixture)
+            runBlocking {
+                withContext(Dispatchers.Main) { model.edits.restore(entries) }
+                withTimeout(15000) { model.workspace.first { !it.saving } }
+            }
+            ActivityScenario.launch(PerformanceActivity::class.java).use { scenario ->
+                lateinit var view: InkCanvasView
+                scenario.onActivity { activity ->
+                    activity.setShowWhenLocked(true); activity.setTurnScreenOn(true)
+                    activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    view = InkCanvasView(activity, model)
+                    activity.setContentView(view)
+                }
+                fun awaitTiles() {
+                    val deadline = SystemClock.elapsedRealtime() + 30000
+                    do {
+                        var ready = false
+                        scenario.onActivity { ready = view.hasCompleteTileFrame }
+                        if (ready) return
+                        SystemClock.sleep(25)
+                    } while (SystemClock.elapsedRealtime() < deadline)
+                    error("Dense viewport tiles did not settle")
+                }
+                repeat(trials) { trial ->
+                    val controlsFirst = trial % 2 == 0
+                    for (reuse in listOf(!controlsFirst, controlsFirst)) {
+                        awaitTiles()
+                        val drawn = CountDownLatch(1)
+                        var elapsed = 0L
+                        scenario.onActivity {
+                            val parent = view.parent as ViewGroup
+                            val layout = view.layoutParams
+                            val started = SystemClock.elapsedRealtimeNanos()
+                            parent.removeView(view)
+                            checkNotNull(model.detachedStrokeTiles)
+                            if (!reuse) model.detachedStrokeTiles = null
+                            val replacement = InkCanvasView(parent.context, model)
+                            view = replacement
+                            parent.addView(replacement, layout)
+                            replacement.viewTreeObserver.addOnDrawListener(object : ViewTreeObserver.OnDrawListener {
+                                override fun onDraw() {
+                                    replacement.post {
+                                        if (drawn.count > 0) {
+                                            elapsed = SystemClock.elapsedRealtimeNanos() - started
+                                            replacement.viewTreeObserver.removeOnDrawListener(this)
+                                            drawn.countDown()
+                                        }
+                                    }
+                                }
+                            })
+                        }
+                        check(drawn.await(30, TimeUnit.SECONDS)) { "Recreated viewport never drew" }
+                        (if (reuse) reused else control).add(elapsed)
+                    }
+                }
+            }
+        } finally {
+            instrumentation.runOnMainSync { store.clear() }
+            fixture.deleteRecursively()
+        }
+        report("dense-tile-recreation-control", control)
+        report("dense-tile-recreation-reused", reused)
+    }
+
     private fun report(name: String, samples: List<Long>) {
         val ordered = samples.sorted()
         val message = "$name samples=${ordered.size} p50us=${ordered[ordered.size / 2] / 1000} p95us=${ordered[(ordered.size * 95 / 100).coerceAtMost(ordered.lastIndex)] / 1000} p99us=${ordered[(ordered.size * 99 / 100).coerceAtMost(ordered.lastIndex)] / 1000} maxus=${ordered.last() / 1000}"
         InstrumentationRegistry.getInstrumentation().sendStatus(0, Bundle().apply { putString("stream", "\nPERF $message\n") })
     }
+    @Test fun saveChangeLookupInLongDocument() {
+        val args = InstrumentationRegistry.getArguments()
+        org.junit.Assume.assumeTrue(args.getString("measureSaveChangeLookup") == "true")
+        val document = OrderedEdits<Int>()
+        document.restore(List(100_000) { index -> OrderedEdits.Entry(index + 1L, index) })
+        val entries = document.indexedSnapshot()
+        val changes = setOf(99_997L, 100_000L, 100_001L)
+        val expected = listOf(99_997L, 100_000L)
+        val scan = mutableListOf<Long>()
+        val lookup = mutableListOf<Long>()
+        repeat(15) { trial ->
+            fun measure(output: MutableList<Long>, read: () -> List<OrderedEdits.Entry<Int>>) {
+                val start = System.nanoTime()
+                val result = read()
+                val elapsed = System.nanoTime() - start
+                assertEquals(expected, result.map { it.id })
+                if (trial >= 4) output.add(elapsed)
+            }
+            measure(scan) { entries.filter { it.id in changes } }
+            measure(lookup) { entries.selected(changes) }
+        }
+        report("save-changes-scan", scan)
+        report("save-changes-lookup", lookup)
+    }
+
     @Test fun longDocumentSnapshotsOnTheUiThread() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         for (size in listOf(1_000, 10_000, 100_000)) {
@@ -272,4 +392,16 @@ class LongNotePerformanceTest {
             } finally { active.set(false); thread.quitSafely(); thread.join(2000) }
         }
     }
+}
+
+internal fun openTileTestNote(store: ViewModelStore, directory: File): EditorViewModel = runBlocking {
+    val model = withContext(Dispatchers.Main) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        jp.handwriting.note.AppMessages.configure(context)
+        ViewModelProvider(store, ViewModelProvider.NewInstanceFactory())[EditorViewModel::class.java].also { it.start(directory) }
+    }
+    withTimeout(15000) { model.workspace.first { !it.working } }
+    withContext(Dispatchers.Main) { model.createNote("Tile rendering fixture") }
+    withTimeout(15000) { model.workspace.first { it.current != null && !it.working } }
+    model
 }

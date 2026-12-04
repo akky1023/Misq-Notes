@@ -3,6 +3,7 @@ package jp.handwriting.note.storage
 import java.io.*
 import jp.handwriting.note.editor.EditorTool
 import jp.handwriting.note.editor.PenStyle
+import jp.handwriting.note.editor.OrderedEdits
 import net.neomenia.misqnotes.drawing.PressureCurve
 import jp.handwriting.note.editor.PenButtonAction
 import jp.handwriting.note.editor.PenButtonState
@@ -23,12 +24,14 @@ internal data class ToolPreferences(
     val lassoIncludeMedia: Boolean = false,
     val drawShapes: Boolean = true,
     val snapShapes: Boolean = true,
+    val undoRedoHistoryLimit: Int = OrderedEdits.DEFAULT_HISTORY_LIMIT,
 ) {
     init {
         require(listOf(widths, highlighterWidths, eraserWidths).all { it.size == 3 && it.all { value -> value in 1..50 } })
         require(highlighterSize in 1..50 && eraserSize in 1..50)
         require(toolOrder.size == EditorTool.entries.size && toolOrder.toSet() == EditorTool.entries.toSet())
         require(buttonActions.size == 3)
+        require(undoRedoHistoryLimit >= 0)
     }
     fun widthsFor(tool: EditorTool): List<Int> = when (tool) {
         EditorTool.HIGHLIGHTER -> highlighterWidths
@@ -47,7 +50,7 @@ internal class ToolPreferencesFile(private val file: File) {
     fun write(value: ToolPreferences) {
         check(file.parentFile!!.isDirectory || file.parentFile!!.mkdirs())
         val bytes = ByteArrayOutputStream().also { buffer -> DataOutputStream(buffer).use { out ->
-            out.writeInt(12); value.widths.forEach(out::writeInt)
+            out.writeInt(13); value.widths.forEach(out::writeInt)
             out.writeInt(value.highlighterColor); out.writeInt(value.highlighterSize)
             value.highlighterWidths.forEach(out::writeInt); value.eraserWidths.forEach(out::writeInt)
             out.writeInt(value.eraserSize)
@@ -59,12 +62,13 @@ internal class ToolPreferencesFile(private val file: File) {
             out.writeBoolean(value.lassoIncludeMedia)
             out.writeBoolean(value.drawShapes)
             out.writeBoolean(value.snapShapes)
+            out.writeInt(value.undoRedoHistoryLimit)
         } }.toByteArray()
-        NoteFiles.atomicWrite(file, bytes)
+        NoteFiles.atomicWrite(file, bytes, skipUnchanged = true)
     }
     private fun decode(bytes: ByteArray): ToolPreferences = DataInputStream(ByteArrayInputStream(bytes)).use { input ->
         try {
-            val version = input.readInt(); require(version in 1..12)
+            val version = input.readInt(); require(version in 1..13)
             val widths = List(3) { input.readInt() }; val color = input.readInt(); val size = input.readInt()
             val result = if (version == 1) {
                 require(widths.all { it in 1..100 } && size in 1..100)
@@ -90,8 +94,9 @@ internal class ToolPreferencesFile(private val file: File) {
             }) else assigned
             val media = if (version >= 11) shaped.copy(pinchResizeMedia = input.readBoolean(), lassoIncludeMedia = input.readBoolean()) else shaped
             val shapes = if (version >= 12) media.copy(drawShapes = input.readBoolean(), snapShapes = input.readBoolean()) else media
+            val history = if (version >= 13) shapes.copy(undoRedoHistoryLimit = input.readInt()) else shapes
             require(input.available() == 0)
-            shapes
+            history
         } catch (e: IllegalArgumentException) { throw IOException("Invalid tool preferences", e) }
     }
 }

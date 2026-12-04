@@ -111,6 +111,10 @@
     <string name="width_slot">"太さの保存枠%1$s：%2$s"</string>
     <string name="edit_width_preset" formatted="false">"太さのテンプレートを編集"</string>
     <string name="duplicate_selection" formatted="false">"選択した要素を複製"</string>
+    <string name="cut_selection" formatted="false">"選択した要素を切り取る"</string>
+    <string name="paste_selection" formatted="false">"筆跡を貼り付ける"</string>
+    <string name="stroke_clipboard_too_large" formatted="false">"選択した筆跡が大きすぎて切り取れません"</string>
+    <string name="stroke_clipboard_invalid" formatted="false">"クリップボードの筆跡を読み込めません"</string>
     <string name="capture_selection" formatted="false">"選択範囲をキャプチャー"</string>
     <string name="delete_selection" formatted="false">"選択した要素を削除"</string>
     <string name="clear_selection" formatted="false">"選択を解除"</string>
@@ -207,6 +211,8 @@
     <string name="stroke_cache_nearby">画面内＋前後1画面（標準）</string>
     <string name="stroke_cache_all">ノート全体</string>
     <string name="stroke_cache_help">保持量を増やすとスクロールが滑らかになり、メモリ使用量が増えます。画面外の筆跡は操作の合間に準備します。</string>
+    <string name="undo_redo_history_limit">元に戻す・やり直す履歴数</string>
+    <string name="undo_redo_history_limit_help">履歴はノートを閉じると消去されます。0 にすると履歴を無効にします。</string>
     <string name="paper_college_ruled">カレッジ罫</string>
     <string name="margin_color">縦罫線の色</string>
     <string name="margin_width">縦罫線の太さ：%1$s</string>
@@ -231,6 +237,10 @@
     <string name="preview_star_rows">星の行のプレビュー</string>
     <string name="preview_star_row">星の行 %1$s</string>
     <string name="preview_no_stars">星のある行はありません</string>
+    <string name="preview_underline_filter">下線の行のみ表示</string>
+    <string name="preview_underline_rows">下線の行のプレビュー</string>
+    <string name="preview_underline_row">下線の行 %1$s</string>
+    <string name="preview_no_underlines">目印のある下線はありません</string>
     <string name="conflicts">コンフリクト一覧</string>
     <string name="open_conflict_copy">別ノートとして開く</string>
     <string name="conflict_copy_title">%1$s（別版）</string>

@@ -111,6 +111,10 @@
     <string name="width_slot">"Width preset %1$s: %2$s"</string>
     <string name="edit_width_preset" formatted="false">"Edit width preset"</string>
     <string name="duplicate_selection" formatted="false">"Duplicate selected items"</string>
+    <string name="cut_selection" formatted="false">"Cut selected items"</string>
+    <string name="paste_selection" formatted="false">"Paste strokes"</string>
+    <string name="stroke_clipboard_too_large" formatted="false">"The selected strokes are too large to cut"</string>
+    <string name="stroke_clipboard_invalid" formatted="false">"Could not read strokes from the clipboard"</string>
     <string name="capture_selection" formatted="false">"Capture selection"</string>
     <string name="delete_selection" formatted="false">"Delete selected items"</string>
     <string name="clear_selection" formatted="false">"Clear selection"</string>
@@ -207,6 +211,8 @@
     <string name="stroke_cache_nearby">On screen and one screen above and below (default)</string>
     <string name="stroke_cache_all">Entire note</string>
     <string name="stroke_cache_help">Keeping more strokes improves scrolling and uses more memory. Off-screen strokes are prepared between interactions.</string>
+    <string name="undo_redo_history_limit">Undo/Redo history limit</string>
+    <string name="undo_redo_history_limit_help">History is cleared when you close the note. Set to 0 to disable history.</string>
     <string name="paper_college_ruled">College ruled</string>
     <string name="margin_color">Vertical line color</string>
     <string name="margin_width">Vertical line width: %1$s</string>
@@ -231,6 +237,10 @@
     <string name="preview_star_rows">Preview of rows with stars</string>
     <string name="preview_star_row">Star row %1$s</string>
     <string name="preview_no_stars">No rows with stars</string>
+    <string name="preview_underline_filter">Show only underlined rows</string>
+    <string name="preview_underline_rows">Preview of underlined rows</string>
+    <string name="preview_underline_row">Underlined row %1$s</string>
+    <string name="preview_no_underlines">No marked underlines</string>
     <string name="conflicts">Conflicts</string>
     <string name="open_conflict_copy">Open as a separate note</string>
     <string name="conflict_copy_title">%1$s (other version)</string>

@@ -3,13 +3,23 @@ package jp.handwriting.note.storage
 import java.io.*
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.util.Collections
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
 
 /** Format 3. Objects are immutable; a local head is installed only after its dependencies exist. */
-internal class ImmutableNoteStore(val directory: File, internal var fetch: ((String) -> InputStream)? = null) {
+internal class ImmutableNoteStore(
+    val directory: File,
+    internal var fetch: ((String) -> InputStream)?,
+    private val syncObjectNames: (File) -> Unit,
+) {
+    constructor(directory: File, fetch: ((String) -> InputStream)? = null) : this(directory, fetch, ::syncNoteDirectory)
+
     data class Body(val objectId: String, val size: Int, val hash: String)
+    data class VerifiedStroke(val ref: StrokeRef, val bytes: ByteArray, val bodyHash: String,
+        val placement: StrokePlacement)
     data class Row(val ref: StrokeRef, val entity: String, val placement: StrokePlacement,
         val body: Body, val heads: List<String>, val order: Long)
     data class Tombstone(val id: Long, val entity: String, val heads: List<String>, val order: Long)
@@ -20,46 +30,107 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
         val count get() = if (deleted) 0 else pages.sumOf { it.count }
         val bottom get() = pages.maxOfOrNull { it.bottom } ?: 0f
     }
+    data class RootDependencies(val noteId: String, val parents: List<String>, val pages: List<String>,
+        val tombstones: List<String>, val history: String?, val thumbnail: String?) {
+        constructor(root: Root) : this(root.info.id, root.parents, root.pages.map(Page::objectId),
+            root.tombstones.values.toList(), root.history, root.thumbnail)
+
+        internal val referenceCount get() = parents.size + pages.size + tombstones.size + 2
+    }
     private val objects = File(directory, "objects").also { check(it.isDirectory || it.mkdirs()) }
     private val heads = File(directory, "heads").also { check(it.isDirectory || it.mkdirs()) }
     init { syncNoteDirectory(directory); directory.parentFile?.let(::syncNoteDirectory) }
-    private val batchingObjectWrites = ThreadLocal<Boolean>()
+    private class ObjectWriteBatch(var dirty: Boolean)
+    private val objectWriteBatch = ThreadLocal<ObjectWriteBatch>()
+    private val objectNameSyncLock = Any()
+    @Volatile private var retryObjectNameSync = false
 
-    private fun syncObjectDirectory() {
-        if (batchingObjectWrites.get() != true) syncNoteDirectory(objects)
+    private fun flushObjectNames() = synchronized(objectNameSyncLock) {
+        retryObjectNameSync = true
+        syncObjectNames(objects)
+        retryObjectNameSync = false
     }
 
-    /** Sync all new object names before exposing the new head. File contents are synced individually. */
-    fun installEdit(edit: () -> Root) {
-        check(batchingObjectWrites.get() != true)
-        batchingObjectWrites.set(true)
-        val root = try {
-            edit()
-        } finally {
-            batchingObjectWrites.remove()
-            syncNoteDirectory(objects)
+    private fun syncObjectDirectory() {
+        val batch = objectWriteBatch.get()
+        if (batch == null) flushObjectNames() else batch.dirty = true
+    }
+
+    /** File contents are synced individually. Publish the names together before returning. */
+    fun <T> batchObjectNames(block: () -> T): T = batchObjectNames(forceSync = false, block)
+
+    private fun <T> batchObjectNames(forceSync: Boolean, block: () -> T): T {
+        if (objectWriteBatch.get() != null) {
+            check(!forceSync) { "Cannot install an edit inside a batch of object writes" }
+            return block()
         }
-        install(root, validate = false)
+        val batch = ObjectWriteBatch(dirty = forceSync)
+        objectWriteBatch.set(batch)
+        return try {
+            block()
+        } finally {
+            objectWriteBatch.remove()
+            if (batch.dirty || retryObjectNameSync) flushObjectNames()
+        }
+    }
+
+    fun installEdit(edit: () -> Root): Root {
+        val root = batchObjectNames(forceSync = true, edit)
+        writeHead(root)
+        return root
     }
     private val pageCache = object : LinkedHashMap<String, List<Row>>(8, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<Row>>?) = size > 8
     }
+    private data class AppendedPage(val page: Page, val rows: List<Row>)
+    private val appendedPages = object : LinkedHashMap<String, AppendedPage>(4, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, AppendedPage>?) = size > 4
+    }
+    private data class PackRecord(val offset: Long, val size: Int)
+    private data class PackIndex(val length: Long, val records: Map<String, PackRecord>)
+    private val packIndexes = object : LinkedHashMap<String, PackIndex>(8, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PackIndex>?) = size > 8
+    }
+    private val localDependencyCache = LinkedHashMap<String, RootDependencies>(16, .75f, true)
+    private var cachedDependencyReferences = 0
     private val recoveredHeads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     fun recovered(id: String) = id in recoveredHeads
+    fun hasRecoveredHead(): Boolean = recoveredHeads.any { id ->
+        File(heads, id).isFile || File(heads, "$id.bak").isFile
+    }
     private fun uuid(id: String) = id.also { require(UUID.fromString(it).toString() == it) }
     private fun objectFile(id: String) = File(objects, id.also { require(it.matches(OBJECT)) })
     fun objectNames(): Set<String> = objects.listFiles().orEmpty().filter { it.isFile && it.name.matches(OBJECT) }.map { it.name }.toSet()
-    fun objectBytes(id: String): ByteArray = openObject(id).use { it.readBytes() }.also { require(ContentHash.digest(it) == id.removePrefix("o-")) { "Damaged format 3 object: $id" } }
+    fun objectBytes(id: String): ByteArray = openObject(id).use { it.readBytes() }.also { verifyHash(id, it) }
+    private fun verifyHash(id: String, bytes: ByteArray) {
+        require(ContentHash.digest(bytes) == id.removePrefix("o-")) { "Damaged format 3 object: $id" }
+    }
     fun put(bytes: ByteArray): String {
         val id = "o-${ContentHash.digest(bytes)}"; val file = objectFile(id)
         if (file.exists()) { check(objectBytes(id).contentEquals(bytes)); return id }
+        writeObject(file, bytes)
+        return id
+    }
+    private fun writeObject(file: File, bytes: ByteArray) {
         val temporary = File(objects, ".write-${UUID.randomUUID()}")
         try {
             FileOutputStream(temporary).use { it.write(bytes); it.fd.sync() }
             Files.move(temporary.toPath(), file.toPath(), ATOMIC_MOVE)
             syncObjectDirectory()
         } finally { temporary.delete() }
-        return id
+    }
+
+    /** Torn advertisements have no effect. A matching advertisement must be a valid root. */
+    fun importCommit(id: String, bytes: ByteArray): Root? {
+        val file = objectFile(id)
+        val hash = id.removePrefix("o-")
+        if (ContentHash.digest(bytes) != hash) return null
+        require(bytes.size <= MAX_METADATA_BYTES) { "Storage metadata exceeds supported size" }
+        val root = decodeRoot(id, decodeMetadata(bytes, "root"))
+        if (file.exists()) require(ContentHash.digest(file) == hash) { "Damaged format 3 object: $id" }
+        else writeObject(file, bytes)
+        rememberLocalRootDependencies(root)
+        return root
     }
     fun importObject(id: String, input: InputStream, checkpoint: () -> Unit = {}) {
         val file = objectFile(id)
@@ -73,7 +144,7 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
             }
             require(ContentHash.digest(temporary) == id.removePrefix("o-")) { "Damaged incoming object" }
             Files.move(temporary.toPath(), file.toPath(), ATOMIC_MOVE)
-            syncNoteDirectory(objects)
+            syncObjectDirectory()
         } finally { temporary.delete() }
     }
     fun openObject(id: String, checkpoint: () -> Unit = {}): InputStream {
@@ -101,23 +172,48 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     fun allRoots(): List<Root> = ids().mapNotNull(::current)
     fun list(): List<Root> = allRoots().filter { !it.deleted }
     fun create(info: NoteInfo): Root = publish(Root("", info, 1, 0, emptyList(), null, emptyList()))
-    fun find(root: Root, ids: Set<Long>): Map<Long, Row> {
+    fun find(root: Root, ids: Set<Long>, appending: Boolean = false): Map<Long, Row> {
         val buckets = ids.map { it / 256 }.toSet()
-        return root.pages.filter { it.key.substringAfter(':').toLong() in buckets }.flatMap(::rows).filter { it.ref.id in ids }.associateBy { it.ref.id }
+        return root.pages.filter { it.key.substringAfter(':').toLong() in buckets }
+            .flatMap { if (appending) rowsForAppend(it) else rows(it) }.filter { it.ref.id in ids }.associateBy { it.ref.id }
     }
     fun install(root: Root, validate: Boolean = true) {
         if (validate) verify(root)
+        // A concurrent receiver may have published an object name that it has yet to sync.
+        flushObjectNames()
+        writeHead(root)
+    }
+    private fun writeHead(root: Root) {
         NoteFiles.atomicWrite(File(heads, uuid(root.info.id)), root.id.toByteArray(Charsets.US_ASCII))
         syncNoteDirectory(heads)
         recoveredHeads.remove(root.info.id)
     }
+
+    /** The journal keeps the frozen result reachable until neither local head points at a draft. */
+    fun installEditSession(root: Root, openingRootId: String) {
+        require(root.id == openingRootId || root.parents == listOf(openingRootId))
+        val head = File(heads, uuid(root.info.id))
+        fun pointsAt(file: File, id: String) =
+            runCatching { String(NoteFiles.readEnvelope(file), Charsets.US_ASCII) == id }.getOrDefault(false)
+
+        if (!pointsAt(head, root.id)) install(root, validate = false)
+        val backup = File(head.path + ".bak")
+        if (!pointsAt(backup, openingRootId)) {
+            val staged = File(heads, ".${head.name}.session-backup")
+            NoteFiles.atomicWrite(staged, openingRootId.toByteArray(Charsets.US_ASCII), skipUnchanged = true)
+            Files.move(staged.toPath(), backup.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        }
+        syncNoteDirectory(heads)
+    }
     private fun json(id: String, kind: String): JSONObject {
         if (!objectFile(id).exists()) openObject(id).close()
-        require(objectFile(id).length() <= 16L * 1024 * 1024) { "Storage metadata exceeds supported size" }
-        return JSONObject(String(objectBytes(id), Charsets.UTF_8)).also {
-        require(it.getInt("format") == 3 && it.getInt("minReader") == 3 && it.getInt("minWriter") == 3 && it.getString("kind") == kind) { "Unsupported storage format" }
-        }
+        require(objectFile(id).length() <= MAX_METADATA_BYTES) { "Storage metadata exceeds supported size" }
+        return decodeMetadata(objectBytes(id), kind)
     }
+    private fun decodeMetadata(bytes: ByteArray, kind: String): JSONObject =
+        JSONObject(String(bytes, Charsets.UTF_8)).also {
+            require(it.getInt("format") == 3 && it.getInt("minReader") == 3 && it.getInt("minWriter") == 3 && it.getString("kind") == kind) { "Unsupported storage format" }
+        }
     private fun envelope(kind: String) = JSONObject().put("format", 3).put("minReader", 3).put("minWriter", 3).put("kind", kind)
     private fun canonical(value: Any?): String = when (value) {
         null, JSONObject.NULL -> "null"
@@ -130,13 +226,53 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     }
     private fun putJson(json: JSONObject): String {
         val bytes = canonical(json).toByteArray(Charsets.UTF_8)
-        require(bytes.size <= 16 * 1024 * 1024) { "Storage metadata exceeds supported size; previous state has been retained" }
+        require(bytes.size <= MAX_METADATA_BYTES) { "Storage metadata exceeds supported size; previous state has been retained" }
         return put(bytes)
     }
     private fun strings(array: JSONArray) = List(array.length()) { array.getString(it) }
     private fun header(info: NoteInfo, next: Long) = java.util.Base64.getEncoder().encodeToString(NoteManifestCodec.encodeManifest(NoteManifest(info, emptyList(), next)))
-    fun root(id: String): Root {
-        val json = json(id, "root"); val noteId = uuid(json.getString("note"))
+    fun root(id: String): Root = decodeRoot(id, json(id, "root"))
+    /** A local hint for sync. Missing objects must not trigger a remote fetch. */
+    fun localRoot(id: String): Root? = verifiedLocalRootBytes(id)?.let { decodeRoot(id, decodeMetadata(it, "root")) }
+
+    /** Reuse the decoded dependency graph after rechecking the current local bytes. */
+    internal fun localRootDependencies(id: String): RootDependencies? {
+        val bytes = verifiedLocalRootBytes(id) ?: return null
+        synchronized(localDependencyCache) { localDependencyCache[id] }?.let { return it }
+        return rememberLocalRootDependencies(decodeRoot(id, decodeMetadata(bytes, "root")))
+    }
+
+    private fun verifiedLocalRootBytes(id: String): ByteArray? {
+        val file = objectFile(id)
+        if (!file.isFile) return null
+        val length = file.length()
+        require(length in 1L..MAX_METADATA_BYTES.toLong()) { "Invalid storage metadata size" }
+        val bytes = ByteArray(length.toInt())
+        DataInputStream(file.inputStream()).use { input ->
+            input.readFully(bytes)
+            require(input.read() == -1) { "Storage metadata changed while reading" }
+        }
+        verifyHash(id, bytes)
+        return bytes
+    }
+
+    private fun rememberLocalRootDependencies(root: Root): RootDependencies = synchronized(localDependencyCache) {
+        localDependencyCache[root.id]?.let { return@synchronized it }
+        val dependencies = RootDependencies(root)
+        val references = dependencies.referenceCount
+        if (references <= MAX_LOCAL_DEPENDENCY_REFS) {
+            val eldest = localDependencyCache.entries.iterator()
+            while (localDependencyCache.size >= MAX_LOCAL_DEPENDENCY_ROOTS || cachedDependencyReferences + references > MAX_LOCAL_DEPENDENCY_REFS) {
+                cachedDependencyReferences -= eldest.next().value.referenceCount
+                eldest.remove()
+            }
+            localDependencyCache[root.id] = dependencies
+            cachedDependencyReferences += references
+        }
+        dependencies
+    }
+    private fun decodeRoot(id: String, json: JSONObject): Root {
+        val noteId = uuid(json.getString("note"))
         val manifest = NoteManifestCodec.decodeManifest(noteId, java.util.Base64.getDecoder().decode(json.getString("header")))
         val pages = json.getJSONArray("pages").let { array -> List(array.length()) { i ->
             val p = array.getJSONObject(i)
@@ -181,16 +317,34 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
             pageCache[page.objectId] = rows
         }
     }
-    private fun page(key: String, rows: List<Row>): Page {
+    @Synchronized private fun rowsForAppend(page: Page): List<Row> {
+        pageCache[page.objectId]?.let { return it }
+        val appended = appendedPages.remove(page.objectId)?.takeIf { it.page == page } ?: return rows(page)
+        // The typed rows came from the writer. Verify the persisted bytes on first use.
+        require(objectFile(page.objectId).length() <= 16L * 1024 * 1024) { "Storage metadata exceeds supported size" }
+        objectBytes(page.objectId)
+        require(appended.rows.map { it.ref.storageId }.distinct().size == appended.rows.size)
+        pageCache[page.objectId] = appended.rows
+        return appended.rows
+    }
+    private fun page(key: String, rows: List<Row>, appending: Boolean = false): Page {
         require(rows.isNotEmpty() && rows.size <= 256)
-        val json = envelope("page").put("key", key).put("rows", JSONArray().also { array -> rows.sortedBy { it.ref.id }.forEach { row ->
+        val ordered = rows.sortedBy { it.ref.id }
+        val json = envelope("page").put("key", key).put("rows", JSONArray().also { array -> ordered.forEach { row ->
             array.put(JSONObject().put("id", row.ref.id).put("storage", row.ref.storageId).put("entity", row.entity)
                 .put("placement", JSONArray().put(row.placement.startY).put(row.placement.top).put(row.placement.bottom))
                 .put("object", row.body.objectId).put("size", row.body.size).put("hash", row.body.hash)
                 .put("heads", JSONArray(row.heads)).put("order", row.order))
         } })
-        return Page(key, putJson(json), rows.size, rows.minOf { it.placement.top }, rows.maxOf { it.placement.bottom })
+        val page = Page(key, putJson(json), rows.size, rows.minOf { it.placement.top }, rows.maxOf { it.placement.bottom })
+        if (appending && ordered.none { it.placement.hasNegativeZero() }) {
+            synchronized(this) { appendedPages[page.objectId] = AppendedPage(page, ordered) }
+        }
+        return page
     }
+    // JSON writers can normalize signed zero, which needs the serialized value on re-read.
+    private fun StrokePlacement.hasNegativeZero(): Boolean =
+        startY.toRawBits() == Int.MIN_VALUE || top.toRawBits() == Int.MIN_VALUE || bottom.toRawBits() == Int.MIN_VALUE
     private fun pageKey(id: Long, placement: StrokePlacement) = "${placement.band}:${id / 256}"
     private fun tombstones(id: String): List<Tombstone> {
         val value = json(id, "tombstones"); val array = value.getJSONArray("rows"); require(array.length() in 1..256)
@@ -222,7 +376,76 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
         override fun iterator(): Iterator<StrokeRef> = (if (root.deleted) emptyList() else root.pages).asSequence()
             .flatMap { page -> rows(page).asSequence().map { it.ref } }.iterator()
     }, root.nextId)
-    fun visible(root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit = {}, onePage: Boolean = false): List<Pair<StrokeRef, ByteArray>> {
+    fun visible(root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit = {}, onePage: Boolean = false): List<Pair<StrokeRef, ByteArray>> =
+        readVisible(root, top, bottom, loaded, checkpoint, onePage) { row, bytes -> row.ref to bytes }
+
+    fun verifiedVisible(root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit, onePage: Boolean = false): List<VerifiedStroke> =
+        readVisible(root, top, bottom, loaded, checkpoint, onePage) { row, bytes ->
+            VerifiedStroke(row.ref, bytes, row.body.hash, row.placement)
+        }
+
+    fun planVisible(root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit): VisibleRead =
+        VisibleRead(selectVisibleRows(root, top, bottom, loaded, checkpoint, onePage = false), checkpoint)
+
+    fun planAll(root: Root, checkpoint: () -> Unit): VisibleRead {
+        if (root.deleted) return VisibleRead(emptyList(), checkpoint)
+        val all = root.pages.asSequence().flatMap { page ->
+            checkpoint()
+            rows(page).asSequence()
+        }
+            .sortedBy { it.ref.id }.toList()
+        return VisibleRead(all, checkpoint)
+    }
+
+    inner class VisibleRead internal constructor(selected: List<Row>, checkpoint: () -> Unit) {
+        /** Selected metadata in stroke-ID order. The bodies still need to be read and verified. */
+        val rows: List<Row> = Collections.unmodifiableList(selected)
+        private val packs: Map<String, List<IndexedValue<Row>>>
+        val packCount get() = packs.size
+
+        init {
+            val storageIds = HashSet<String>()
+            packs = rows.withIndex().groupBy { (_, row) ->
+                checkpoint()
+                require(storageIds.add(row.ref.storageId)) { "Duplicate stroke storage ID" }
+                row.body.objectId
+            }
+        }
+
+        fun read(checkpoint: () -> Unit): List<VerifiedStroke> {
+            val bytes = HashMap<String, ByteArray>()
+            for ((objectId, members) in packs) {
+                readOnePack(objectId, requestedBodies(members), bytes, checkpoint)
+            }
+            return rows.map { row -> VerifiedStroke(row.ref, bytes.getValue(row.ref.storageId), row.body.hash, row.placement) }
+        }
+
+        suspend fun forEachVerifiedPack(
+            checkpoint: () -> Unit,
+            consume: suspend (List<IndexedValue<VerifiedStroke>>) -> Unit,
+        ) {
+            for ((objectId, members) in packs) {
+                val bytes = HashMap<String, ByteArray>()
+                readOnePack(objectId, requestedBodies(members), bytes, checkpoint)
+                checkpoint()
+                consume(members.map { (index, row) ->
+                    IndexedValue(index, VerifiedStroke(row.ref, bytes.getValue(row.ref.storageId), row.body.hash, row.placement))
+                })
+            }
+        }
+
+        private fun requestedBodies(members: List<IndexedValue<Row>>): Map<String, Body> =
+            members.associate { (_, row) -> row.ref.storageId to row.body }
+    }
+
+    private fun <T> readVisible(
+        root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit, onePage: Boolean,
+        result: (Row, ByteArray) -> T,
+    ): List<T> = readVisibleRows(selectVisibleRows(root, top, bottom, loaded, checkpoint, onePage), checkpoint, result)
+
+    private fun selectVisibleRows(
+        root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit, onePage: Boolean,
+    ): List<Row> {
         if (root.deleted) return emptyList()
         val pages = root.pages.filter { it.bottom >= top && it.top <= bottom }.sortedBy { kotlin.math.abs((it.top.toDouble() + it.bottom) / 2 - (top.toDouble() + bottom) / 2) }
         val selected = mutableListOf<Row>()
@@ -232,19 +455,44 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
             selected += wanted
             if (onePage && wanted.isNotEmpty()) break
         }
-        val bodies = readBodies(selected.associate { it.ref.storageId to it.body }, checkpoint)
-        return selected.sortedBy { it.ref.id }.map { it.ref to bodies.getValue(it.ref.storageId) }
+        selected.sortBy { it.ref.id }
+        require((1 until selected.size).none { selected[it - 1].ref.id == selected[it].ref.id }) { "Duplicate visible stroke ID" }
+        return selected
+    }
+    private fun <T> readVisibleRows(selected: List<Row>, checkpoint: () -> Unit, result: (Row, ByteArray) -> T): List<T> {
+        val wanted = uniqueBodies(selected)
+        val bodies = readBodies(wanted, checkpoint)
+        return selected.map { result(it, bodies.getValue(it.ref.storageId)) }
     }
     fun pending(root: Root, top: Float, bottom: Float, loaded: Set<Long>) = !root.deleted && root.pages.any { page ->
         page.bottom >= top && page.top <= bottom && rows(page).any { it.ref.id !in loaded && it.placement.bottom >= top && it.placement.top <= bottom }
     }
-    fun read(root: Root, refs: List<StrokeRef>): List<Pair<StrokeRef, ByteArray>> {
+    fun read(root: Root, refs: List<StrokeRef>): List<Pair<StrokeRef, ByteArray>> = read(root, refs) {}
+    fun read(root: Root, refs: List<StrokeRef>, checkpoint: () -> Unit): List<Pair<StrokeRef, ByteArray>> =
+        readSelected(root, refs, checkpoint) { row, bytes -> row.ref to bytes }
+
+    fun verifiedRead(root: Root, refs: List<StrokeRef>, checkpoint: () -> Unit): List<VerifiedStroke> =
+        readSelected(root, refs, checkpoint) { row, bytes ->
+            VerifiedStroke(row.ref, bytes, row.body.hash, row.placement)
+        }
+
+    private fun <T> readSelected(root: Root, refs: List<StrokeRef>, checkpoint: () -> Unit,
+        result: (Row, ByteArray) -> T): List<T> {
         val wanted = refs.associateBy { it.id }; val buckets = wanted.keys.map { it / 256 }.toSet()
-        val rows = root.pages.filter { it.key.substringAfter(':').toLong() in buckets }.flatMap(::rows)
+        require(wanted.size == refs.size) { "Duplicate requested stroke ID" }
+        val rows = root.pages.filter { it.key.substringAfter(':').toLong() in buckets }.flatMap { page ->
+            checkpoint()
+            rows(page)
+        }
             .filter { wanted[it.ref.id] == it.ref }
         require(rows.size == refs.size) { "Missing referenced stroke" }
-        val bytes = readBodies(rows.associate { it.ref.storageId to it.body })
-        return refs.map { it to bytes.getValue(it.storageId) }
+        val bodies = uniqueBodies(rows)
+        val bytes = readBodies(bodies, checkpoint)
+        val rowsById = rows.associateBy { it.ref.id }
+        return refs.map { ref -> result(rowsById.getValue(ref.id), bytes.getValue(ref.storageId)) }
+    }
+    private fun uniqueBodies(rows: List<Row>): Map<String, Body> = rows.associate { it.ref.storageId to it.body }.also {
+        require(it.size == rows.size) { "Duplicate stroke storage ID" }
     }
     private fun pack(records: Map<String, ByteArray>): Map<String, Body> {
         val temporary = File(objects, ".pack-${UUID.randomUUID()}")
@@ -264,33 +512,91 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     private fun readBodies(wanted: Map<String, Body>, checkpoint: () -> Unit = {}): Map<String, ByteArray> {
         val result = mutableMapOf<String, ByteArray>()
         wanted.entries.groupBy { it.value.objectId }.forEach { (objectId, members) ->
-            val requested = members.associate { it.key to it.value }; val seen = mutableSetOf<String>()
-            val digest = java.security.MessageDigest.getInstance("SHA-256")
-            // Buffer below the digest so every consumed byte is still verified, including skipped bodies.
-            java.security.DigestInputStream(openObject(objectId, checkpoint).buffered(), digest).use { stream -> DataInputStream(stream).use { input ->
-                require(input.readInt() == PACK_MAGIC)
-                val count = input.readInt(); require(count in 1..1_000_000)
-                val buffer = ByteArray(8192)
-                repeat(count) {
-                    checkpoint()
-                    val id = uuid(input.readUTF()); require(seen.add(id))
-                    val size = input.readInt(); require(size in 1..MAX_RECORD)
-                    val ref = requested[id]
-                    if (ref != null) {
-                        require(ref.size == size)
-                        val bytes = ByteArray(size).also(input::readFully); require(ContentHash.digest(bytes) == ref.hash)
-                        result[id] = bytes
-                    } else {
-                        var remaining = size
-                        while (remaining > 0) { checkpoint(); val n = input.read(buffer, 0, minOf(buffer.size, remaining)); require(n > 0); remaining -= n }
-                    }
-                }
-                require(input.read() == -1)
-            } }
-            require(ContentHash.hex(digest.digest()) == objectId.removePrefix("o-")) { "Damaged body pack" }
-            require(requested.keys.all { it in result })
+            val requested = members.associate { it.key to it.value }
+            readOnePack(objectId, requested, result, checkpoint)
         }
         return result
+    }
+
+    private fun readOnePack(objectId: String, requested: Map<String, Body>, result: MutableMap<String, ByteArray>,
+        checkpoint: () -> Unit) {
+        val index = synchronized(packIndexes) { packIndexes[objectId] }
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val scanned = java.security.DigestInputStream(openObject(objectId, checkpoint).buffered(), digest).use { stream ->
+            // The index skips repeated record parsing. Every byte, including unrequested
+            // payloads and headers, still passes through the digest on every read.
+            val pack = PackReader(stream, checkpoint)
+            if (index != null && requested.size <= index.records.size / PACK_INDEX_SKIP_FACTOR) {
+                pack.read(index, requested, result)
+                null
+            } else pack.scan(requested, result, cacheIndex = index == null)
+        }
+        require(ContentHash.hex(digest.digest()) == objectId.removePrefix("o-")) { "Damaged body pack" }
+        require(requested.keys.all { it in result })
+        if (scanned != null) synchronized(packIndexes) { packIndexes[objectId] = scanned }
+    }
+
+    private class PackReader(stream: InputStream, private val checkpoint: () -> Unit) {
+        private var input = DataInputStream(stream)
+        private val buffer by lazy(LazyThreadSafetyMode.NONE) { ByteArray(8192) }
+
+        private fun consume(bytes: Long) {
+            var remaining = bytes
+            while (remaining > 0) {
+                checkpoint()
+                val n = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                require(n > 0)
+                remaining -= n
+            }
+        }
+
+        private fun body(size: Int, ref: Body): ByteArray {
+            require(ref.size == size)
+            return ByteArray(size).also {
+                input.readFully(it)
+                require(ContentHash.digest(it) == ref.hash)
+            }
+        }
+
+        fun scan(requested: Map<String, Body>, result: MutableMap<String, ByteArray>, cacheIndex: Boolean): PackIndex? {
+            require(input.readInt() == PACK_MAGIC)
+            val count = input.readInt()
+            require(count in 1..1_000_000)
+            val records = if (cacheIndex && count <= PACK_INDEX_MAX_RECORDS && requested.size <= count / PACK_INDEX_SKIP_FACTOR)
+                HashMap<String, PackRecord>() else null
+            val seen = if (records == null) HashSet<String>() else null
+            var position = 2L * Int.SIZE_BYTES
+            if (records != null) input = DataInputStream(object : FilterInputStream(input) {
+                override fun read(): Int = super.read().also { if (it >= 0) position++ }
+                override fun read(bytes: ByteArray, offset: Int, length: Int): Int =
+                    super.read(bytes, offset, length).also { if (it > 0) position += it }
+            })
+            repeat(count) {
+                checkpoint()
+                val id = input.readUTF()
+                require(UUID.fromString(id).toString() == id)
+                val size = input.readInt()
+                require(size in 1..MAX_RECORD)
+                if (records != null) require(records.put(id, PackRecord(position, size)) == null)
+                else require(checkNotNull(seen).add(id))
+                val ref = requested[id]
+                if (ref != null) result[id] = body(size, ref) else consume(size.toLong())
+            }
+            require(input.read() == -1)
+            return records?.let { PackIndex(position, it) }
+        }
+
+        fun read(index: PackIndex, requested: Map<String, Body>, result: MutableMap<String, ByteArray>) {
+            val ordered = requested.keys.map { id -> id to requireNotNull(index.records[id]) }.sortedBy { it.second.offset }
+            var position = 0L
+            ordered.forEach { (id, record) ->
+                consume(record.offset - position)
+                result[id] = body(record.size, requested.getValue(id))
+                position = record.offset + record.size
+            }
+            consume(index.length - position)
+            require(input.read() == -1)
+        }
     }
     private fun eventJson(event: MisqFile.Event) = JSONObject().put("version", event.version).put("entity", event.entity)
         .put("parents", JSONArray(event.parents)).put("blob", event.blob ?: JSONObject.NULL).put("order", event.order).put("at", event.at)
@@ -365,12 +671,13 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
     }
     /** Only observed IDs may be deleted; unread pages are retained by reference. */
     fun edit(base: Root, info: NoteInfo, nextId: Long, observed: Set<Long>, entries: List<Pair<StrokeRef, Pair<StrokePlacement, ByteArray>>>,
-        addedSince: Long = Long.MAX_VALUE): Root {
+        addedSince: Long = Long.MAX_VALUE, appending: Boolean = false): Root {
         require(!base.deleted && info.id == base.info.id && nextId >= base.nextId)
         val incoming = entries.associateBy { it.first.id }; require(incoming.size == entries.size && entries.all { it.first.id > 0 && it.first.id < nextId })
         val touchedBuckets = (observed + incoming.keys).map { it / 256 }.toSet()
         val affected = base.pages.filter { it.key.substringAfter(':').toLong() in touchedBuckets || it.key.substringAfter(':').toLong() >= addedSince / 256 }
-        val oldRows = affected.flatMap(::rows).associateBy { it.ref.id }; val retained = oldRows.toMutableMap()
+        val oldRows = affected.flatMap { if (appending) rowsForAppend(it) else rows(it) }.associateBy { it.ref.id }
+        val retained = oldRows.toMutableMap()
         val removed = base.tombstones.filterKeys { it in touchedBuckets || it >= addedSince / 256 }
             .values.flatMap(::tombstones).associateBy { it.id }.toMutableMap()
         val tombstoneBuckets = (touchedBuckets + base.tombstones.keys.filter { it >= addedSince / 256 }).toSet()
@@ -386,29 +693,132 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
         if (batch.isNotEmpty()) newBodies += pack(batch)
         batch = linkedMapOf(); bytes = 0
         }
+        // Keep the compatible event encoding, but omit wall-clock information from new stroke events.
         (observed + oldRows.keys.filter { it >= addedSince } + incoming.keys).forEach { id ->
             val old = oldRows[id]; val entry = incoming[id]
             if (entry == null) {
                 if (old != null) {
                     retained.remove(id)
-                    val version = MisqFile.Event(UUID.randomUUID().toString(), old.entity, old.heads, null, old.order, info.updatedAt)
+                    val version = MisqFile.Event(UUID.randomUUID().toString(), old.entity, old.heads, null, old.order)
                     events += version; removed[id] = Tombstone(id, old.entity, listOf(version.version), old.order)
                 }
             } else {
                 val dead = removed.remove(id)
                 val entity = old?.entity ?: dead?.entity ?: entry.first.storageId; val order = old?.order ?: dead?.order ?: ++lastOrder
-                val version = if (old?.ref == entry.first) null else MisqFile.Event(UUID.randomUUID().toString(), entity, old?.heads ?: dead?.heads.orEmpty(), entry.first.storageId, order, info.updatedAt)
+                val version = if (old?.ref == entry.first) null else MisqFile.Event(UUID.randomUUID().toString(), entity, old?.heads ?: dead?.heads.orEmpty(), entry.first.storageId, order)
                 if (version != null) { events += version; entities[id] = entity }
                 retained[id] = Row(entry.first, entity, entry.second.first, if (version == null) checkNotNull(old).body else newBodies.getValue(entry.first.storageId), version?.let { listOf(it.version) } ?: checkNotNull(old).heads, order)
             }
         }
         val unchanged = base.pages.filter { it !in affected }
-        val pages = unchanged + retained.values.groupBy { pageKey(it.ref.id, it.placement) }.map { (key, rows) -> page(key, rows) }
+        val pages = unchanged + retained.values.groupBy { pageKey(it.ref.id, it.placement) }.map { (key, rows) -> page(key, rows, appending) }
         require(pages.map { it.key }.distinct().size == pages.size)
         val history = if (events.isEmpty()) base.history else history(base.history, events, entities, newBodies, replacements.associate { it.first.storageId to it.second.first })
         val tombstones = base.tombstones.filterKeys { it !in tombstoneBuckets } + removed.values.groupBy { it.id / 256 }.mapValues { saveTombstones(it.value) }
-        return publish(base.copy(id = "", info = info, nextId = nextId, lastOrder = lastOrder, pages = pages, history = history, parents = listOf(base.id), thumbnailKey = null, tombstones = tombstones))
+        val updated = base.copy(id = "", info = info, nextId = nextId, lastOrder = lastOrder, pages = pages,
+            history = history, parents = listOf(base.id), thumbnailKey = null, tombstones = tombstones)
+        if (base.thumbnail == null || base.thumbnailKey == null || base.info.paper.color != info.paper.color) {
+            return publish(updated)
+        }
+        val orderedPages = pages.sortedBy { it.key }
+        val thumbnailKey = if (previewPages(base.pages) == previewPages(orderedPages) &&
+            base.thumbnailKey == previewKey(base)) previewKey(updated.copy(pages = orderedPages)) else null
+        return publish(updated.copy(thumbnailKey = thumbnailKey))
     }
+    // Page identities cover both the visible rows and their immutable stroke bodies.
+    private fun previewPages(pages: List<Page>) = pages.filter { it.bottom >= 0f && it.top <= PREVIEW_LIMIT }
+
+    /** Derive the final stroke changes from page identities, without loading untouched pages or draft history. */
+    fun squashEditSession(base: Root, draft: Root): Root {
+        require(!base.deleted && !draft.deleted && base.info.id == draft.info.id && draft.nextId >= base.nextId)
+        if (draft.id == base.id) return base
+        require(base.info.createdAt == draft.info.createdAt)
+
+        val openingPages = base.pages.associateBy(Page::key)
+        val draftPages = draft.pages.associateBy(Page::key)
+        val changedKeys = (openingPages.keys + draftPages.keys).filterTo(mutableSetOf()) { openingPages[it] != draftPages[it] }
+        val openingRows = changedKeys.mapNotNull(openingPages::get).flatMap(::rows).associateBy { it.ref.id }
+        val draftRows = changedKeys.mapNotNull(draftPages::get).flatMap(::rows).associateBy { it.ref.id }
+        val deletedIds = openingRows.keys - draftRows.keys
+        val addedIds = draftRows.keys - openingRows.keys
+        val replacements = draftRows.values.filter { openingRows[it.ref.id]?.ref != it.ref }
+
+        val sameHeader = draft.info.title == base.info.title && draft.info.paper == base.info.paper &&
+            draft.info.color == base.info.color && draft.info.size == base.info.size
+        val sameStrokes = deletedIds.isEmpty() && replacements.isEmpty() && draftRows.values.all { row ->
+            val old = openingRows.getValue(row.ref.id)
+            require(old.body.hash == row.body.hash && old.body.size == row.body.size) { "Conflicting immutable body" }
+            old.placement == row.placement
+        }
+        if (sameHeader && sameStrokes) return base
+
+        val tombstoneBuckets = (deletedIds + addedIds).map { it / 256 }.toSet()
+        val removed = base.tombstones.filterKeys { it in tombstoneBuckets }.values
+            .flatMap(::tombstones).associateBy { it.id }.toMutableMap()
+        val bodies = sessionBodies(replacements)
+        val events = mutableListOf<MisqFile.Event>()
+        val entities = mutableMapOf<Long, String>()
+        val placements = mutableMapOf<String, StrokePlacement>()
+        for (id in deletedIds.sorted()) {
+            val old = openingRows.getValue(id)
+            val event = MisqFile.Event(UUID.randomUUID().toString(), old.entity, old.heads, null, old.order)
+            events += event
+            removed[id] = Tombstone(id, old.entity, listOf(event.version), old.order)
+        }
+        val retained = draftRows.values.sortedBy { it.ref.id }.map { row ->
+            val id = row.ref.id
+            val old = openingRows[id]
+            if (old?.ref == row.ref) {
+                require(old.body.hash == row.body.hash && old.body.size == row.body.size) { "Conflicting immutable body" }
+                old.copy(placement = row.placement)
+            } else {
+                val dead = removed.remove(id)
+                val entity = old?.entity ?: dead?.entity ?: row.entity
+                val order = old?.order ?: dead?.order ?: row.order
+                require(row.entity == entity && row.order == order)
+                val event = MisqFile.Event(UUID.randomUUID().toString(), entity, old?.heads ?: dead?.heads.orEmpty(), row.ref.storageId, order)
+                events += event
+                entities[id] = entity
+                placements[row.ref.storageId] = row.placement
+                row.copy(body = bodies.getValue(row.ref.storageId), heads = listOf(event.version))
+            }
+        }
+
+        val changedPages = retained.groupBy { pageKey(it.ref.id, it.placement) }.map { (key, entries) ->
+            page(key, entries)
+        }
+        val pages = (base.pages.filter { it.key !in changedKeys } + changedPages).sortedBy(Page::key)
+        val tombstoneObjects = base.tombstones.filterKeys { it !in tombstoneBuckets } +
+            removed.values.groupBy { it.id / 256 }.mapValues { saveTombstones(it.value) }
+        // Page IDs can change during compaction even though the preview still represents the same rows.
+        val validDraftPreview = draft.thumbnail != null && draft.thumbnailKey == previewKey(draft)
+        val validOpeningPreview = base.thumbnail != null && base.thumbnailKey == previewKey(base) &&
+            base.info.paper.color == draft.info.paper.color && previewPages(base.pages) == previewPages(pages)
+        val updated = draft.copy(id = "", pages = pages, parents = listOf(base.id), tombstones = tombstoneObjects,
+            lastOrder = maxOf(base.lastOrder, retained.maxOfOrNull(Row::order) ?: 0L),
+            history = if (events.isEmpty()) base.history else history(base.history, events, entities, bodies, placements),
+            thumbnail = if (validDraftPreview) draft.thumbnail else base.thumbnail, thumbnailKey = null)
+        return publish(if (validDraftPreview || validOpeningPreview) updated.copy(thumbnailKey = previewKey(updated)) else updated)
+    }
+
+    private fun sessionBodies(rows: List<Row>): Map<String, Body> = buildMap {
+        for ((objectId, members) in rows.groupBy { it.body.objectId }) {
+            val requested = uniqueBodies(members)
+            val count = DataInputStream(openObject(objectId)).use { input ->
+                require(input.readInt() == PACK_MAGIC)
+                input.readInt().also { require(it in requested.size..1_000_000) }
+            }
+            if (count == requested.size) {
+                putAll(requested)
+            } else {
+                // Do not publish transient records that happen to share a pack with surviving strokes.
+                val bytes = linkedMapOf<String, ByteArray>()
+                readOnePack(objectId, requested, bytes, checkpoint = {})
+                putAll(pack(bytes))
+            }
+        }
+    }
+
     fun remove(base: Root): Root {
         if (base.deleted) return base
         val removed = edit(base, base.info, base.nextId, base.pages.flatMap(::rows).map { it.ref.id }.toSet(), emptyList())
@@ -462,39 +872,55 @@ internal class ImmutableNoteStore(val directory: File, internal var fetch: ((Str
         val value = JSONObject(String(objectBytes(id), Charsets.UTF_8))
         require(value.getInt("format") == 3 && value.getInt("minReader") == 3 && value.getInt("minWriter") == 3)
         return when (value.getString("kind")) {
-            "root" -> root(id).let { root -> root.pages.map { it.objectId }.toSet() + listOfNotNull(root.history, root.thumbnail) }
+            "root" -> decodeRoot(id, value).let { root -> root.pages.map { it.objectId }.toSet() + listOfNotNull(root.history, root.thumbnail) }
             "page" -> value.getJSONArray("rows").let { rows -> (0 until rows.length()).map { rows.getJSONObject(it).getString("object") }.toSet() }
             "history" -> listOfNotNull(value.optString("parent").takeIf { it.isNotEmpty() }).toSet() + value.getJSONObject("bodies").let { bodies -> bodies.keys().asSequence().map { bodies.getJSONObject(it).getString("object") }.toSet() }
             else -> error("Unknown storage object")
         }.also { require(it.all { name -> name.matches(OBJECT) }) }
     }
-    fun closure(root: Root, stop: Set<String> = emptySet()): Set<String> {
-        val found = linkedSetOf<String>(); val pending = java.util.ArrayDeque<Pair<String, String>>(); pending.add(root.id to "root")
+    fun closure(root: Root, stop: Set<String> = emptySet()): Set<String> = closure(root, stop, emptyMap())
+
+    internal fun closureFromVerifiedRoots(root: Root, verified: Map<String, RootDependencies>): Set<String> =
+        closure(root, emptySet(), verified)
+
+    private fun closure(root: Root, stop: Set<String>, verified: Map<String, RootDependencies>): Set<String> {
+        val found = linkedSetOf<String>()
+        val pending = java.util.ArrayDeque<Pair<String, String>>()
+        fun visit(id: String, kind: String) {
+            // Record dependencies in discovery order and queue only objects that need parsing.
+            if (found.add(id) && kind != "body" && id !in stop) pending.add(id to kind)
+        }
+        visit(root.id, "root")
         while (pending.isNotEmpty()) {
-            val (id, kind) = pending.removeFirst(); if (!found.add(id)) continue
-            if (id in stop) continue
-            if (kind == "body") continue
-            val value = json(id, kind)
+            val (id, kind) = pending.removeFirst()
             when (kind) {
-                "root" -> root(id).let { r ->
-                    require(r.info.id == root.info.id) { "Invalid cross-notebook ancestor" }
-                    r.pages.forEach { pending.add(it.objectId to "page") }
-                    r.tombstones.values.forEach { pending.add(it to "tombstones") }
-                    r.parents.forEach { pending.add(it to "root") }
-                    r.history?.let { pending.add(it to "history") }; r.thumbnail?.let { pending.add(it to "body") }
+                "root" -> (verified[id] ?: RootDependencies(this.root(id))).let { r ->
+                    require(r.noteId == root.info.id) { "Invalid cross-notebook ancestor" }
+                    r.pages.forEach { visit(it, "page") }
+                    r.tombstones.forEach { visit(it, "tombstones") }
+                    r.parents.forEach { visit(it, "root") }
+                    r.history?.let { visit(it, "history") }; r.thumbnail?.let { visit(it, "body") }
                 }
-                "page" -> value.getJSONArray("rows").let { rows -> repeat(rows.length()) { pending.add(rows.getJSONObject(it).getString("object") to "body") } }
+                "page" -> json(id, kind).getJSONArray("rows").let { rows -> repeat(rows.length()) { visit(rows.getJSONObject(it).getString("object"), "body") } }
                 "history" -> {
-                    value.optString("parent").takeIf { it.isNotEmpty() }?.let { pending.add(it to "history") }
-                    value.getJSONObject("bodies").let { records -> records.keys().forEach { pending.add(records.getJSONObject(it).getString("object") to "body") } }
+                    val value = json(id, kind)
+                    value.optString("parent").takeIf { it.isNotEmpty() }?.let { visit(it, "history") }
+                    value.getJSONObject("bodies").let { records -> records.keys().forEach { visit(records.getJSONObject(it).getString("object"), "body") } }
                 }
+                else -> json(id, kind)
             }
         }
         return found
     }
     companion object {
+        internal const val PREVIEW_LIMIT = 1000f
         private const val PACK_MAGIC = 0x4D535033
+        private const val PACK_INDEX_MAX_RECORDS = 4096
+        private const val PACK_INDEX_SKIP_FACTOR = 4
         private const val MAX_RECORD = 128 * 1024 * 1024
+        private const val MAX_METADATA_BYTES = 16 * 1024 * 1024
+        private const val MAX_LOCAL_DEPENDENCY_ROOTS = 1024
+        private const val MAX_LOCAL_DEPENDENCY_REFS = 32 * 1024
         private const val PACK_TARGET = 4L * 1024 * 1024
         private val HASH = Regex("[a-f0-9]{64}")
         internal val OBJECT = Regex("o-[a-f0-9]{64}")

@@ -46,7 +46,7 @@ internal class MergeReviewSession private constructor(val conflicts: List<NoteCo
             val source = NoteRepository.decodeStroke(value.blob, reader(value).stroke(value.blob))
             if (source.image != null) source else {
                 val epsilon = StrokeFidelity.displayEpsilon(source.ink.brush.size)
-                if (source.ink.brush.epsilon <= epsilon) source else EditorStroke(source.ink.copy(source.ink.brush.copy(epsilon = epsilon)), source.storageId)
+                if (source.ink.brush.epsilon <= epsilon) source else EditorStroke(source.ink.copy(source.ink.brush.copy(epsilon = epsilon)), source.storageId, source.underlineMark)
             }
         }
         while (decoded.size > 1 && decoded.values.sumOf { it.image?.data?.png?.size?.toLong() ?: (it.ink.inputs.size * 128L + 4096L) } > 24L * 1024 * 1024)
@@ -122,6 +122,7 @@ internal class MergeReviewSession private constructor(val conflicts: List<NoteCo
     suspend fun previewDocument(strength: MergeStrength, decisions: Map<String, Set<Int>>): PreviewDocument {
         val values = multiPlan.result(strength, decisions)
         val stars = mutableListOf<StrokeIndex.Bounds>()
+        val underlines = mutableListOf<StrokeIndex.Bounds>()
         val starIds = mutableSetOf<String>()
         var bottom = 1000f
         for (value in values) {
@@ -129,14 +130,13 @@ internal class MergeReviewSession private constructor(val conflicts: List<NoteCo
             val bounds = box(value) ?: continue
             bottom = maxOf(bottom, bounds.bottom + 24f)
             val ink = stroke(value).inkOrNull ?: continue
-            if (SingleStrokeStar.matches(List(ink.inputs.size) { index ->
-                val point = ink.inputs[index]; SingleStrokeStar.Point(point.x, point.y)
-            })) {
+            if (SingleStrokeStar.matches(ink.inputs)) {
                 stars += bounds; starIds += value.blob
             }
+            if (stroke(value).underlineMark) underlines += bounds
         }
         val paper = multiPlan.paper(strength, decisions)
-        return PreviewDocument(bottom, StarPreviewRows.group(stars)) { band ->
+        return PreviewDocument(bottom, StarPreviewRows.group(stars), UnderlinePreviewRows.group(underlines)) { band ->
             val visible = spatial.query(StrokeIndex.Bounds(band.left, band.top, band.right, band.bottom)).mapTo(hashSetOf()) { it.second.key }
             val strokes = values.asSequence().filter { it.key in visible || it.blob in starIds }.map { value ->
                 stroke(value)

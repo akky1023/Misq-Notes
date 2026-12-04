@@ -29,6 +29,60 @@ class Format3IntegrationTest {
             .add(androidx.ink.brush.InputToolType.STYLUS, 120f, y + 20, 20, pressure = .5f)
         return OrderedEdits.Entry(id, EditorStroke(androidx.ink.strokes.Stroke(brush, inputs)))
     }
+
+    @Test fun openingMultiplePacksRejectsCorruptionBeforePublishingAnyStrokes() = runBlocking {
+        fixture { _, storage, _, _ ->
+            val files = storage.noteFiles()
+            val store = files.format3.store
+            val note = files.create("Incrementally saved dense note")
+            val repository = NoteRepository(files)
+            val brush = androidx.ink.brush.Brush.createWithColorIntArgb(androidx.ink.brush.StockBrushes.marker(),
+                0xff202b33.toInt(), 3f, .01f)
+            fun dense(id: Long, y: Float): OrderedEdits.Entry<EditorStroke> {
+                val inputs = androidx.ink.strokes.MutableStrokeInputBatch()
+                repeat(3200) { i ->
+                    inputs.add(androidx.ink.brush.InputToolType.STYLUS, 100f + i * .02f,
+                        y + kotlin.math.sin(i * .2f) * 12, i * 8L, pressure = .3f + i % 31 * .01f)
+                }
+                return OrderedEdits.Entry(id, EditorStroke(androidx.ink.strokes.Stroke(brush, inputs)))
+            }
+            val groups = listOf(listOf(dense(1, 90f), dense(3, 90f)), listOf(dense(2, 90f), dense(4, 90f)),
+                listOf(dense(5, 90f), dense(6, 90f), stroke(7, 500f)))
+            for (group in groups) {
+                val refs = group.map { StrokeRef(it.id, it.value.storageId) }
+                repository.save(NoteSnapshot(note.copy(strokes = refs, nextId = 8L), group, loadedIds = refs.map { it.id }.toSet()))
+            }
+            val noteId = note.info.id
+            val root = checkNotNull(store.current(noteId))
+            val rows = store.find(root, (1L..7L).toSet())
+            val visible = (1L..6L).map { rows.getValue(it) }
+            assertTrue(visible.all { it.body.size >= 2048 })
+            assertEquals(3, visible.map { it.body.objectId }.toSet().size)
+            assertEquals(rows.getValue(6).body.objectId, rows.getValue(7).body.objectId)
+            val pack = File(store.directory, "objects/${rows.getValue(7).body.objectId}")
+            val position = ViewPosition(zoom = 6f)
+            java.io.RandomAccessFile(pack, "rw").use { damaged ->
+                val offset = damaged.length() - 1
+                damaged.seek(offset)
+                val original = damaged.readUnsignedByte()
+                try {
+                    damaged.seek(offset)
+                    damaged.write(original xor 1)
+                    val failure = runCatching { repository.loadVisible(noteId, 1f, position) }.exceptionOrNull()
+                    assertEquals("Damaged body pack", failure?.message)
+                    assertFalse(repository.regionPending(noteId, 0f, 1000f, emptySet()))
+                    assertFalse(repository.retainsDecodedStrokes(noteId, emptySet()))
+                } finally {
+                    damaged.seek(offset)
+                    damaged.write(original)
+                }
+            }
+            val reopened = repository.loadVisible(noteId, 1f, position)
+            assertTrue(reopened.partial)
+            assertEquals(visible.map { it.ref }, reopened.entries.map { StrokeRef(it.id, it.value.storageId) })
+            assertEquals(visible.map { it.body.hash }, reopened.entries.map { it.value.verifiedBodyHash })
+        }
+    }
     private suspend fun fixture(external: Boolean = false, secondStrokeY: Float = 10000f,
         test: suspend (File, NotebookStorage, NoteManifest, List<OrderedEdits.Entry<EditorStroke>>) -> Unit) {
         check(context.packageName == "net.neomenia.misqnotes.probe"); AppMessages.configure(context)
@@ -73,7 +127,9 @@ class Format3IntegrationTest {
         }
     }
     @Test fun openingLoadsVisibleInkAndDefersNearbyInkUntilContactEnds() = runBlocking {
-        fixture(secondStrokeY = 1800f) { folder, _, manifest, _ ->
+        fixture(secondStrokeY = 350f) { folder, _, manifest, _ ->
+            val restorePosition = ViewPosition(zoom = 4f, left = 50f, top = 50f)
+            NoteViewPositions(File(folder, "view-positions")).write(manifest.info.id, restorePosition)
             val models = ViewModelStore()
             val model = withContext(Dispatchers.Main) {
                 ViewModelProvider(models, ViewModelProvider.NewInstanceFactory())[EditorViewModel::class.java].also {
@@ -91,6 +147,7 @@ class Format3IntegrationTest {
                 withTimeout(10000) { model.workspace.first { it.current != null && !it.working } }
                 delay(1200)
                 withContext(Dispatchers.Main) {
+                    assertEquals(restorePosition, model.viewport.position)
                     assertEquals(listOf(1L), model.edits.snapshot().map { it.id })
                     assertFalse(model.ui.value.busy)
                     model.prefetchIdle.contact(false)
@@ -106,6 +163,127 @@ class Format3IntegrationTest {
             }
         }
     }
+    @Test fun reopeningReusesDecodedInkOnlyForTheVerifiedContentAndViewport() = runBlocking {
+        fixture(secondStrokeY = 350f) { _, storage, manifest, strokes ->
+            val files = storage.noteFiles()
+            val repository = NoteRepository(files)
+            val id = manifest.info.id
+            val position = ViewPosition(zoom = 4f, left = 50f, top = 50f)
+            val first = repository.loadVisible(id, 1f, position)
+            val repeated = repository.loadVisible(id, 1f, position)
+            assertEquals(listOf(1L), repeated.entries.map { it.id })
+            assertSame(first.entries.single().value, repeated.entries.single().value)
+            assertTrue(repository.retainsDecodedStrokes(id, setOf(first.entries.single().value.ink)))
+
+            val shifted = position.copy(left = 60f)
+            val moved = repository.loadVisible(id, 1f, shifted)
+            assertSame(repeated.entries.single().value, moved.entries.single().value)
+            assertEquals(repeated.immutableRevisionId, moved.immutableRevisionId)
+
+            val expanded = repository.loadVisible(id, 2f, shifted)
+            assertEquals(listOf(1L, 2L), expanded.entries.map { it.id })
+            assertSame(moved.entries.single().value, expanded.entries.first().value)
+            val lower = repository.loadVisible(id, 1f, shifted.copy(top = 320f))
+            assertEquals(listOf(2L), lower.entries.map { it.id })
+            assertSame(expanded.entries.last().value, lower.entries.single().value)
+            assertFalse(repository.retainsDecodedStrokes(id, setOf(first.entries.single().value.ink)))
+
+            val returned = repository.loadVisible(id, 1f, shifted)
+            assertNotSame(moved.entries.single().value, returned.entries.single().value)
+            repository.rename(id, "changed revision")
+            val renamed = repository.loadVisible(id, 1f, shifted)
+            assertSame(returned.entries.single().value, renamed.entries.single().value)
+            assertNotEquals(returned.immutableRevisionId, renamed.immutableRevisionId)
+            assertEquals("changed revision", renamed.manifest.info.title)
+
+            val store = files.format3.store
+            store.installEdit { store.saveThumbnail(checkNotNull(store.current(id)), byteArrayOf(1)) }
+            val previewed = repository.loadVisible(id, 1f, shifted)
+            assertSame(renamed.entries.single().value, previewed.entries.single().value)
+            assertNotEquals(renamed.immutableRevisionId, previewed.immutableRevisionId)
+
+            val changed = OrderedEdits.Entry(1L, strokes.first().value.translated(1f, 0f))
+            val ref = StrokeRef(changed.id, changed.value.storageId)
+            repository.save(NoteSnapshot(NoteManifest(previewed.manifest.info, listOf(ref), manifest.nextId),
+                listOf(changed), loadedIds = setOf(changed.id)))
+            val edited = repository.loadVisible(id, 1f, shifted)
+            assertNotSame(previewed.entries.single().value, edited.entries.single().value)
+            assertEquals(ref, edited.entries.single().let { StrokeRef(it.id, it.value.storageId) })
+
+            val root = checkNotNull(store.current(id))
+            val pack = store.find(root, setOf(1L)).getValue(1L).body.objectId
+            java.io.RandomAccessFile(File(store.directory, "objects/$pack"), "rw").use { file ->
+                val lastByte = file.length() - 1
+                file.seek(lastByte)
+                val changed = file.readUnsignedByte() xor 1
+                file.seek(lastByte)
+                file.write(changed)
+            }
+            val failure = runCatching { repository.loadVisible(id, 2f, shifted) }.exceptionOrNull()
+            assertTrue("Corrupt pack must fail even with cached ink", failure is IllegalArgumentException)
+        }
+    }
+    @Test fun reopeningChecksBodyContentEvenWhenTheStorageIdMatches() = runBlocking {
+        fixture(secondStrokeY = 350f) { folder, storage, manifest, strokes ->
+            val files = storage.noteFiles()
+            val repository = NoteRepository(files)
+            val first = repository.loadVisible(manifest.info.id, 1f)
+            assertEquals(listOf(1L, 2L), first.entries.map { it.id })
+
+            val remote = ImmutableNoteStore(File(folder, "repacked-peer"))
+            val base = remote.create(manifest.info)
+            val original = strokes[1].value
+            val newColor = 0xFFDE3100.toInt()
+            val replacement = EditorStroke(original.ink.copy(original.ink.brush.copyWithColorIntArgb(newColor)),
+                original.storageId)
+            val repacked = remote.edit(base, manifest.info, manifest.nextId, emptySet(),
+                strokes.map { entry ->
+                    val stroke = if (entry.id == 2L) replacement else entry.value
+                    StrokeRef(entry.id, stroke.storageId) to (stroke.placement to NoteRepository.encodeStroke(stroke))
+                })
+            val local = files.format3.store
+            val previous = checkNotNull(local.current(manifest.info.id))
+            assertNotEquals(local.find(previous, setOf(1L)).getValue(1).body.objectId,
+                remote.find(repacked, setOf(1L)).getValue(1).body.objectId)
+            remote.closure(repacked).forEach { objectId ->
+                remote.openObject(objectId).use { local.importObject(objectId, it) }
+            }
+            local.install(repacked)
+
+            val reopened = repository.loadVisible(manifest.info.id, 1f)
+            assertNotEquals(first.immutableRevisionId, reopened.immutableRevisionId)
+            fun visibleId(note: LoadedNote) = checkNotNull(jp.handwriting.note.editor.StrokeTileCache.visibleContentId(
+                note.entries.map { it.id to it.value }))
+            assertNotEquals(visibleId(first), visibleId(reopened))
+            assertSame(first.entries[0].value, reopened.entries[0].value)
+            assertEquals(first.entries[1].value.storageId, reopened.entries[1].value.storageId)
+            assertNotSame(first.entries[1].value, reopened.entries[1].value)
+            assertEquals(newColor, reopened.entries[1].value.ink.brush.colorIntArgb)
+        }
+    }
+
+    @Test fun switchingNotesRetainsOnlyTheMostRecentDecodedViewports() = runBlocking {
+        fixture { _, storage, manifest, _ ->
+            val files = storage.noteFiles()
+            val repository = NoteRepository(files)
+            val original = repository.loadVisible(manifest.info.id, 1f).entries.single()
+            val otherIds = List(4) { index ->
+                val other = files.create("Other note $index")
+                val entry = stroke(1, 100f)
+                val ref = StrokeRef(entry.id, entry.value.storageId)
+                repository.save(NoteSnapshot(other.copy(strokes = listOf(ref), nextId = 2L), listOf(entry)))
+                other.info.id
+            }
+            val oldest = repository.loadVisible(otherIds.first(), 1f).entries.single()
+            assertSame(original.value, repository.loadVisible(manifest.info.id, 1f).entries.single().value)
+            otherIds.drop(1).forEach { repository.loadVisible(it, 1f) }
+            assertTrue(repository.retainsDecodedStrokes(manifest.info.id, setOf(original.value.ink)))
+            assertFalse(repository.retainsDecodedStrokes(otherIds.first(), setOf(oldest.value.ink)))
+            assertSame(original.value, repository.loadVisible(manifest.info.id, 1f).entries.single().value)
+            assertNotSame(oldest.value, repository.loadVisible(otherIds.first(), 1f).entries.single().value)
+        }
+    }
+
     @Test fun partialNoteSupportsContinuousSwipePinchAndLoadsFinalViewport() = runBlocking {
         fixture { folder, storage, manifest, _ ->
             val models = ViewModelStore()
@@ -258,17 +436,26 @@ class Format3IntegrationTest {
                 assertEquals(listOf(1L), model.edits.snapshot().map { it.id })
                 withContext(Dispatchers.Main) { model.edits.addAll(listOf(stroke(99, 150f).value)) }
                 waitFor { !model.workspace.value.saving }
+                assertEquals("Autosave keeps the persisted edit available to undo", listOf(1L, 4L), model.edits.snapshot().map { it.id })
+                assertTrue("Autosave must retain undo history", model.edits.canUndo)
                 withContext(Dispatchers.Main) { model.edits.undo() }
                 waitFor { !model.workspace.value.saving }
                 assertEquals(listOf(1L), model.edits.snapshot().map { it.id })
+                assertTrue("Autosaved undo must retain redo history", model.edits.canRedo)
                 withContext(Dispatchers.Main) { model.edits.redo() }
                 waitFor { !model.workspace.value.saving }
+                assertEquals(listOf(1L, 4L), model.edits.snapshot().map { it.id })
+                assertTrue("Autosaved redo must retain undo history", model.edits.canUndo)
                 withContext(Dispatchers.Main) { model.closeNote() }
                 waitFor { model.workspace.value.current == null && !model.workspace.value.working }
+                assertFalse("Closing a note clears undo history", model.edits.canUndo)
+                assertFalse("Closing a note clears redo history", model.edits.canRedo)
                 assertFalse(File(folder, "format3-working/notes/${manifest.info.id}.misq").exists())
                 withContext(Dispatchers.Main) { model.openNote(manifest.info.id) }
                 waitFor { model.workspace.value.current != null && !model.ui.value.busy && !model.workspace.value.working }
                 assertEquals(listOf(1L, 4L), model.edits.snapshot().map { it.id })
+                assertFalse("Reopening saved ink does not restore undo history", model.edits.canUndo)
+                assertFalse("Reopening saved ink does not restore redo history", model.edits.canRedo)
                 assertEquals(4, model.ui.value.strokes)
                 val exported = withContext(Dispatchers.Main) { model.exportSnapshot(manifest.info.id) }
                 assertEquals(listOf(1L, 2L, 3L, 4L), exported.entries.map { it.id })
@@ -278,6 +465,9 @@ class Format3IntegrationTest {
                 assertEquals(listOf(1L, 2L, 3L, 4L), MisqFile(standalone).index().manifest.strokes.map { it.id })
                 withContext(Dispatchers.Main) { model.closeNote() }
                 waitFor { model.workspace.value.current == null && !model.workspace.value.working }
+                val fromList = withContext(Dispatchers.Main) { model.exportSnapshot(manifest.info.id) }
+                assertEquals(exported.manifest.strokes, fromList.manifest.strokes.sortedBy { it.id })
+                assertEquals(exported.entries.map { it.value.storageId }, fromList.entries.map { it.value.storageId })
             } finally { val job = model.viewModelScope.coroutineContext[Job]!!; withContext(Dispatchers.Main) { models.clear() }; job.join() }
             assertTrue(storage.usesImmutable)
         }
@@ -307,6 +497,183 @@ class Format3IntegrationTest {
             exported.validate(); assertEquals(3, exported.index().manifest.strokes.size)
             assertTrue(exported.index().events.size > manifest.strokes.size)
             } finally { restartedScope.coroutineContext[Job]!!.cancelAndJoin() }
+        }
+    }
+    @Test fun externalEditDraftStaysLocalAcrossSettingsRetriesAndPublishesOneSquashedRootOnClose() = runBlocking {
+        fixture(external = true) { folder, storage, manifest, entries ->
+            assertTrue(storage.awaitSync())
+            val id = manifest.info.id
+            val files = storage.noteFiles()
+            val library = files.format3!!
+            val store = library.store
+            val opening = checkNotNull(store.current(id))
+            val observer = ImmutableNoteTransport(ImmutableNoteStore(File(folder, "remote-observer")),
+                PackedDocumentFiles(context.contentResolver, checkNotNull(storage.uri), "misq-v3"))
+            val repository = NoteRepository(files)
+            fun edit(y: Float, title: String) {
+                val changed = OrderedEdits.Entry(1L, entries[0].value.translated(0f, y))
+                val refs = manifest.strokes.map { ref -> if (ref.id == changed.id) StrokeRef(ref.id, changed.value.storageId) else ref }
+                val snapshot = NoteSnapshot(NoteManifest(manifest.info.copy(title = title), refs, manifest.nextId),
+                    listOf(changed), loadedIds = setOf(changed.id))
+                storage.writeDraft(id) { repository.save(snapshot) }
+            }
+
+            edit(100f, "first durable draft")
+            val firstDraft = checkNotNull(store.current(id))
+            assertNotEquals(opening.id, firstDraft.id)
+            assertTrue(storage.hasDraft(id))
+            assertEquals(listOf(opening.id), observer.heads(id).map { it.id })
+
+            // Publishing notebook settings must not expose the active note draft.
+            storage.write {
+                val prefs = LibraryPreferencesFile(File(folder, "library.hwp"))
+                prefs.write(prefs.read().added("draft-safe settings", null))
+            }
+            assertTrue(storage.awaitSync())
+            assertEquals(listOf(opening.id), observer.heads(id).map { it.id })
+
+            // A failed settings write and its retry still leave the active note at its opening root.
+            provider("test-fail-writes", Bundle().apply { putBoolean("fail", true) })
+            storage.write {
+                val prefs = LibraryPreferencesFile(File(folder, "library.hwp"))
+                prefs.write(prefs.read().added("retry settings", null))
+            }
+            assertFalse(storage.awaitSync())
+            assertEquals(listOf(opening.id), observer.heads(id).map { it.id })
+            provider("test-fail-writes", Bundle().apply { putBoolean("fail", false) })
+            storage.retryPending()
+            assertTrue(storage.awaitSync())
+            assertEquals(listOf(opening.id), observer.heads(id).map { it.id })
+
+            edit(250f, "final editor save")
+            val finalDraft = checkNotNull(store.current(id))
+            assertNotEquals(firstDraft.id, finalDraft.id)
+            assertEquals("final editor save", library.manifest(id).info.title)
+            assertEquals(listOf(opening.id), observer.heads(id).map { it.id })
+
+            provider("test-hold-writes", Bundle().apply { putBoolean("hold", true) })
+            storage.finishEditSession()
+            assertFalse(storage.hasDraft(id))
+            val finalRoot = checkNotNull(store.current(id))
+            assertNotEquals(finalDraft.id, finalRoot.id)
+            assertEquals(listOf(opening.id), finalRoot.parents)
+            assertFalse(store.closure(finalRoot).contains(finalDraft.id))
+            assertEquals("final editor save", NoteRepository(files).load(id).manifest.info.title)
+
+            // Reopen before the provider accepts the first close. Only its sealed root may be sent.
+            val reopened = repository.load(id)
+            assertEquals("final editor save", reopened.manifest.info.title)
+            edit(400f, "next edit")
+            val nextDraft = checkNotNull(store.current(id))
+            assertNotEquals(finalRoot.id, nextDraft.id)
+            provider("test-hold-writes", Bundle().apply { putBoolean("hold", false) })
+            assertTrue(storage.awaitSync())
+            assertEquals(listOf(finalRoot.id), observer.heads(id).map { it.id })
+            storage.finishEditSession()
+            assertTrue(storage.awaitSync())
+            val nextRoot = checkNotNull(store.current(id))
+            assertEquals(listOf(finalRoot.id), nextRoot.parents)
+            assertFalse(store.closure(nextRoot).contains(nextDraft.id))
+            assertEquals(listOf(nextRoot.id), observer.heads(id).map { it.id })
+            assertEquals("next edit", NoteRepository(files).load(id).manifest.info.title)
+        }
+    }
+
+    @Test fun externalEditorKeepsNewNoteUnadvertisedUntilClosePublishesInk() = runBlocking {
+        fixture(external = true) { folder, storage, _, _ ->
+            assertTrue(storage.awaitSync())
+            val remote = PackedDocumentFiles(context.contentResolver, checkNotNull(storage.uri), "misq-v3")
+            val observer = ImmutableNoteTransport(ImmutableNoteStore(File(folder, "remote-observer")), remote)
+            val settingsBefore = observer.heads(Format3Library.SETTINGS_ID).single().id
+            val models = ViewModelStore()
+            val model = withContext(Dispatchers.Main) {
+                ViewModelProvider(models, ViewModelProvider.NewInstanceFactory())[EditorViewModel::class.java].also {
+                    it.viewport.size(1000f, 1000f)
+                    it.configureStorage(context, folder, File(folder, "editor-cache"))
+                    it.start(folder)
+                }
+            }
+            try {
+                withTimeout(30000) { model.workspace.first { !it.working && !it.syncing } }
+                withContext(Dispatchers.Main) { model.createNote("external draft") }
+                val id = withTimeout(30000) { model.workspace.first { it.current != null && !it.working }.current!!.id }
+                withContext(Dispatchers.Main) {
+                    val strokeId = model.edits.reserveStroke()
+                    model.edits.resolveStroke(strokeId, stroke(strokeId, 180f).value)
+                }
+                withTimeout(30000) {
+                    model.workspace.first { it.current?.id == id && !it.working && !it.saving }
+                    while (Format3Storage(folder).open().current(id)?.count != 1) delay(10)
+                }
+                val preview = File(folder, "format3-working/notes/$id/thumbnail-v2.png")
+                withTimeout(30000) { while (!preview.isFile) delay(10) }
+                assertTrue("Local autosave keeps the stroke", checkNotNull(Format3Storage(folder).open().current(id)).count > 0)
+                assertTrue("Autosave prepares a local preview", preview.isFile)
+                assertTrue("The new note stays hidden remotely while editing", observer.heads(id).isEmpty())
+
+                // Force a real external publication while the editor still owns the new-note draft.
+                withContext(Dispatchers.Main) { model.createFolder("published while editing", null) }
+                withTimeout(30000) {
+                    while (observer.heads(Format3Library.SETTINGS_ID).single().id == settingsBefore) delay(20)
+                }
+                assertTrue("Settings publication does not advertise the open note", observer.heads(id).isEmpty())
+
+                withContext(Dispatchers.Main) { model.closeNote() }
+                withTimeout(30000) { model.workspace.first { it.current == null && !it.working } }
+                val published = withTimeout(30000) {
+                    while (true) {
+                        val heads = observer.heads(id)
+                        if (heads.isNotEmpty()) return@withTimeout heads
+                        delay(20)
+                    }
+                    emptyList()
+                }
+                assertEquals("Close publishes one advertised commit", 1, remote.names().count { it.startsWith("commit-$id-") })
+                assertEquals("The advertised commit contains ink", 1, published.single().count)
+            } finally {
+                val job = model.viewModelScope.coroutineContext[Job]!!
+                withContext(Dispatchers.Main) { models.clear() }
+                job.join()
+            }
+        }
+    }
+
+    @Test fun interruptedExternalEditIsSealedFromItsLastDurableAutosaveOnStartup() = runBlocking {
+        fixture(external = true) { folder, storage, manifest, entries ->
+            assertTrue(storage.awaitSync())
+            val id = manifest.info.id
+            val files = storage.noteFiles()
+            val opening = checkNotNull(files.format3!!.store.current(id))
+            val observer = ImmutableNoteTransport(ImmutableNoteStore(File(folder, "remote-observer")),
+                PackedDocumentFiles(context.contentResolver, checkNotNull(storage.uri), "misq-v3"))
+            val changed = OrderedEdits.Entry(1L, entries[0].value.translated(0f, 900f))
+            val refs = manifest.strokes.map { ref -> if (ref.id == changed.id) StrokeRef(ref.id, changed.value.storageId) else ref }
+            val repository = NoteRepository(files)
+            storage.writeDraft(id) {
+                repository.save(NoteSnapshot(NoteManifest(manifest.info.copy(title = "survived interruption"), refs, manifest.nextId),
+                    listOf(changed), loadedIds = setOf(changed.id)))
+            }
+            val durableDraft = checkNotNull(files.format3!!.store.current(id))
+            assertTrue(storage.hasDraft(id))
+            assertEquals(listOf(opening.id), observer.heads(id).map { it.id })
+
+            // A fresh storage object models process death; initialize seals without replaying edits.
+            val restartedScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val restarted = NotebookStorage(context, folder, restartedScope)
+                assertTrue(restarted.initialize())
+                assertFalse(restarted.hasDraft(id))
+                val sealed = checkNotNull(restarted.noteFiles().format3!!.store.current(id))
+                assertNotEquals(durableDraft.id, sealed.id)
+                assertEquals(listOf(opening.id), sealed.parents)
+                assertFalse(restarted.noteFiles().format3!!.store.closure(sealed).contains(durableDraft.id))
+                assertEquals("survived interruption", restarted.noteFiles().format3!!.manifest(id).info.title)
+                restarted.initializeRemote()
+                assertTrue(restarted.awaitSync())
+                assertEquals(listOf(sealed.id), observer.heads(id).map { it.id })
+            } finally {
+                restartedScope.coroutineContext[Job]!!.cancelAndJoin()
+            }
         }
     }
     @Test fun concurrentLibrarySettingsAreRetainedAndCanBeExplicitlyResolved() = runBlocking {
@@ -355,6 +722,29 @@ class Format3IntegrationTest {
             preview.await(); assertTrue(storage.awaitSync())
             assertEquals(changed.value.storageId, library.manifest(manifest.info.id).strokes.first { it.id == 2L }.storageId)
             assertFalse(library.thumbnailCurrent(manifest.info.id))
+        }
+    }
+    @Test fun previewDiscardsItsFileWhenTheHeadChangesBeforePublication() = runBlocking {
+        fixture { _, storage, manifest, _ ->
+            val files = storage.noteFiles()
+            val id = manifest.info.id
+            var replaceHead = true
+            val repository = NoteRepository(files, persist = { publish ->
+                storage.write {
+                    if (replaceHead) {
+                        replaceHead = false
+                        files.rename(id, "Changed before publishing preview")
+                    }
+                    publish()
+                }
+            })
+            val target = repository.preview(id)
+            assertFalse(replaceHead)
+            assertEquals("Changed before publishing preview", files.read(id).manifest.info.title)
+            assertFalse(target.exists())
+            assertFalse(files.thumbnailIsCurrent(id))
+            assertTrue(repository.preview(id).exists())
+            assertTrue(files.thumbnailIsCurrent(id))
         }
     }
     @Test fun divergentAppendIsResolvedThroughExistingConflictHandlingWithoutLosingEitherParent() = runBlocking {

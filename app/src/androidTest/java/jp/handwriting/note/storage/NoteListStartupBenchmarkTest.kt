@@ -25,6 +25,29 @@ import org.json.JSONObject
 
 /** Opt-in benchmark of the installed probe library. Never clears or deletes library data. */
 class NoteListStartupBenchmarkTest {
+    @Test fun syntheticLibraryStartup() = runBlocking {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("measureSyntheticLibrary") == "true")
+        val base = InstrumentationRegistry.getInstrumentation().targetContext
+        check(base.packageName == "net.neomenia.misqnotes.probe")
+        val directory = File(base.cacheDir, "note-list-fixture-${UUID.randomUUID()}").also { check(it.mkdir()) }
+        val preferencesName = "${directory.name}-note-storage"
+        try {
+            val store = Format3Storage(directory).create()
+            repeat(200) { number ->
+                val root = store.create(NoteInfo(UUID.randomUUID().toString(), "Note $number", 0, number.toLong()))
+                store.install(if (number % 5 == 0) store.remove(root) else root, validate = false)
+            }
+            val context = object : ContextWrapper(base) {
+                override fun getSharedPreferences(name: String, mode: Int) = base.getSharedPreferences("${directory.name}-$name", mode)
+                override fun getApplicationContext(): Context = this
+            }
+            measure(context, directory, "synthetic-200")
+        } finally {
+            base.deleteSharedPreferences(preferencesName)
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun installedLibraryStartup() = runBlocking {
         assumeTrue(InstrumentationRegistry.getArguments().getString("measureInstalledLibrary") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -75,32 +98,41 @@ class NoteListStartupBenchmarkTest {
         val start = System.nanoTime()
         val activity = instrumentation.startActivitySync(Intent(context, PerformanceActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as PerformanceActivity
+        val activityStarted = System.nanoTime()
         val rendered = CompletableDeferred<Double>()
-        val model = withContext(Dispatchers.Main) {
-            ViewModelProvider(models, ViewModelProvider.NewInstanceFactory())[EditorViewModel::class.java].also {
-                val editor = it
-                activity.window.decorView.viewTreeObserver.addOnDrawListener(object : ViewTreeObserver.OnDrawListener {
-                    private var requested = false
-                    override fun onDraw() {
-                        if (!requested && !editor.workspace.value.working && editor.workspace.value.notes.isNotEmpty()) {
-                            requested = true
-                            activity.window.decorView.viewTreeObserver.registerFrameCommitCallback {
-                                rendered.complete((System.nanoTime() - start) / 1_000_000.0)
-                            }
+        val (model, modelCreateMs, startupDispatched) = withContext(Dispatchers.Main) {
+            val modelStart = System.nanoTime()
+            val editor = ViewModelProvider(models, ViewModelProvider.NewInstanceFactory())[EditorViewModel::class.java]
+            val modelCreateMs = (System.nanoTime() - modelStart) / 1_000_000.0
+            activity.window.decorView.viewTreeObserver.addOnDrawListener(object : ViewTreeObserver.OnDrawListener {
+                private var requested = false
+                override fun onDraw() {
+                    if (!requested && !editor.workspace.value.working && editor.workspace.value.notes.isNotEmpty()) {
+                        requested = true
+                        activity.window.decorView.viewTreeObserver.registerFrameCommitCallback {
+                            rendered.complete((System.nanoTime() - start) / 1_000_000.0)
                         }
                     }
-                })
-                activity.setContent { NotebookApp(editor, {}, {}, {}) }
-                it.configureStorage(context, directory); it.start(directory)
-            }
+                }
+            })
+            activity.setContent { NotebookApp(editor, {}, {}, {}) }
+            editor.configureStorage(context, directory)
+            editor.start(directory)
+            Triple(editor, modelCreateMs, System.nanoTime())
         }
         try {
             withTimeout(240_000) { while (model.workspace.value.working) delay(5) }
-            val elapsed = (System.nanoTime() - start) / 1_000_000.0
+            val libraryReady = System.nanoTime()
+            val elapsed = (libraryReady - start) / 1_000_000.0
+            val activityMs = (activityStarted - start) / 1_000_000.0
+            val startupDispatchMs = (startupDispatched - activityStarted) / 1_000_000.0 - modelCreateMs
+            val libraryReadyMs = (libraryReady - startupDispatched) / 1_000_000.0
             val state = model.workspace.value
             val frameMs = withTimeout(10000) { rendered.await() }
             instrumentation.sendStatus(0, Bundle().apply {
-                putString("stream", "\nNOTE_LIST source=$label startupMs=$elapsed frameCommitMs=$frameMs notes=${state.notes.size} error=${state.error} syncError=${state.syncError}\n")
+                putString("stream", "\nNOTE_LIST source=$label startupMs=$elapsed frameCommitMs=$frameMs" +
+                    " activityMs=$activityMs modelCreateMs=$modelCreateMs startupDispatchMs=$startupDispatchMs libraryReadyMs=$libraryReadyMs" +
+                    " notes=${state.notes.size} error=${state.error} syncError=${state.syncError}\n")
             })
             assertNull(state.error)
             assertNull(state.syncError)

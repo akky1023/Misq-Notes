@@ -2,6 +2,7 @@ package jp.handwriting.note.editor
 
 import net.neomenia.misqnotes.drawing.CircularEraser
 import net.neomenia.misqnotes.drawing.InkBrushes
+import net.neomenia.misqnotes.drawing.LocalStrokeGeometry
 import net.neomenia.misqnotes.drawing.PressureCurve
 import net.neomenia.misqnotes.drawing.StrokeFidelity
 import net.neomenia.misqnotes.drawing.WorldPoint
@@ -19,10 +20,15 @@ import jp.handwriting.note.storage.*
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,10 +52,13 @@ data class EditorUi(
     val loadingRest: Boolean = false,
     val partialContent: Boolean = false,
 )
-class EditorStroke private constructor(val inkOrNull: Stroke?, val image: ImageRecord?, val storageId: String) {
-    constructor(ink: Stroke, storageId: String = UUID.randomUUID().toString()) : this(ink, null, storageId)
+class EditorStroke private constructor(val inkOrNull: Stroke?, val image: ImageRecord?, val storageId: String,
+    internal val verifiedBodyHash: String? = null, val underlineMark: Boolean = false) {
+    constructor(ink: Stroke, storageId: String = UUID.randomUUID().toString(), underlineMark: Boolean = false) : this(ink, null, storageId, null, underlineMark)
     constructor(image: ImageRecord, storageId: String = UUID.randomUUID().toString()) : this(null, image, storageId)
     val ink: Stroke get() = checkNotNull(inkOrNull)
+    internal fun withVerifiedBodyHash(hash: String) = EditorStroke(inkOrNull, image, storageId, hash, underlineMark)
+    internal fun withUnderlineMark() = EditorStroke(ink, underlineMark = true)
     val bounds: Box? by lazy { image?.let { androidx.ink.geometry.ImmutableBox.fromTwoPoints(
         androidx.ink.geometry.ImmutableVec(it.left, it.top), androidx.ink.geometry.ImmutableVec(it.left + it.width, it.top + it.height))
     } ?: inkOrNull?.shape?.computeBoundingBox() }
@@ -65,7 +74,7 @@ class EditorStroke private constructor(val inkOrNull: Stroke?, val image: ImageR
             moved.add(p.toolType, p.x + dx, p.y + dy, p.elapsedTimeMillis,
                 p.strokeUnitLengthCm, p.pressure, p.tiltRadians, p.orientationRadians)
         }
-        return EditorStroke(Stroke(ink.brush, moved))
+        return EditorStroke(Stroke(ink.brush, moved), underlineMark = underlineMark)
     }
 }
 data class WorkspaceUi(
@@ -75,6 +84,7 @@ data class WorkspaceUi(
     val recovered: Boolean = false,
     val saveFailed: Boolean = false,
     val syncing: Boolean = false, val syncError: String? = null,
+    val initializing: Boolean = false,
 )
 
 internal data class PaletteUi(val colors: List<Int> = SavedColors.defaults, val saving: Boolean = false, val error: String? = null)
@@ -93,8 +103,11 @@ class EditorViewModel : ViewModel() {
     val penButton = PenButtonState()
     private val mutableUi = MutableStateFlow(EditorUi())
     val ui = mutableUi.asStateFlow()
-    private val mutableWorkspace = MutableStateFlow(WorkspaceUi(working = true))
+    private val mutableWorkspace = MutableStateFlow(WorkspaceUi(working = true, initializing = true))
     val workspace = mutableWorkspace.asStateFlow()
+    private val mutableOpeningNotePreview = MutableStateFlow<OpeningNotePreview?>(null)
+    internal val openingNotePreview = mutableOpeningNotePreview.asStateFlow()
+    internal var openingDiskTiles: StrokeTileCache.ClosedTiles? = null
     private val mutablePalette = MutableStateFlow(PaletteUi())
     internal val palette = mutablePalette.asStateFlow()
     private var paletteSaves: SaveQueue<SavedPalettes>? = null
@@ -104,6 +117,9 @@ class EditorViewModel : ViewModel() {
     internal val preferences = mutablePreferences.asStateFlow()
     private val mutableSelectionOverlay = MutableStateFlow<SelectionOverlay?>(null)
     internal val selectionOverlay = mutableSelectionOverlay.asStateFlow()
+    private val mutableClipboardAvailable = MutableStateFlow(false)
+    internal val clipboardAvailable = mutableClipboardAvailable.asStateFlow()
+    private var strokeClipboard: StrokeClipboard? = null
     private val mutableZoomPercent = MutableStateFlow(100)
     internal val zoomPercent = mutableZoomPercent.asStateFlow()
     private val mutableZoomInteraction = MutableStateFlow(0L)
@@ -138,13 +154,14 @@ class EditorViewModel : ViewModel() {
     internal var canvasRevision = 0L
         private set
     private var repository: NoteRepository? = null
-    private data class PendingSave(val info: NoteInfo, val nextId: Long, val entries: List<OrderedEdits.Entry<EditorStroke>>,
-        val baseRefs: List<StrokeRef> = emptyList(), val hydrated: Set<Long> = emptySet(), val addedSince: Long = Long.MAX_VALUE,
-        val changes: Map<Long, Long> = emptyMap())
+    private var previewStarIndexDisk: PreviewStarIndexDisk? = null
+    private var previewStarIndexMemory: Pair<Pair<String, String>, List<PreviewStarMark>>? = null
+    private val previewStarIndexMutex = Mutex()
+    private data class PendingSave(val info: NoteInfo, val nextId: Long, val entries: PersistentEntries<EditorStroke>,
+        val changes: Map<Long, Long>)
     private val strokeChanges = mutableMapOf<Long, Long>()
     private var strokeChangeVersion = 0L
     private var applyingRead = false
-    private var sessionStartId = Long.MAX_VALUE
     private var lazyBase: NoteManifest? = null
     private var lazyBottom = 0f
     private val hydrated = mutableSetOf<Long>()
@@ -160,9 +177,9 @@ class EditorViewModel : ViewModel() {
     private var regionTop = Float.NaN
     private var regionBottom = Float.NaN
     private var hydratingAll = false
-    private var initialAspect = 2f
+    private var initialViewportSize = 1f to 2f
     private var saves: SaveQueue<PendingSave>? = null
-    private var previewSaves: SaveQueue<NoteSnapshot>? = null
+    private var previewSaves: SaveQueue<String>? = null
     private var viewPositions: NoteViewPositions? = null
     private var positionSaves: SaveQueue<Pair<String, ViewPosition>>? = null
     private var lastPosition: Pair<String, ViewPosition>? = null
@@ -183,8 +200,13 @@ class EditorViewModel : ViewModel() {
     private var mergeToken = 0L
     private var mergeCache: File? = null
     internal fun configureStorage(context: android.content.Context, directory: File = context.filesDir, cache: File = context.cacheDir) {
-        initialAspect = context.resources.displayMetrics.let { it.heightPixels.toFloat() / it.widthPixels.coerceAtLeast(1) }
+        initialViewportSize = context.resources.displayMetrics.let {
+            it.widthPixels.coerceAtLeast(1).toFloat() to it.heightPixels.coerceAtLeast(1).toFloat()
+        }
         mergeCache = File(cache, "merge-reviews")
+        previewStarIndexDisk = PreviewStarIndexDisk(File(cache, "preview-star-index"))
+        closedTileDisk = ClosedStrokeTileDisk(cache)
+        previewRasters = NotePreviewRasters(File(cache, "note-preview-v1"))
         if (notebookStorage == null) {
             notebookStorage = NotebookStorage(context.applicationContext, directory, viewModelScope)
             notebookStorage!!.onRemoteUpdate = { withContext(Dispatchers.Main) { refreshRemoteLibrary(directory) } }
@@ -207,9 +229,89 @@ class EditorViewModel : ViewModel() {
     private var lastStamp: SaveStamp? = null
     private var lastGeneration: Long? = null
     var onCanvasChange: (() -> Unit)? = null
-    var brush: Brush = createBrush(mutableUi.value)
+    internal var detachedStrokeTiles: StrokeTileCache.CompletedTiles? = null
+    internal var captureClosedStrokeTiles: ((String) -> StrokeTileCache.ClosedTiles?)? = null
+    private var openEditsRevision = -1L
+    internal var openingPreviewRevision: String? = null
         private set
-    private var fixedWidthBrush: Brush = createBrush(mutableUi.value, pressure = false)
+    private var previewRasters = NotePreviewRasters()
+
+    internal fun previewRasterSnapshot(): suspend (android.graphics.RectF) -> android.graphics.Bitmap {
+        val note = checkNotNull(mutableWorkspace.value.current)
+        val entries = edits.snapshot()
+        val revision = edits.revision
+        val diskRevision = openingPreviewRevision.takeIf { revision == openEditsRevision }
+        val unloadedNote = lazyBase?.info?.id
+        val loaded = if (unloadedNote != null) hydrated.toSet() else emptySet()
+        val repo = repository
+        return { band ->
+            previewRasters.render(revision, diskRevision, note.paper, band) {
+                // Keep candidates near the boundary for the enlarged star outline.
+                val top = band.top - 64f
+                val bottom = band.bottom + 64f
+                val missing = if (unloadedNote == null || repo == null) emptyList() else withContext(Dispatchers.IO) {
+                    repo.loadRegion(unloadedNote, top, bottom, loaded)
+                }
+                val context = currentCoroutineContext()
+                val contents = entries.filter { entry ->
+                    context.ensureActive()
+                    entry.value.bounds?.let { it.yMax >= top && it.yMin <= bottom } == true
+                }
+                (contents + missing).sortedBy { it.id }.map { it.value }
+            }
+        }
+    }
+    private var closedStrokeTiles: StrokeTileCache.ClosedTiles? = null
+    private var closedStrokeTilesExpiry: Job? = null
+    internal class InitialGeometry internal constructor(
+        val noteId: String?, val strokes: Map<Stroke, LocalStrokeGeometry>,
+    )
+    private var initialGeometry = InitialGeometry(null, emptyMap())
+    internal var closedTileDisk: ClosedStrokeTileDisk? = null
+    internal var closedTileDiskWrite: Job? = null
+        private set
+
+    internal fun takeClosedStrokeTiles(): StrokeTileCache.ClosedTiles? {
+        closedStrokeTilesExpiry?.cancel()
+        closedStrokeTilesExpiry = null
+        return closedStrokeTiles.also { closedStrokeTiles = null }
+    }
+
+    // Main exchanges these snapshots. Workers read the immutable recording map.
+    internal fun initialGeometryFor(noteId: String): InitialGeometry? =
+        initialGeometry.takeIf { it.noteId == noteId }
+
+    internal fun retainInitialGeometry(previous: InitialGeometry, strokes: Map<Stroke, LocalStrokeGeometry>) {
+        if (initialGeometry === previous && mutableWorkspace.value.current?.id == previous.noteId)
+            initialGeometry = InitialGeometry(previous.noteId, strokes)
+    }
+
+    private fun cacheClosedStrokeTiles() {
+        takeClosedStrokeTiles()
+        val id = mutableWorkspace.value.current?.id ?: return
+        if (edits.revision != openEditsRevision || mutableWorkspace.value.recovered) return
+        val tiles = captureClosedStrokeTiles?.invoke(id) ?: return
+        closedStrokeTiles = tiles
+        val disk = closedTileDisk
+        if (disk != null && InitialStrokeDrawing.needsPreparation(visibleStrokeEntries())) {
+            closedTileDiskWrite?.cancel()
+            closedTileDiskWrite = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) { disk.write(tiles) }
+        }
+        closedStrokeTilesExpiry = viewModelScope.launch {
+            delay(15_000)
+            closedStrokeTiles = null
+            closedStrokeTilesExpiry = null
+        }
+    }
+    private fun clearClosedTileDisk() {
+        val disk = closedTileDisk ?: return
+        closedTileDiskWrite?.cancel()
+        closedTileDiskWrite = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) { disk.clear() }
+    }
+    // Listing notes does not require loading the native Ink brushes.
+    private var pressureBrush: Brush? = null
+    private var fixedWidthBrush: Brush? = null
+    val brush: Brush get() = brushForPressure(true)
 
     init {
         edits.onChange = ::publish
@@ -233,30 +335,40 @@ class EditorViewModel : ViewModel() {
     fun start(directory: File) {
         if (repository != null || starting) return
         storageDirectory = directory
+        val clipboard = StrokeClipboard(directory)
+        strokeClipboard = clipboard
         if (mergeCache == null) mergeCache = File(directory, "merge-reviews")
-        conflictStore = NoteConflicts(File(directory, "notes"), File(directory, "conflicts"),
-            remoteContains = { notebookStorage?.contains(it) == true }, ensure = { notebookStorage?.ensure(it) })
         starting = true
-        beginWork(R.string.operation_loading_library)
+        beginWork(R.string.operation_loading_library, initializing = true)
         viewModelScope.launch {
             try {
+                mutableClipboardAvailable.value = withContext(Dispatchers.IO) { clipboard.exists() }
                 withContext(Dispatchers.IO) { notebookStorage?.initialize() }
                 refreshStorageLocation()
-                if (notebookStorage?.recovered == true) mutableWorkspace.value = mutableWorkspace.value.copy(recovered = true)
                 workMessage(R.string.operation_loading_settings)
                 viewPositions = NoteViewPositions(File(directory, "view-positions"))
                 positionSaves = SaveQueue(viewModelScope, batchMillis = 500) { (id, position) ->
                     withContext(Dispatchers.IO) { viewPositions!!.write(id, position) }
                 }
-                repository = withContext(Dispatchers.IO) { NoteRepository(notebookStorage?.noteFiles() ?: NoteFiles.open(File(directory, "notes"))) { action ->
-                    notebookStorage?.write(action) ?: action()
-                } }
-                val noteDirectory = notebookStorage?.noteFiles()?.directory ?: File(directory, "notes")
-                conflictStore = NoteConflicts(noteDirectory, File(directory, "conflicts"),
-                    remoteContains = { notebookStorage?.contains(it) == true }, ensure = { notebookStorage?.ensure(it) }, includeHistory = notebookStorage?.usesImmutable == true)
                 val libraryFile = LibraryPreferencesFile(File(directory, "library.hwp"))
-                try { mutableLibrary.value = LibraryUi(withContext(Dispatchers.IO) { libraryFile.read() }) }
-                catch (e: Exception) { mutableLibrary.value = LibraryUi(error = AppMessages.text(R.string.library_load_failed, e.localizedMessage)) }
+                val colors = SavedColors(File(directory, "palette.hwp"))
+                val preferencesFile = ToolPreferencesFile(File(directory, "tools.hwp"))
+                val (files, settings) = withContext(Dispatchers.IO) {
+                    val notes = notebookStorage?.noteFiles() ?: NoteFiles.open(File(directory, "notes"))
+                    notes to Triple(readStartupSetting(libraryFile::read), readStartupSetting(colors::read),
+                        readStartupSetting(preferencesFile::read))
+                }
+                val storage = notebookStorage
+                repository = NoteRepository(files, persistDraft = storage?.let { it::writeDraft }) { action ->
+                    storage?.write(action) ?: action()
+                }
+                conflictStore = NoteConflicts(files.directory, File(directory, "conflicts"),
+                    remoteContains = { notebookStorage?.contains(it) == true }, ensure = { notebookStorage?.ensure(it) }, includeHistory = notebookStorage?.usesImmutable == true)
+                val (librarySettings, paletteSettings, toolSettings) = settings
+                mutableLibrary.value = librarySettings.fold(
+                    onSuccess = { LibraryUi(it) },
+                    onFailure = { LibraryUi(error = AppMessages.text(R.string.library_load_failed, it.localizedMessage)) },
+                )
                 librarySaves = SaveQueue(viewModelScope) { value -> withContext(Dispatchers.IO) {
                     notebookStorage?.write { libraryFile.write(value) } ?: libraryFile.write(value)
                 } }
@@ -265,9 +377,10 @@ class EditorViewModel : ViewModel() {
                     mutableLibrary.value = mutableLibrary.value.copy(saving = state.saving,
                         error = state.error?.let { AppMessages.text(R.string.library_save_failed, it) } ?: mutableLibrary.value.error?.takeIf { state.latest == 0L })
                 } }
-                val colors = SavedColors(File(directory, "palette.hwp"))
-                try { savedPalettes = withContext(Dispatchers.IO) { colors.read() }; refreshPalette() }
-                catch (e: Exception) { mutablePalette.value = PaletteUi(error = AppMessages.text(R.string.palette_load_failed, e.localizedMessage)) }
+                paletteSettings.fold(
+                    onSuccess = { savedPalettes = it; refreshPalette() },
+                    onFailure = { mutablePalette.value = PaletteUi(error = AppMessages.text(R.string.palette_load_failed, it.localizedMessage)) },
+                )
                 paletteSaves = SaveQueue(viewModelScope) { values -> withContext(Dispatchers.IO) {
                     notebookStorage?.write { colors.write(values) } ?: colors.write(values)
                 } }
@@ -276,9 +389,10 @@ class EditorViewModel : ViewModel() {
                     mutablePalette.value = mutablePalette.value.copy(saving = state.saving,
                         error = state.error?.let { AppMessages.text(R.string.palette_save_failed, it) } ?: mutablePalette.value.error?.takeIf { state.latest == 0L })
                 } }
-                val preferencesFile = ToolPreferencesFile(File(directory, "tools.hwp"))
-                try { mutablePreferences.value = ToolPreferencesUi(withContext(Dispatchers.IO) { preferencesFile.read() }) }
-                catch (e: Exception) { mutablePreferences.value = ToolPreferencesUi(error = AppMessages.text(R.string.widths_load_failed, e.localizedMessage)) }
+                applyPreferences(toolSettings.fold(
+                    onSuccess = { ToolPreferencesUi(it) },
+                    onFailure = { ToolPreferencesUi(error = AppMessages.text(R.string.widths_load_failed, it.localizedMessage)) },
+                ))
                 preferenceSaves = SaveQueue(viewModelScope) { value -> withContext(Dispatchers.IO) {
                     notebookStorage?.write { preferencesFile.write(value) } ?: preferencesFile.write(value)
                 } }
@@ -287,23 +401,18 @@ class EditorViewModel : ViewModel() {
                     mutablePreferences.value = mutablePreferences.value.copy(saving = state.saving,
                         error = state.error?.let { AppMessages.text(R.string.settings_save_failed, it) } ?: mutablePreferences.value.error?.takeIf { state.latest == 0L })
                 } }
-                previewSaves = SaveQueue(viewModelScope, batchMillis = 1000, debounce = true) { snapshot -> withContext(Dispatchers.IO) {
-                    repository!!.updatePreview(snapshot)
+                previewSaves = SaveQueue(viewModelScope, batchMillis = 1000, debounce = true) { id -> withContext(Dispatchers.IO) {
+                    repository!!.updatePreview(id)
                 } }
-                notebookStorage?.beforeExternalSave = { previewSaves?.flush(); Unit }
                 saves = SaveQueue(viewModelScope, batchMillis = 500) { request ->
-                    val immutable = repository!!.usesImmutable
-                    val saved = withContext(Dispatchers.IO) {
-                        val entries = if (immutable) request.entries.filter { it.id in request.changes } else request.entries
-                        val refs = ((if (immutable) emptyList() else request.baseRefs.filter { it.id !in request.hydrated }) +
-                            entries.map { StrokeRef(it.id, it.value.storageId) }).sortedBy { it.id }
-                        val snapshot = NoteSnapshot(NoteManifest(request.info, refs, request.nextId), entries,
-                            if (immutable) request.changes.keys else null, if (immutable) Long.MAX_VALUE else request.addedSince)
+                    withContext(Dispatchers.IO) {
+                        val entries = request.entries.selected(request.changes.keys)
+                        val refs = entries.map { StrokeRef(it.id, it.value.storageId) }
+                        val snapshot = NoteSnapshot(NoteManifest(request.info, refs, request.nextId), entries, request.changes.keys)
                         repository!!.save(snapshot)
-                        snapshot
                     }
-                    if (immutable) request.changes.forEach { (id, version) -> if (strokeChanges[id] == version) strokeChanges.remove(id) }
-                    previewSaves?.request(if (immutable) saved.copy(entries = request.entries) else saved)
+                    request.changes.forEach { (id, version) -> if (strokeChanges[id] == version) strokeChanges.remove(id) }
+                    previewSaves?.request(request.info.id)
                 }
                 launch { saves!!.state.collect { state ->
                     mutableWorkspace.value = mutableWorkspace.value.copy(saving = state.saving, saveFailed = state.error != null,
@@ -312,22 +421,30 @@ class EditorViewModel : ViewModel() {
                 workMessage(R.string.operation_loading_library)
                 refreshList()
                 notebookStorage?.startBackground()
-            } catch (e: Exception) { fail(e) }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { fail(e) }
             finally { starting = false }
         }
     }
+    private inline fun <T> readStartupSetting(read: () -> T): Result<T> = try {
+        Result.success(read())
+    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+    catch (e: Exception) { Result.failure(e) }
+
     private suspend fun refreshList(finishWork: Boolean = true) {
-        val notes = withContext(Dispatchers.IO) { repository!!.list() }
-        val ids = notes.map { it.id }.toSet()
+        val (listing, recovered) = withContext(Dispatchers.IO) {
+            val listing = repository!!.listWithDeleted()
+            listing to (notebookStorage?.recovered == true)
+        }
+        val (notes, deleted) = listing
         val before = mutableLibrary.value.value
-        val deleted = if (repository!!.usesImmutable) withContext(Dispatchers.IO) { notebookStorage?.deletedNoteIds().orEmpty() } else emptySet()
-        fun retained(id: String) = if (repository!!.usesImmutable) id !in deleted else id in ids
-        val locations = before.locations.filterKeys(::retained)
-        val orders = before.orders.mapValues { (folder, order) -> order.filter { retained(it) && locations[it].orEmpty() == folder } }
+        val locations = before.locations.filterKeys { it !in deleted }
+        val orders = before.orders.mapValues { (folder, order) -> order.filter { it !in deleted && locations[it].orEmpty() == folder } }
         if (locations != before.locations || orders != before.orders) updateLibrary(before.copy(locations = locations, orders = orders))
         mutableWorkspace.value = mutableWorkspace.value.copy(notes = notes,
             working = if (finishWork) false else mutableWorkspace.value.working,
-            recovered = mutableWorkspace.value.recovered || notebookStorage?.recovered == true)
+            initializing = !finishWork && mutableWorkspace.value.initializing,
+            recovered = mutableWorkspace.value.recovered || recovered)
         refreshConflicts()
     }
     private suspend fun refreshRemoteLibrary(directory: File) {
@@ -343,7 +460,7 @@ class EditorViewModel : ViewModel() {
             if (notebookStorage?.localSettingsEdited == false && notebookStorage?.settingsRevision == revision) {
                 mutableLibrary.value = mutableLibrary.value.copy(value = settings.first)
                 savedPalettes = settings.second; refreshPalette()
-                mutablePreferences.value = mutablePreferences.value.copy(value = settings.third)
+                applyPreferences(mutablePreferences.value.copy(value = settings.third))
             }
         }
         refreshList(finishWork = false)
@@ -372,7 +489,9 @@ class EditorViewModel : ViewModel() {
                         if (mutableWorkspace.value.current?.id == item.noteId || mutableWorkspace.value.working) {
                             remaining += item
                         } else {
-                            val canMerge = withContext(Dispatchers.IO) { store.canAutoMerge(item) }
+                            val canMerge = withContext(Dispatchers.IO) {
+                                notebookStorage?.hasDraft(item.noteId) != true && store.canAutoMerge(item)
+                            }
                             // A read-only poll must never flash the full-screen busy overlay.
                             // Recheck UI state after IO so opening a note cannot race a rewrite.
                             if (!canMerge || mutableWorkspace.value.current?.id == item.noteId || mutableWorkspace.value.working ||
@@ -394,7 +513,9 @@ class EditorViewModel : ViewModel() {
                     val current = mutableWorkspace.value.current?.id
                     val candidate = remaining.firstOrNull { it.noteId == current }
                     if (candidate != null && !mutableUi.value.busy && !mutableWorkspace.value.working && !closing &&
-                        withContext(Dispatchers.IO) { store.canAutoMerge(candidate) }) beginMerge(candidate, listOf(candidate))
+                        withContext(Dispatchers.IO) { notebookStorage?.hasDraft(candidate.noteId) != true && store.canAutoMerge(candidate) }) {
+                        beginMerge(candidate, listOf(candidate), automatically = true)
+                    }
                 }
             } catch (e: Exception) {
                 mutableConflicts.value = mutableConflicts.value.copy(error = e.localizedMessage ?: AppMessages.text(R.string.operation_failed))
@@ -409,13 +530,11 @@ class EditorViewModel : ViewModel() {
         viewModelScope.launch {
             try {
                 conflictScan?.join()
-                if (mutableWorkspace.value.current != null) {
-                    val generation = enqueueSave(force = true)
-                    check(generation == null || saves!!.await(generation)) { AppMessages.text(R.string.wait_note) }
-                }
+                flushCurrentEdits()
                 workMessage(R.string.loading_note)
                 val title = AppMessages.text(R.string.conflict_copy_title, conflict.title)
                 val loaded = withContext(Dispatchers.IO) {
+                    notebookStorage?.finishEditSession()
                     val manifest = repository!!.copyConflict(store, conflict, title)
                     repository!!.load(manifest.info.id).also { store.markOpened(conflict, manifest.info.id) }
                 }
@@ -428,7 +547,7 @@ class EditorViewModel : ViewModel() {
             }
         }
     }
-    internal fun beginMerge(conflict: NoteConflict, selectedVersions: List<NoteConflict>? = null) {
+    internal fun beginMerge(conflict: NoteConflict, selectedVersions: List<NoteConflict>? = null, automatically: Boolean = false) {
         if (mutableUi.value.busy || mutableWorkspace.value.working || mutableConflicts.value.opening) return
         val store = conflictStore ?: return
         val cache = mergeCache ?: return
@@ -441,13 +560,17 @@ class EditorViewModel : ViewModel() {
                 conflictScan?.join()
                 if (mutableWorkspace.value.current != null) {
                     val revision = edits.revision
-                    val generation = enqueueSave(force = true)
-                    check(generation == null || saves!!.await(generation)) { AppMessages.text(R.string.wait_note) }
+                    flushCurrentEdits()
                     check(!mutableUi.value.busy && edits.revision == revision) { AppMessages.text(R.string.wait_note) }
                 }
                 val provisional = withContext(Dispatchers.IO) {
+                    if (automatically && notebookStorage?.hasDraft(conflict.noteId) == true) return@withContext null
+                    if (!automatically) notebookStorage?.finishEditSession()
                     repository!!.prepareMergePrimary(conflict.noteId)
                     store.missingWorkingCopy(conflict.noteId)
+                } ?: run {
+                    mutableMergeReview.value = MergeReviewUi()
+                    return@launch
                 }
                 val available = (listOf(conflict) + mutableConflicts.value.items.filter { it.noteId == conflict.noteId }).distinctBy { it.key }.map { it.copy(provisional = provisional) }
                 val latest = available.minWith(conflictVersionOrder)
@@ -460,9 +583,19 @@ class EditorViewModel : ViewModel() {
                     return@launch
                 }
                 mutableMergeReview.value = mutableMergeReview.value.copy(saving = true)
+                var deferred = false
                 val automatic = if (!provisional && versions.size == 1) withContext(Dispatchers.IO) {
+                    if (notebookStorage?.hasDraft(conflict.noteId) == true) {
+                        check(automatically) { AppMessages.text(R.string.conflict_version_changed) }
+                        deferred = true
+                        return@withContext null
+                    }
                     repository!!.autoMergeConflict(store, conflict)?.let { repository!!.load(it.info.id) }
                 } else null
+                if (deferred) {
+                    mutableMergeReview.value = MergeReviewUi()
+                    return@launch
+                }
                 if (automatic != null) {
                     if (mutableWorkspace.value.current?.id == automatic.manifest.info.id) {
                         check(!edits.busy)
@@ -523,7 +656,12 @@ class EditorViewModel : ViewModel() {
         val title = session.multiPlan.title(strength, decisions)
         viewModelScope.launch {
             try {
+                flushCurrentEdits()
                 val loaded = withContext(Dispatchers.IO) {
+                    check(notebookStorage?.hasDraft(session.conflicts.first().noteId) != true) {
+                        AppMessages.text(R.string.conflict_version_changed)
+                    }
+                    notebookStorage?.finishEditSession()
                     val manifest = repository!!.saveMerge(session.conflicts.map { it.file }) { session.saveResolved(it, strength, decisions, title) }
                     repository!!.load(manifest.info.id).also { session.conflicts.forEach { conflict -> conflictStore!!.markOpened(conflict, manifest.info.id) } }
                 }
@@ -538,17 +676,22 @@ class EditorViewModel : ViewModel() {
         }
     }
     override fun onCleared() {
+        takeClosedStrokeTiles()
+        initialGeometry = InitialGeometry(null, emptyMap())
         mergeJob?.cancel(); mutableMergeReview.value.session?.close()
         super.onCleared()
     }
     internal fun changeStorage(uri: android.net.Uri?) {
         if (mutableWorkspace.value.working || mutableWorkspace.value.current != null) return
         val storage = notebookStorage ?: return
+        takeClosedStrokeTiles()
+        initialGeometry = InitialGeometry(null, emptyMap())
+        clearClosedTileDisk()
         beginWork(R.string.saving)
         viewModelScope.launch {
             try {
                 librarySaves?.let { check(it.await(it.state.value.latest) || uri == null) { AppMessages.text(R.string.wait_library) } }
-                saves?.let { check(it.await(it.state.value.latest) || uri == null) { AppMessages.text(R.string.wait_note) } }
+                saves?.let { check(it.flush() || uri == null) { AppMessages.text(R.string.wait_note) } }
                 paletteSaves?.let { check(it.await(it.state.value.latest) || uri == null) { AppMessages.text(R.string.wait_palette) } }
                 preferenceSaves?.let { check(it.await(it.state.value.latest) || uri == null) { AppMessages.text(R.string.wait_pen) } }
                 if (uri != null && !storage.blockedByRemoteChange) check(storage.awaitSync()) { AppMessages.text(R.string.wait_note) }
@@ -562,7 +705,7 @@ class EditorViewModel : ViewModel() {
                         queue.retry(); check(queue.await(queue.state.value.latest)) { AppMessages.text(R.string.retry_library) }
                     } }
                     saves?.let { queue -> if (queue.state.value.error != null) {
-                        queue.retry(); check(queue.await(queue.state.value.latest)) { AppMessages.text(R.string.retry_note) }
+                        queue.retry(); check(queue.flush()) { AppMessages.text(R.string.retry_note) }
                     } }
                     paletteSaves?.let { queue -> if (queue.state.value.error != null) {
                         queue.retry(); check(queue.await(queue.state.value.latest)) { AppMessages.text(R.string.retry_palette) }
@@ -577,7 +720,7 @@ class EditorViewModel : ViewModel() {
                     mutableLibrary.value = mutableLibrary.value.copy(value = value)
                     val imported = withContext(Dispatchers.IO) { SavedColors(File(storageDirectory!!, "palette.hwp")).read() to ToolPreferencesFile(File(storageDirectory!!, "tools.hwp")).read() }
                     savedPalettes = imported.first; refreshPalette()
-                    mutablePreferences.value = mutablePreferences.value.copy(value = imported.second)
+                    applyPreferences(mutablePreferences.value.copy(value = imported.second))
                     refreshList()
                 }
             } catch (e: Exception) { fail(e) }
@@ -594,7 +737,8 @@ class EditorViewModel : ViewModel() {
                     savedPalettes = SavedColors(File(directory, "palette.hwp")).read()
                 }
                 mutableLibrary.value = LibraryUi(withContext(Dispatchers.IO) { LibraryPreferencesFile(File(directory, "library.hwp")).read() })
-                mutablePreferences.value = ToolPreferencesUi(withContext(Dispatchers.IO) { ToolPreferencesFile(File(directory, "tools.hwp")).read() })
+                val tools = withContext(Dispatchers.IO) { ToolPreferencesFile(File(directory, "tools.hwp")).read() }
+                applyPreferences(ToolPreferencesUi(tools))
                 refreshPalette(); refreshStorageLocation(); refreshList()
             } catch (e: Exception) { fail(e) }
         }
@@ -603,42 +747,83 @@ class EditorViewModel : ViewModel() {
         if (mutableWorkspace.value.working || repository == null) return
         beginWork(R.string.saving)
         viewModelScope.launch {
+            var created = false
             try {
-                val manifest = withContext(Dispatchers.IO) { repository!!.create(title.trim().ifEmpty { AppMessages.text(R.string.untitled) }, mutableLibrary.value.value.paper) }
+                flushCurrentEdits()
+                val manifest = withContext(Dispatchers.IO) {
+                    notebookStorage?.finishEditSession()
+                    repository!!.create(title.trim().ifEmpty { AppMessages.text(R.string.untitled) }, mutableLibrary.value.value.paper)
+                }
+                created = true
                 if (folder != null) {
                     updateLibrary(mutableLibrary.value.value.moved(manifest.info.id, folder))
                     librarySaves?.let { check(it.await(it.state.value.latest)) { AppMessages.text(R.string.folder_save_failed) } }
                 }
                 workMessage(R.string.operation_preparing_note)
                 enter(LoadedNote(manifest, emptyList(), false))
-            } catch (e: Exception) { fail(e) }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) {
+                if (created) withContext(Dispatchers.IO) {
+                    try { notebookStorage?.finishEditSession() }
+                    catch (saveError: Exception) { e.addSuppressed(saveError) }
+                }
+                fail(e)
+            }
         }
     }
     fun openNote(id: String) {
         if (mutableWorkspace.value.working || repository == null) return
+        openingDiskTiles = null
+        if (initialGeometry.noteId != id) initialGeometry = InitialGeometry(id, emptyMap())
         stopBackgroundLoading(); regionJob?.cancel()
         beginWork(R.string.loading_note)
+        val viewportSize = if (viewport.width > 1f) viewport.width to viewport.height else initialViewportSize
+        val aspect = viewportSize.second / viewportSize.first
+        val disk = closedTileDisk
         viewModelScope.launch {
             try {
-                val (loaded, position) = withContext(Dispatchers.IO) {
-                    val position = viewPositions?.read(id)
-                    notebookStorage?.keepOpen(id)
-                    repository!!.loadVisible(id,
-                        if (viewport.width > 1f) viewport.height / viewport.width else initialAspect, position) to position
+                flushCurrentEdits()
+                try {
+                    val previous = mutableWorkspace.value.current?.id
+                    val (loaded, position) = withContext(Dispatchers.IO) {
+                        if (previous != id && notebookStorage?.hasDraft(id) != true) notebookStorage?.finishEditSession()
+                        notebookStorage?.keepOpen(id)
+                        val position = viewPositions?.read(id)
+                        val loaded = repository!!.loadVisible(id, aspect, position, viewportSize,
+                            if (disk?.mightHaveFrame(id) == true) {
+                                { info, viewport, bottom, records ->
+                                    val key = StrokeTileCache.verifiedContentId(records)
+                                    if (key != null) {
+                                        val identities = records.map { StrokeTileCache.StrokeIdentity(it.ref.id, it.ref.storageId) }
+                                        val frame = disk.readPreview(id, key, viewport, bottom, identities)
+                                        if (frame != null) mutableOpeningNotePreview.value = OpeningNotePreview(info.paper, frame)
+                                    }
+                                }
+                            } else null)
+                        loaded to position
+                    }
+                    openingDiskTiles = mutableOpeningNotePreview.value?.frame
+                    workMessage(R.string.operation_preparing_note)
+                    enter(loaded, position)
+                } finally {
+                    val active = mutableWorkspace.value.current?.id
+                    if (active != id) withContext(NonCancellable + Dispatchers.IO) { notebookStorage?.keepOpen(active) }
                 }
-                workMessage(R.string.operation_preparing_note)
-                enter(loaded, position)
             }
-            catch (e: Exception) { fail(e) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { fail(e); startBackgroundLoading() }
+            finally { mutableOpeningNotePreview.value = null }
         }
     }
     private fun enter(note: LoadedNote, position: ViewPosition? = null) {
+        if (mutableWorkspace.value.current?.id != note.manifest.info.id) detachedStrokeTiles = null
+        if (initialGeometry.noteId != note.manifest.info.id)
+            initialGeometry = InitialGeometry(note.manifest.info.id, emptyMap())
         stopBackgroundLoading()
         prefetchIdle.interaction()
         regionRun++
         regionJob?.cancel()
         lazyBase = note.manifest.takeIf { note.partial }
-        sessionStartId = note.manifest.nextId
         strokeChanges.clear()
         lazyBottom = note.contentBottom
         hydrated.clear(); hydrated.addAll(note.entries.map { it.id })
@@ -652,8 +837,10 @@ class EditorViewModel : ViewModel() {
         penColor = note.manifest.info.color; penSize = PenStyle.displayWidth(note.manifest.info.size)
         paletteTool = EditorTool.PEN; refreshPalette()
         mutableUi.value = EditorUi(color = penColor, size = penSize)
-        brush = createBrush(mutableUi.value); fixedWidthBrush = createBrush(mutableUi.value, pressure = false)
+        refreshBrushes()
         edits.restore(note.entries, note.manifest.nextId)
+        openEditsRevision = edits.revision
+        openingPreviewRevision = note.immutableRevisionId.takeUnless { note.recovered }
         lastRevision = edits.revision
         mutableWorkspace.value = mutableWorkspace.value.copy(current = note.manifest.info, working = false, error = null, recovered = note.recovered)
         lastStamp = if (note.recovered) null else SaveStamp(note.manifest.info.id, edits.revision, mutableUi.value.color, mutableUi.value.size, note.manifest.info.paper)
@@ -664,6 +851,8 @@ class EditorViewModel : ViewModel() {
     }
     fun closeNote() {
         if (mutableWorkspace.value.working) return
+        openingDiskTiles = null
+        detachedStrokeTiles = null
         saveViewportPosition()
         closing = true
         stopBackgroundLoading()
@@ -684,9 +873,19 @@ class EditorViewModel : ViewModel() {
                 paletteSaves?.let { queue -> if (queue.state.value.latest > 0) queue.flush() }
                 // Local queues are durable now; external publication continues independently.
                 workMessage(R.string.operation_loading_library)
-                withContext(Dispatchers.IO) {
+                val geometryAtClose = initialGeometry
+                val keepGeometry = withContext(Dispatchers.IO) {
+                    notebookStorage?.finishEditSession()
                     notebookStorage?.keepOpen(null)
+                    val noteId = geometryAtClose.noteId
+                    noteId != null && geometryAtClose.strokes.isNotEmpty() &&
+                        repository?.retainsDecodedStrokes(noteId, geometryAtClose.strokes.keys) == true
                 }
+                // A closed bitmap cache can outlive the editor. Keep native geometry only when
+                // the repository already retains the exact source strokes under its own budget.
+                if (!keepGeometry || initialGeometry !== geometryAtClose)
+                    initialGeometry = InitialGeometry(null, emptyMap())
+                cacheClosedStrokeTiles()
                 restoring = true
                 mutableWorkspace.value = mutableWorkspace.value.copy(current = null, recovered = false)
                 regionJob?.cancel()
@@ -698,9 +897,14 @@ class EditorViewModel : ViewModel() {
         }
     }
     fun renameNote(id: String, title: String) = listAction { repository!!.rename(id, title.trim().ifEmpty { AppMessages.text(R.string.untitled) }) }
-    fun deleteNote(id: String) = listAction { repository!!.delete(id) }
-    private fun listAction(action: () -> Unit) {
+    fun deleteNote(id: String) = listAction(clearTileDisk = true) { repository!!.delete(id) }
+    private fun listAction(clearTileDisk: Boolean = false, action: () -> Unit) {
         if (mutableWorkspace.value.working || mutableWorkspace.value.current != null) return
+        takeClosedStrokeTiles()
+        if (clearTileDisk) {
+            initialGeometry = InitialGeometry(null, emptyMap())
+            clearClosedTileDisk()
+        }
         beginWork(R.string.saving)
         viewModelScope.launch {
             try {
@@ -710,15 +914,19 @@ class EditorViewModel : ViewModel() {
             } catch (e: Exception) { fail(e) }
         }
     }
-    private fun beginWork(message: Int = R.string.operation_processing, clearError: Boolean = true) {
+    private fun beginWork(message: Int = R.string.operation_processing, clearError: Boolean = true,
+        initializing: Boolean = mutableWorkspace.value.initializing) {
         mutableWorkspace.value = mutableWorkspace.value.copy(working = true, error = if (clearError) null else mutableWorkspace.value.error,
-            workingMessage = message)
+            workingMessage = message, initializing = initializing)
     }
     private fun workMessage(message: Int) {
         mutableWorkspace.value = mutableWorkspace.value.copy(
             workingMessage = message)
     }
-    private fun fail(e: Exception) { mutableWorkspace.value = mutableWorkspace.value.copy(working = false, error = e.localizedMessage ?: AppMessages.text(R.string.operation_failed)) }
+    private fun fail(e: Exception) {
+        mutableWorkspace.value = mutableWorkspace.value.copy(working = false, initializing = false,
+            error = e.localizedMessage ?: AppMessages.text(R.string.operation_failed))
+    }
     fun clearError() { mutableWorkspace.value = mutableWorkspace.value.copy(error = null, recovered = false) }
     fun retrySave() {
         viewModelScope.launch {
@@ -728,6 +936,7 @@ class EditorViewModel : ViewModel() {
     }
     fun retry() {
         if (mutableWorkspace.value.current != null) retrySave()
+        else if (mutableWorkspace.value.working) return
         else if (repository == null) storageDirectory?.let(::start)
         else {
             beginWork()
@@ -781,6 +990,12 @@ class EditorViewModel : ViewModel() {
         else -> visibleStrokeEntries()
     }
     internal val selectionComputing get() = selectionWorking
+    private suspend fun flushCurrentEdits() {
+        if (mutableWorkspace.value.current == null) return
+        check(!mutableUi.value.busy) { AppMessages.text(R.string.wait_note) }
+        val generation = enqueueSave(force = true)
+        check(generation == null || saves!!.flush(generation)) { AppMessages.text(R.string.wait_note) }
+    }
     private fun enqueueSave(force: Boolean = false, allowClosing: Boolean = false): Long? {
         val queue = saves ?: return null
         val info = mutableWorkspace.value.current ?: return null
@@ -788,13 +1003,13 @@ class EditorViewModel : ViewModel() {
         saveViewportPosition()
         val stamp = SaveStamp(info.id, edits.revision, penColor, penSize, info.paper)
         if (stamp == lastStamp && queue.state.value.error == null) return if (force) lastGeneration else null
-        val entries = edits.snapshot()
+        val entries = edits.indexedSnapshot()
         val updated = info.copy(updatedAt = System.currentTimeMillis(), position = viewport.position,
             color = penColor, size = PenStyle.brushWidth(penSize))
         mutableWorkspace.value = mutableWorkspace.value.copy(current = updated, saving = true)
         lastRevision = edits.revision
         lastStamp = stamp
-        return queue.request(PendingSave(updated, edits.nextEntryId, entries, lazyBase?.strokes.orEmpty(), hydrated.toSet(), sessionStartId, strokeChanges.toMap())).also { lastGeneration = it }
+        return queue.request(PendingSave(updated, edits.nextEntryId, entries, strokeChanges.toMap())).also { lastGeneration = it }
     }
 
     internal suspend fun importDocument(context: android.content.Context, uri: android.net.Uri, noteId: String,
@@ -818,7 +1033,7 @@ class EditorViewModel : ViewModel() {
         updateViewportOverlay(); onCanvasChange?.invoke()
         val generation = enqueueSave(force = true)
         withContext(NonCancellable) {
-            check(generation != null && checkNotNull(saves).await(generation)) { AppMessages.text(R.string.import_save_failed) }
+            check(generation != null && checkNotNull(saves).flush(generation)) { AppMessages.text(R.string.import_save_failed) }
         }
     }
 
@@ -832,7 +1047,7 @@ class EditorViewModel : ViewModel() {
             else -> mutableUi.value.copy(tool = tool)
         }
         if (tool == EditorTool.PEN || tool == EditorTool.HIGHLIGHTER) { paletteTool = tool; refreshPalette() }
-        brush = createBrush(mutableUi.value); fixedWidthBrush = createBrush(mutableUi.value, pressure = false)
+        refreshBrushes()
         onCanvasChange?.invoke()
     }
     fun style(color: Int = mutableUi.value.color, size: Float = mutableUi.value.size) {
@@ -846,8 +1061,7 @@ class EditorViewModel : ViewModel() {
         mutableUi.value = mutableUi.value.copy(color = color, size = PenStyle.width(size))
         if (mutableUi.value.tool == EditorTool.PEN) { penColor = color; penSize = mutableUi.value.size }
         else updatePreferences(mutablePreferences.value.value.copy(highlighterColor = color, highlighterSize = mutableUi.value.size.toInt()))
-        brush = createBrush(mutableUi.value)
-        fixedWidthBrush = createBrush(mutableUi.value, pressure = false)
+        refreshBrushes()
         enqueueSave(force = true)
     }
     internal fun chooseRgb(rgb: Int) = style(color = PenStyle.withRgb(mutableUi.value.color, rgb))
@@ -884,7 +1098,7 @@ class EditorViewModel : ViewModel() {
     internal fun pressureCurve(curve: PressureCurve) {
         if (mutableUi.value.busy) return
         updatePreferences(mutablePreferences.value.value.copy(pressureCurve = curve))
-        brush = createBrush(mutableUi.value); fixedWidthBrush = createBrush(mutableUi.value, pressure = false)
+        refreshBrushes()
     }
     internal fun drawShapes(enabled: Boolean) = updatePreferences(mutablePreferences.value.value.copy(drawShapes = enabled))
     internal fun snapShapes(enabled: Boolean) = updatePreferences(mutablePreferences.value.value.copy(snapShapes = enabled))
@@ -903,14 +1117,44 @@ class EditorViewModel : ViewModel() {
         val after = before.copy(previewWidthDp = widthDp, previewHandlePosition = position)
         if (after != before) updateLibrary(after)
     }
+    internal suspend fun previewStarIndex(noteId: String): List<PreviewStarMark>? {
+        val revision = openingPreviewRevision ?: return null
+        if (mutableWorkspace.value.current?.id != noteId || mutableWorkspace.value.recovered) return null
+        val key = noteId to revision
+        previewStarIndexMemory?.takeIf { it.first == key }?.let { return it.second }
+        return previewStarIndexMutex.withLock {
+            previewStarIndexMemory?.takeIf { it.first == key }?.let { return@withLock it.second }
+            val disk = previewStarIndexDisk ?: return@withLock null
+            try {
+                val cached = disk.read(noteId, revision)
+                if (cached != null) {
+                    previewStarIndexMemory = key to cached
+                    return@withLock cached
+                }
+                val scanned = withContext(Dispatchers.IO) {
+                    repository?.loadPreviewStarIndex(noteId, revision)
+                }?.second ?: return@withLock null
+                disk.write(noteId, revision, scanned)
+                previewStarIndexMemory = key to scanned
+                scanned
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+    internal fun previewStarLoadedIds(): Set<Long> = hydrated.toSet()
     internal fun strokeCache(mode: StrokeCacheMode) {
         updateLibrary(mutableLibrary.value.value.copy(strokeCache = mode))
         onCanvasChange?.invoke()
     }
+    internal fun undoRedoHistoryLimit(limit: Int) =
+        updatePreferences(mutablePreferences.value.value.copy(undoRedoHistoryLimit = limit))
     internal fun theme(mode: jp.handwriting.note.storage.AppThemeMode) = updateLibrary(mutableLibrary.value.value.copy(theme = mode))
     internal fun amoled(enabled: Boolean) = updateLibrary(mutableLibrary.value.value.copy(amoled = enabled))
     internal suspend fun thumbnail(id: String): android.graphics.Bitmap? = withContext(Dispatchers.IO) {
-        runCatching { repository?.preview(id)?.let { android.graphics.BitmapFactory.decodeFile(it.path) } }.getOrNull()
+        runCatching { repository?.previewBitmap(id) }.getOrNull()
     }
     internal fun createFolder(name: String, parent: String?) = updateLibrary(mutableLibrary.value.value.added(name.trim().ifEmpty { AppMessages.text(R.string.new_folder) }, parent))
     internal fun renameFolder(id: String, name: String) = updateLibrary(mutableLibrary.value.value.let { value ->
@@ -931,9 +1175,13 @@ class EditorViewModel : ViewModel() {
     }
     internal val eraserRadius get() = mutablePreferences.value.value.eraserSize / 2f
     internal fun retryPreferences() { preferenceSaves?.request(mutablePreferences.value.value) }
+    private fun applyPreferences(state: ToolPreferencesUi) {
+        mutablePreferences.value = state
+        edits.historyLimit = state.value.undoRedoHistoryLimit
+    }
     private fun updatePreferences(value: ToolPreferences) {
         notebookStorage?.settingsEdited()
-        mutablePreferences.value = mutablePreferences.value.copy(value = value)
+        applyPreferences(mutablePreferences.value.copy(value = value))
         preferenceSaves?.request(value)
     }
     internal fun chooseLassoMode(mode: LassoMode) {
@@ -998,7 +1246,7 @@ class EditorViewModel : ViewModel() {
         selectionOffset = WorldPoint(resized.left - image.left, resized.top - image.top)
         updateSelectionOverlay(); onCanvasChange?.invoke()
     }
-    internal fun selectLasso(points: List<WorldPoint>) {
+    internal fun selectLasso(points: List<WorldPoint>, visibleTargets: Set<EditorStroke>? = null) {
         if (edits.busy || selectionWorking) return
         selectionGesture = false
         val polygon = LassoGeometry(points)
@@ -1009,6 +1257,7 @@ class EditorViewModel : ViewModel() {
         viewModelScope.launch {
             try {
                 val selected = withContext(Dispatchers.Default) { candidates.filter { (_, stroke) ->
+                    if (visibleTargets != null && stroke !in visibleTargets) return@filter false
                     stroke.image?.let { image ->
                         if (!includeMedia) return@filter false
                         val corners = listOf(WorldPoint(image.left, image.top), WorldPoint(image.left + image.width, image.top),
@@ -1093,6 +1342,66 @@ class EditorViewModel : ViewModel() {
         check(!mutableUi.value.busy) { AppMessages.text(R.string.wait_stroke_action) }
         return selection.toSortedMap().values.toList()
     }
+    internal fun cutSelection() {
+        val clipboard = strokeClipboard ?: return
+        val noteId = mutableWorkspace.value.current?.id ?: return
+        if (mutableWorkspace.value.working || mutableUi.value.busy || selection.isEmpty()) return
+        val ids = selection.keys.toSet()
+        val strokes = selectedStrokes()
+        selectionWorking = true
+        publish()
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { clipboard.write(strokes) }
+                mutableClipboardAvailable.value = true
+                if (mutableWorkspace.value.current?.id != noteId) return@launch
+                edits.delete(ids)
+                clearSelection()
+                enqueueSave(force = true)?.let { generation ->
+                    // A failed save remains queued for the existing retry action.
+                    if (saves?.flush(generation) == false) return@launch
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { fail(e) }
+            finally {
+                selectionWorking = false
+                publish()
+            }
+        }
+    }
+    internal fun pasteAtViewportCenter() {
+        val clipboard = strokeClipboard ?: return
+        val noteId = mutableWorkspace.value.current?.id ?: return
+        if (!clipboardAvailable.value || mutableWorkspace.value.working || mutableUi.value.busy) return
+        selectionWorking = true
+        publish()
+        viewModelScope.launch {
+            try {
+                val strokes = withContext(Dispatchers.IO) {
+                    try {
+                        clipboard.read()
+                    } catch (e: Exception) {
+                        throw IllegalStateException(AppMessages.text(R.string.stroke_clipboard_invalid), e)
+                    }
+                }
+                if (mutableWorkspace.value.current?.id != noteId) return@launch
+                val centerX = (viewport.position.left + viewport.right) / 2f
+                val centerY = (viewport.position.top + viewport.bottom) / 2f
+                val pasted = withContext(Dispatchers.Default) {
+                    val bounds = NoteExport.selectionBounds(strokes)
+                    val left = (centerX - bounds.width() / 2f).coerceIn(0f, maxOf(0f, Viewport.WIDTH - bounds.width()))
+                    val top = (centerY - bounds.height() / 2f).coerceAtLeast(0f)
+                    strokes.map { it.translated(left - bounds.left, top - bounds.top) }
+                }
+                if (mutableWorkspace.value.current?.id == noteId) selectAddedStrokes(pasted)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { fail(e) }
+            finally {
+                selectionWorking = false
+                publish()
+            }
+        }
+    }
     internal suspend fun exportNotebookFile(id: String, target: File) {
         if (mutableWorkspace.value.current?.id == id) {
             check(!mutableUi.value.busy && !closing) { AppMessages.text(R.string.wait_stroke_export) }
@@ -1112,7 +1421,7 @@ class EditorViewModel : ViewModel() {
             val entries = edits.snapshot()
             return NoteSnapshot(NoteManifest(info, entries.map { StrokeRef(it.id, it.value.storageId) }, edits.nextEntryId), entries)
         }
-        return withContext(Dispatchers.IO) { checkNotNull(repository).load(id).let { NoteSnapshot(it.manifest, it.entries) } }
+        return withContext(Dispatchers.IO) { checkNotNull(repository).loadForExport(id).let { NoteSnapshot(it.manifest, it.entries) } }
     }
     internal fun duplicateSelection() {
         if (mutableUi.value.busy || mutableWorkspace.value.current == null || selection.isEmpty()) return
@@ -1122,9 +1431,28 @@ class EditorViewModel : ViewModel() {
         val left = (bounds.left + shift).coerceIn(0f, maxOf(0f, Viewport.WIDTH - bounds.width()))
         val top = (bounds.top + shift).coerceAtLeast(0f)
         val pasted = strokes.map { it.translated(left - bounds.left, top - bounds.top) }
-        val ids = edits.addAll(pasted)
-        selection.clear(); ids.zip(pasted).forEach { (id, stroke) -> selection[id] = stroke }
+        selectAddedStrokes(pasted)
+    }
+    private fun selectAddedStrokes(strokes: List<EditorStroke>) {
+        val ids = edits.addAll(strokes)
+        selection.clear(); ids.zip(strokes).forEach { (id, stroke) -> selection[id] = stroke }
         refreshSelection(); publish()
+    }
+    internal fun resolveCompletedStroke(operation: Long, stroke: Stroke): EditorStroke {
+        val source = EditorStroke(stroke)
+        val underlineBounds = source.bounds?.let { StrokeIndex.Bounds(it.xMin, it.yMin, it.xMax, it.yMax) }
+        if (underlineBounds == null || !UnderlineMarkRecognition.isCandidateLine(underlineBounds)) {
+            edits.resolveStroke(operation, source)
+            return source
+        }
+        edits.resolveStroke(operation, source) { line ->
+            val existingInk = index.query(UnderlineMarkRecognition.searchRegion(underlineBounds)).mapNotNull { (_, existing) ->
+                if (existing.inkOrNull == null) null
+                else existing.bounds?.let { StrokeIndex.Bounds(it.xMin, it.yMin, it.xMax, it.yMax) }
+            }
+            if (UnderlineMarkRecognition.matches(underlineBounds, existingInk)) line.withUnderlineMark() else line
+        }
+        return source
     }
     internal fun updateSelectionOverlay() {
         val bounds = selectionBounds
@@ -1150,8 +1478,8 @@ class EditorViewModel : ViewModel() {
         val base = lazyBase ?: return
         // Load the final viewport rather than cancel/restart IO for every sample.
         if (restoring || closing || hydratingAll || viewportGestureActive) return
-        val top = (viewport.position.top - 500f).coerceAtLeast(0f)
-        val bottom = viewport.bottom + 500f
+        val top = viewport.position.top
+        val bottom = viewport.bottom
         if (regionTop == top && regionBottom == bottom) return
         regionTop = top; regionBottom = bottom
         stopBackgroundLoading()
@@ -1171,8 +1499,7 @@ class EditorViewModel : ViewModel() {
                         if (lazyBase !== base || closing) return@launch
                         regionLoading = true; publish()
                         val entries = withContext(Dispatchers.IO) {
-                            val context = currentCoroutineContext()
-                            repository!!.loadRegion(base.info.id, requestedTop, requestedBottom, loaded) { context.ensureActive() }
+                            repository!!.loadRegion(base.info.id, requestedTop, requestedBottom, loaded)
                         }
                         for (batch in entries.chunked(32)) {
                             // Reading never locks the editor. Defer only publishing
@@ -1286,7 +1613,11 @@ class EditorViewModel : ViewModel() {
             catch (e: Exception) { fail(e); ready(false) }
         }
     }
-    fun brushForPressure(supported: Boolean) = if (supported) brush else fixedWidthBrush
+    fun brushForPressure(supported: Boolean): Brush = if (supported) {
+        pressureBrush ?: createBrush(mutableUi.value).also { pressureBrush = it }
+    } else {
+        fixedWidthBrush ?: createBrush(mutableUi.value, pressure = false).also { fixedWidthBrush = it }
+    }
     fun buttonChanged() = publish()
     internal fun buttonAction(button: PenButton, action: PenButtonAction) {
         resetButton()
@@ -1313,12 +1644,13 @@ class EditorViewModel : ViewModel() {
         else -> mutableUi.value.tool
     }
 
-    fun erase(id: Long, x0: Float, y0: Float, x1: Float, y1: Float, radius: Float) {
+    fun erase(id: Long, x0: Float, y0: Float, x1: Float, y1: Float, radius: Float, visibleTargets: Set<EditorStroke>? = null) {
         // Sweep between samples as well as through historical samples, avoiding gaps on fast moves.
         val padding = radius
         val left = min(x0, x1) - padding; val right = max(x0, x1) + padding
         val top = min(y0, y1) - padding; val bottom = max(y0, y1) + padding
         edits.erase(id, candidates = { index.query(StrokeIndex.Bounds(left, top, right, bottom)).map { it.first } }) {
+            if (visibleTargets != null && it !in visibleTargets) return@erase false
             val bounds = it.bounds
             bounds != null && bounds.xMax >= left && bounds.xMin <= right &&
                 bounds.yMax >= top && bounds.yMin <= bottom && it.image == null && CircularEraser.hits(it.ink.shape, x0, y0, x1, y1, radius)
@@ -1344,6 +1676,10 @@ class EditorViewModel : ViewModel() {
         updateViewportOverlay()
         onCanvasChange?.invoke()
         enqueueSave()
+    }
+    private fun refreshBrushes() {
+        pressureBrush = createBrush(mutableUi.value)
+        fixedWidthBrush = createBrush(mutableUi.value, pressure = false)
     }
     private fun createBrush(ui: EditorUi, pressure: Boolean = true) = Brush.createWithColorIntArgb(
         if (ui.tool == EditorTool.HIGHLIGHTER) InkBrushes.highlighter

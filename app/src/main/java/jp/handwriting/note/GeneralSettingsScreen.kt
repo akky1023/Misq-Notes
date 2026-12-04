@@ -27,6 +27,12 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.ImeAction
 
 @Composable
 internal fun GeneralSettingsScreen(model: EditorViewModel, onBack: () -> Unit) {
@@ -35,7 +41,11 @@ internal fun GeneralSettingsScreen(model: EditorViewModel, onBack: () -> Unit) {
     val library by model.library.collectAsStateWithLifecycle()
     var section by rememberSaveable { mutableStateOf<String?>(null) }
     var pressure by rememberSaveable { mutableStateOf(false) }
-    val back = { if (section == null) onBack() else section = null }
+    val focusManager = LocalFocusManager.current
+    val back = {
+        focusManager.clearFocus()
+        if (section == null) onBack() else section = null
+    }
     BackHandler(onBack = back)
     Box(Modifier.fillMaxSize().safeDrawingPadding().padding(20.dp), contentAlignment = Alignment.TopCenter) {
     Column(Modifier.widthIn(max = 720.dp).fillMaxWidth().fillMaxHeight().semantics { contentDescription = AppMessages.text(R.string.settings_content) }) {
@@ -128,6 +138,41 @@ internal fun GeneralSettingsScreen(model: EditorViewModel, onBack: () -> Unit) {
                         }
                         HorizontalDivider()
                         StrokeCacheSettings(library.value.strokeCache, model::strokeCache)
+                        HorizontalDivider()
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                            Column(Modifier.weight(1f)) {
+                                Text(AppMessages.text(R.string.undo_redo_history_limit))
+                                Text(AppMessages.text(R.string.undo_redo_history_limit_help), style = MaterialTheme.typography.bodySmall)
+                            }
+                            val savedHistoryLimit = preferences.value.undoRedoHistoryLimit
+                            var historyLimitText by rememberSaveable(savedHistoryLimit) {
+                                mutableStateOf(savedHistoryLimit.toString())
+                            }
+                            val commitHistoryLimit = {
+                                val entered = historyLimitText.toIntOrNull()
+                                if (entered != null && entered >= 0) {
+                                    historyLimitText = entered.toString()
+                                    if (entered != savedHistoryLimit) model.undoRedoHistoryLimit(entered)
+                                } else {
+                                    historyLimitText = savedHistoryLimit.toString()
+                                }
+                            }
+                            OutlinedTextField(
+                                value = historyLimitText,
+                                onValueChange = { text ->
+                                    if (text.length <= 10 && text.all { it in '0'..'9' }) historyLimitText = text
+                                },
+                                modifier = Modifier.width(112.dp).semantics {
+                                    contentDescription = AppMessages.text(R.string.undo_redo_history_limit)
+                                }.onFocusChanged { state -> if (!state.isFocused) commitHistoryLimit() },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                                keyboardActions = KeyboardActions(onDone = {
+                                    focusManager.clearFocus()
+                                }),
+                            )
+                        }
                         HorizontalDivider()
                         StorageSettings(model)
                         HorizontalDivider()
