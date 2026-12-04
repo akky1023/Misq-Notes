@@ -53,8 +53,18 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlin.math.ceil
 
+private val MARKS_PREVIEW_BOTTOM_PADDING = 152.dp
+
 internal class PreviewDocument(val bottom: Float, val rows: List<StarPreviewRows.Row>,
+    val underlineRows: List<StarPreviewRows.Row> = emptyList(),
     val starsLoading: Boolean = false, val render: suspend (RectF) -> Bitmap)
+
+internal object UnderlinePreviewRows {
+    fun group(lines: List<StrokeIndex.Bounds>): List<StarPreviewRows.Row> =
+        StarPreviewRows.group(lines).map { row ->
+            StarPreviewRows.Row((row.top - 126f).coerceAtLeast(0f), row.bottom)
+        }
+}
 
 @Composable
 internal fun NotePreview(model: EditorViewModel, modifier: Modifier = Modifier, onRight: Boolean = false,
@@ -96,11 +106,16 @@ internal fun NotePreview(model: EditorViewModel, modifier: Modifier = Modifier, 
                 raster = revision to it
             }
             val loadedIds = model.previewStarLoadedIds()
-            val indexedStars = it.second.associateBy { mark -> mark.storageId }
+            val indexedStars = it.second.filter { mark -> mark.kind == PreviewMarkKind.STAR }.associateBy { mark -> mark.storageId }
+            val indexedUnderlines = it.second.filter { mark -> mark.kind == PreviewMarkKind.UNDERLINE }.associateBy { mark -> mark.storageId }
             fun snapshot(): PreviewDocument {
                 val stars = indexedStars.values.filter { mark -> mark.id !in loadedIds }.map { mark -> mark.bounds } +
                     strokes.mapNotNull { stroke -> indexedStars[stroke.storageId]?.bounds ?: starCache[stroke.storageId] }
-                return PreviewDocument(bottom, StarPreviewRows.group(stars), it.third, render)
+                val underlines = indexedUnderlines.values.filter { mark -> mark.id !in loadedIds }.map { mark -> mark.bounds } +
+                    strokes.filter { it.underlineMark }.mapNotNull { stroke ->
+                        stroke.bounds?.let { StrokeIndex.Bounds(it.xMin, it.yMin, it.xMax, it.yMax) }
+                    }
+                return PreviewDocument(bottom, StarPreviewRows.group(stars), UnderlinePreviewRows.group(underlines), it.third, render)
             }
             // Ink is usable before recognition and before the unread regions finish loading.
             document = snapshot()
@@ -137,17 +152,53 @@ internal fun NotePreview(model: EditorViewModel, modifier: Modifier = Modifier, 
 internal fun NotePreview(document: PreviewDocument?, visibleRegion: StrokeIndex.Bounds, busy: Boolean,
     modifier: Modifier = Modifier, onRight: Boolean = false, renderContent: Boolean = true,
     onMove: (Float, Float) -> Unit, onMoveEnd: () -> Unit = {}) {
-    var starsOnly by remember { mutableStateOf(false) }
+    var filter by remember { mutableStateOf<PreviewMarkKind?>(null) }
     val state = rememberLazyListState()
     val starState = rememberLazyListState()
+    val underlineState = rememberLazyListState()
     Box(modifier) {
         if (renderContent) {
             val contentModifier = Modifier.fillMaxSize()
-            if (starsOnly) StarRowsPreview(document, visibleRegion, busy, starState, contentModifier, onMove, onMoveEnd)
-            else WholeNotePreview(document, visibleRegion, busy, state, contentModifier, onMove, onMoveEnd)
+            when (val kind = filter) {
+                null -> WholeNotePreview(document, visibleRegion, busy, state, contentModifier, onMove, onMoveEnd)
+                else -> MarkedRowsPreview(document, kind, visibleRegion, busy,
+                    if (kind == PreviewMarkKind.STAR) starState else underlineState, contentModifier, onMove, onMoveEnd)
+            }
         }
-        PreviewStarButton(starsOnly, { starsOnly = !starsOnly },
-            Modifier.align(if (onRight) AbsoluteAlignment.BottomRight else AbsoluteAlignment.BottomLeft).padding(8.dp))
+        Column(Modifier.align(if (onRight) AbsoluteAlignment.BottomRight else AbsoluteAlignment.BottomLeft).padding(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            PreviewUnderlineButton(filter == PreviewMarkKind.UNDERLINE, {
+                filter = if (filter == PreviewMarkKind.UNDERLINE) null else PreviewMarkKind.UNDERLINE
+            }, Modifier)
+            PreviewStarButton(filter == PreviewMarkKind.STAR, {
+                filter = if (filter == PreviewMarkKind.STAR) null else PreviewMarkKind.STAR
+            }, Modifier)
+        }
+    }
+}
+
+@Composable
+private fun PreviewUnderlineButton(checked: Boolean, onClick: () -> Unit, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val tint = if (checked) colors.onPrimary else colors.onPrimaryContainer
+    FloatingActionButton(onClick = onClick, containerColor = if (checked) colors.primary else colors.primaryContainer,
+        modifier = modifier.semantics {
+        contentDescription = AppMessages.text(R.string.preview_underline_filter)
+        role = Role.Switch
+        toggleableState = ToggleableState(checked)
+    }) {
+        Canvas(Modifier.size(24.dp)) {
+            val glyph = Path().apply {
+                moveTo(size.width * 0.24f, size.height * 0.14f)
+                lineTo(size.width * 0.24f, size.height * 0.44f)
+                quadraticTo(size.width * 0.24f, size.height * 0.67f, center.x, size.height * 0.67f)
+                quadraticTo(size.width * 0.76f, size.height * 0.67f, size.width * 0.76f, size.height * 0.44f)
+                lineTo(size.width * 0.76f, size.height * 0.14f)
+            }
+            drawPath(glyph, tint, style = Stroke(2.dp.toPx()))
+            drawLine(tint, Offset(size.width * 0.15f, size.height * 0.86f),
+                Offset(size.width * 0.85f, size.height * 0.86f), 2.dp.toPx())
+        }
     }
 }
 
@@ -179,20 +230,25 @@ private fun PreviewStarButton(checked: Boolean, onClick: () -> Unit, modifier: M
 }
 
 @Composable
-private fun StarRowsPreview(document: PreviewDocument?, visibleRegion: StrokeIndex.Bounds,
+private fun MarkedRowsPreview(document: PreviewDocument?, kind: PreviewMarkKind, visibleRegion: StrokeIndex.Bounds,
     busy: Boolean, state: LazyListState, modifier: Modifier, onMove: (Float, Float) -> Unit, onMoveEnd: () -> Unit) {
-    if (document == null || (document.rows.isEmpty() && document.starsLoading)) {
+    val stars = kind == PreviewMarkKind.STAR
+    val rows = if (stars) document?.rows.orEmpty() else document?.underlineRows.orEmpty()
+    if (document == null || (rows.isEmpty() && document.starsLoading)) {
         Box(modifier, contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(24.dp)) }
-    } else if (document.rows.isEmpty()) {
+    } else if (rows.isEmpty()) {
         Box(modifier.padding(12.dp), contentAlignment = Alignment.Center) {
-            Text(AppMessages.text(R.string.preview_no_stars), style = MaterialTheme.typography.bodySmall)
+            Text(AppMessages.text(if (stars) R.string.preview_no_stars else R.string.preview_no_underlines),
+                style = MaterialTheme.typography.bodySmall)
         }
-    } else LazyColumn(modifier.semantics { contentDescription = AppMessages.text(R.string.preview_star_rows) },
-        state = state, contentPadding = PaddingValues(top = 8.dp, bottom = 80.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        items(document.rows.size) { index ->
-            val row = document.rows[index]
+    } else LazyColumn(modifier.semantics {
+        contentDescription = AppMessages.text(if (stars) R.string.preview_star_rows else R.string.preview_underline_rows)
+    },
+        state = state, contentPadding = PaddingValues(top = 8.dp, bottom = MARKS_PREVIEW_BOTTOM_PADDING), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        items(rows.size) { index ->
+            val row = rows[index]
             Box(Modifier.fillMaxWidth().semantics {
-                contentDescription = AppMessages.text(R.string.preview_star_row, index + 1)
+                contentDescription = AppMessages.text(if (stars) R.string.preview_star_row else R.string.preview_underline_row, index + 1)
             }.clickable(enabled = !busy) {
                 val height = visibleRegion.bottom - visibleRegion.top
                 onMove(visibleRegion.left, ((row.top + row.bottom - height) / 2f).coerceAtLeast(0f))
@@ -276,7 +332,8 @@ private fun WholeNotePreview(document: PreviewDocument?, visibleRegion: StrokeIn
                     }
                 }
             },
-            state = state, contentPadding = PaddingValues(bottom = 80.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            state = state, contentPadding = PaddingValues(bottom = MARKS_PREVIEW_BOTTOM_PADDING),
+            horizontalAlignment = Alignment.CenterHorizontally) {
             document?.let { snapshot ->
                 // Only visible bands allocate bitmaps, even for very long documents.
                 val previewBottom = maxOf(snapshot.bottom, visibleRegion.bottom)

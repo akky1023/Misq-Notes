@@ -237,6 +237,10 @@
     <string name="preview_star_rows">Preview of rows with stars</string>
     <string name="preview_star_row">Star row %1$s</string>
     <string name="preview_no_stars">No rows with stars</string>
+    <string name="preview_underline_filter">Show only underlined rows</string>
+    <string name="preview_underline_rows">Preview of underlined rows</string>
+    <string name="preview_underline_row">Underlined row %1$s</string>
+    <string name="preview_no_underlines">No marked underlines</string>
     <string name="conflicts">Conflicts</string>
     <string name="open_conflict_copy">Open as a separate note</string>
     <string name="conflict_copy_title">%1$s (other version)</string>

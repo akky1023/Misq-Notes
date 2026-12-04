@@ -53,11 +53,12 @@ data class EditorUi(
     val partialContent: Boolean = false,
 )
 class EditorStroke private constructor(val inkOrNull: Stroke?, val image: ImageRecord?, val storageId: String,
-    internal val verifiedBodyHash: String? = null) {
-    constructor(ink: Stroke, storageId: String = UUID.randomUUID().toString()) : this(ink, null, storageId)
+    internal val verifiedBodyHash: String? = null, val underlineMark: Boolean = false) {
+    constructor(ink: Stroke, storageId: String = UUID.randomUUID().toString(), underlineMark: Boolean = false) : this(ink, null, storageId, null, underlineMark)
     constructor(image: ImageRecord, storageId: String = UUID.randomUUID().toString()) : this(null, image, storageId)
     val ink: Stroke get() = checkNotNull(inkOrNull)
-    internal fun withVerifiedBodyHash(hash: String) = EditorStroke(inkOrNull, image, storageId, hash)
+    internal fun withVerifiedBodyHash(hash: String) = EditorStroke(inkOrNull, image, storageId, hash, underlineMark)
+    internal fun withUnderlineMark() = EditorStroke(ink, underlineMark = true)
     val bounds: Box? by lazy { image?.let { androidx.ink.geometry.ImmutableBox.fromTwoPoints(
         androidx.ink.geometry.ImmutableVec(it.left, it.top), androidx.ink.geometry.ImmutableVec(it.left + it.width, it.top + it.height))
     } ?: inkOrNull?.shape?.computeBoundingBox() }
@@ -73,7 +74,7 @@ class EditorStroke private constructor(val inkOrNull: Stroke?, val image: ImageR
             moved.add(p.toolType, p.x + dx, p.y + dy, p.elapsedTimeMillis,
                 p.strokeUnitLengthCm, p.pressure, p.tiltRadians, p.orientationRadians)
         }
-        return EditorStroke(Stroke(ink.brush, moved))
+        return EditorStroke(Stroke(ink.brush, moved), underlineMark = underlineMark)
     }
 }
 data class WorkspaceUi(
@@ -1436,6 +1437,22 @@ class EditorViewModel : ViewModel() {
         val ids = edits.addAll(strokes)
         selection.clear(); ids.zip(strokes).forEach { (id, stroke) -> selection[id] = stroke }
         refreshSelection(); publish()
+    }
+    internal fun resolveCompletedStroke(operation: Long, stroke: Stroke): EditorStroke {
+        val source = EditorStroke(stroke)
+        val underlineBounds = source.bounds?.let { StrokeIndex.Bounds(it.xMin, it.yMin, it.xMax, it.yMax) }
+        if (underlineBounds == null || !UnderlineMarkRecognition.isCandidateLine(underlineBounds)) {
+            edits.resolveStroke(operation, source)
+            return source
+        }
+        edits.resolveStroke(operation, source) { line ->
+            val existingInk = index.query(UnderlineMarkRecognition.searchRegion(underlineBounds)).mapNotNull { (_, existing) ->
+                if (existing.inkOrNull == null) null
+                else existing.bounds?.let { StrokeIndex.Bounds(it.xMin, it.yMin, it.xMax, it.yMax) }
+            }
+            if (UnderlineMarkRecognition.matches(underlineBounds, existingInk)) line.withUnderlineMark() else line
+        }
+        return source
     }
     internal fun updateSelectionOverlay() {
         val bounds = selectionBounds

@@ -237,6 +237,10 @@
     <string name="preview_star_rows">星の行のプレビュー</string>
     <string name="preview_star_row">星の行 %1$s</string>
     <string name="preview_no_stars">星のある行はありません</string>
+    <string name="preview_underline_filter">下線の行のみ表示</string>
+    <string name="preview_underline_rows">下線の行のプレビュー</string>
+    <string name="preview_underline_row">下線の行 %1$s</string>
+    <string name="preview_no_underlines">目印のある下線はありません</string>
     <string name="conflicts">コンフリクト一覧</string>
     <string name="open_conflict_copy">別ノートとして開く</string>
     <string name="conflict_copy_title">%1$s（別版）</string>

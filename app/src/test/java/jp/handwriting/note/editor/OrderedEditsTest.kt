@@ -82,6 +82,27 @@ class OrderedEditsTest {
         doc.undo()
         assertEquals(listOf("A"), doc.entries.toList())
     }
+
+    @Test fun delayedStrokePreparationSeesOnlyEarlierEditsAndIsNotRerunOnRedo() {
+        val doc = OrderedEdits<String>()
+        val heading = doc.reserveStroke()
+        val underline = doc.reserveStroke()
+        val laterInk = doc.reserveStroke()
+        var prepared = 0
+        doc.resolveStroke(laterInk, "later ink")
+        doc.resolveStroke(underline, "underline") { line ->
+            prepared++
+            assertEquals(listOf("heading"), doc.entries.toList())
+            "$line marked"
+        }
+        assertEquals(0, prepared)
+        doc.resolveStroke(heading, "heading")
+        assertEquals(listOf("heading", "underline marked", "later ink"), doc.entries.toList())
+        repeat(2) { doc.undo() }
+        doc.redo()
+        assertEquals(listOf("heading", "underline marked"), doc.entries.toList())
+        assertEquals(1, prepared)
+    }
     @Test fun eraserWaitsForPendingInkAndIsOneUndoOperation() {
         val doc = OrderedEdits<String>()
         doc.add("A")

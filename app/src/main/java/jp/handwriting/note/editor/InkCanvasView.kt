@@ -463,8 +463,7 @@ class InkCanvasView(
         }
     }
     private val liveInk = LiveInk(this) { operation, stroke ->
-        val source = EditorStroke(stroke)
-        model.edits.resolveStroke(operation, source)
+        val source = model.resolveCompletedStroke(operation, stroke)
         flashIfStar(source)
         // Transfer both layers in the same UI loop to avoid gaps or double drawing.
         completed.invalidate()
@@ -912,7 +911,7 @@ class InkCanvasView(
                             sampleHoldLine(event, i)
                             if (holdLine?.active == true) {
                                 liveInk.cancelActiveStroke()?.let { operation ->
-                                    linePreview?.let { model.edits.resolveStroke(operation, EditorStroke(it)) }
+                                    linePreview?.let { model.resolveCompletedStroke(operation, it) }
                                         ?: model.edits.cancelStroke(operation)
                                 }
                                 completed.invalidate()
@@ -1004,7 +1003,7 @@ class InkCanvasView(
         finishFingerGesture()
         cancelGesture(dismissMenu)
         liveInk.settle(
-            onRecovered = { operation, stroke -> model.edits.resolveStroke(operation, EditorStroke(stroke)) },
+            onRecovered = { operation, stroke -> model.resolveCompletedStroke(operation, stroke) },
             onCanceled = { model.edits.cancelStroke(it) },
         )
         model.viewportChanged()

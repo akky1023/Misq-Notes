@@ -22,6 +22,7 @@ import jp.handwriting.note.editor.EmbeddedImages
 import jp.handwriting.note.editor.ViewPosition
 import jp.handwriting.note.editor.Viewport
 import jp.handwriting.note.editor.PreviewStarMark
+import jp.handwriting.note.editor.PreviewMarkKind
 import jp.handwriting.note.editor.SingleStrokeStar
 import jp.handwriting.note.editor.StrokeIndex
 import java.nio.file.Files
@@ -407,9 +408,9 @@ class NoteRepository internal constructor(private val files: NoteFiles,
             for (indexed in pack) {
                 context.ensureActive()
                 val record = indexed.value
-                if (!isSingleStrokeStar(record.bytes)) continue
+                val kind = previewMarkKind(record.bytes) ?: continue
                 marks += PreviewStarMark(record.ref.id, record.ref.storageId,
-                    StrokeIndex.Bounds(0f, record.placement.top, Viewport.WIDTH, record.placement.bottom))
+                    StrokeIndex.Bounds(0f, record.placement.top, Viewport.WIDTH, record.placement.bottom), kind)
             }
         }
         return source.revisionId to marks
@@ -517,35 +518,36 @@ class NoteRepository internal constructor(private val files: NoteFiles,
             }
             val inputs = ByteArrayOutputStream().also { ink.inputs.encode(it) }.toByteArray()
             return ByteArrayOutputStream().also { buffer -> DataOutputStream(buffer).use { out ->
-                out.writeInt(INK_HEADER); out.writeInt(when (kind) { 8 -> 6; 7 -> 5; 6 -> 4; 5 -> 3; 4 -> 2; else -> 1 }); out.writeInt(kind)
+                out.writeInt(INK_HEADER); out.writeInt(if (stroke.underlineMark) 7 else when (kind) { 8 -> 6; 7 -> 5; 6 -> 4; 5 -> 3; 4 -> 2; else -> 1 }); out.writeInt(kind)
                 curve?.let {
                     if (kind >= 5) PressureCurveCodec.write(out, it)
                     else { out.writeInt(it.minimumPercent); out.writeInt(it.exponentPercent) }
                 }
                 out.writeInt(ink.brush.colorIntArgb); out.writeFloat(ink.brush.size); out.writeFloat(ink.brush.epsilon)
                 out.writeInt(inputs.size); out.write(inputs)
+                if (stroke.underlineMark) out.writeInt(UNDERLINE_MARK_TRAILER)
             } }.toByteArray()
         }
         fun decodeStroke(storageId: String, bytes: ByteArray): EditorStroke {
             if (bytes.size >= 4 && java.nio.ByteBuffer.wrap(bytes).int == ImageRecord.MAGIC)
                 return EditorStroke(ImageRecord.decode(bytes), storageId)
-            return parseInk(bytes) { kind, curve, color, size, epsilon, inputs ->
+            return parseInk(bytes) { kind, curve, color, size, epsilon, inputs, underlineMark ->
                 val family = when (kind) {
                     1 -> StockBrushes.pressurePen(StockBrushes.PressurePenVersion.V1)
                     2 -> StockBrushes.marker(StockBrushes.MarkerVersion.V1)
                     3 -> InkBrushes.highlighter
                     else -> InkBrushes.pressurePen(checkNotNull(curve))
                 }
-                EditorStroke(Stroke(Brush.createWithColorIntArgb(family, color, size, epsilon), inputs), storageId)
+                EditorStroke(Stroke(Brush.createWithColorIntArgb(family, color, size, epsilon), inputs), storageId, underlineMark)
             }
         }
 
         private inline fun <T> parseInk(bytes: ByteArray,
-            consume: (Int, PressureCurve?, Int, Float, Float, StrokeInputBatch) -> T): T {
+            consume: (Int, PressureCurve?, Int, Float, Float, StrokeInputBatch, Boolean) -> T): T {
             val input = DataInputStream(ByteArrayInputStream(bytes))
             require(input.readInt() == INK_HEADER) { "Unsupported stroke header" }
             val version = input.readInt(); val kind = input.readInt()
-            require(version == 1 && kind in 1..3 || version == 2 && kind == 4 || version == 3 && kind == 5 || version == 4 && kind == 6 || version == 5 && kind == 7 || version == 6 && kind == 8) { "Unsupported stroke version" }
+            require(version == 1 && kind in 1..3 || version == 2 && kind == 4 || version == 3 && kind == 5 || version == 4 && kind == 6 || version == 5 && kind == 7 || version == 6 && kind == 8 || version == 7 && kind in 1..8) { "Unsupported stroke version" }
             val curve = when (kind) {
                 4 -> PressureCurve(input.readInt(), input.readInt())
                 5 -> PressureCurveCodec.read(input).also { require(it.bezier != null) }
@@ -559,16 +561,30 @@ class NoteRepository internal constructor(private val files: NoteFiles,
             }
             val color = input.readInt(); val size = input.readFloat(); val epsilon = input.readFloat()
             require(size.isFinite() && size in 0.1f..100f && epsilon.isFinite() && epsilon > 0 && epsilon <= size)
-            val count = input.readInt(); require(count > 0 && count == input.available())
-            val inputs = StrokeInputBatch.decode(input)
-            return consume(kind, curve, color, size, epsilon, inputs)
+            val count = input.readInt(); require(count > 0 && (if (version == 7) count + 4 == input.available() else count == input.available()))
+            val inputs = if (version == 7) {
+                val encodedInputs = ByteArray(count); input.readFully(encodedInputs)
+                StrokeInputBatch.decode(ByteArrayInputStream(encodedInputs))
+            } else StrokeInputBatch.decode(input)
+            val underlineMark = if (version == 7) {
+                require(input.readInt() == UNDERLINE_MARK_TRAILER) { "Invalid underline marker" }
+                true
+            } else false
+            return consume(kind, curve, color, size, epsilon, inputs, underlineMark)
         }
 
-        private fun isSingleStrokeStar(bytes: ByteArray): Boolean {
-            if (bytes.size < 4) return false
+        private fun previewMarkKind(bytes: ByteArray): PreviewMarkKind? {
+            if (bytes.size < 4) return null
             val header = java.nio.ByteBuffer.wrap(bytes).int
-            if (header == ImageRecord.MAGIC) return false
-            return parseInk(bytes) { _, _, _, _, _, inputs -> SingleStrokeStar.matches(inputs) }
+            if (header == ImageRecord.MAGIC) return null
+            return parseInk(bytes) { _, _, _, _, _, inputs, underlineMark ->
+                when {
+                    SingleStrokeStar.matches(inputs) -> PreviewMarkKind.STAR
+                    underlineMark -> PreviewMarkKind.UNDERLINE
+                    else -> null
+                }
+            }
         }
+        private const val UNDERLINE_MARK_TRAILER = 0x554E4431
     }
 }

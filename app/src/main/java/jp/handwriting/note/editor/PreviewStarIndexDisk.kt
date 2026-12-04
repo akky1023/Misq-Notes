@@ -15,7 +15,10 @@ internal data class PreviewStarMark(
     val id: Long,
     val storageId: String,
     val bounds: StrokeIndex.Bounds,
+    val kind: PreviewMarkKind = PreviewMarkKind.STAR,
 )
+
+internal enum class PreviewMarkKind { STAR, UNDERLINE }
 
 /** Disposable per-revision index so a later open can show stars before hydrating distant ink. */
 internal class PreviewStarIndexDisk(private val directory: File) {
@@ -35,10 +38,11 @@ internal class PreviewStarIndexDisk(private val directory: File) {
                     val top = input.readFloat()
                     val right = input.readFloat()
                     val bottom = input.readFloat()
+                    val kind = PreviewMarkKind.values().getOrNull(input.readInt()) ?: return@withContext null
                     if (id <= 0 || storageId.length !in 1..128 ||
                         !left.isFinite() || !top.isFinite() || !right.isFinite() || !bottom.isFinite() ||
                         right < left || bottom < top) return@withContext null
-                    PreviewStarMark(id, storageId, StrokeIndex.Bounds(left, top, right, bottom))
+                    PreviewStarMark(id, storageId, StrokeIndex.Bounds(left, top, right, bottom), kind)
                 }
                 if (input.read() != -1) return@withContext null
                 marks
@@ -66,6 +70,7 @@ internal class PreviewStarIndexDisk(private val directory: File) {
                     output.writeFloat(mark.bounds.top)
                     output.writeFloat(mark.bounds.right)
                     output.writeFloat(mark.bounds.bottom)
+                    output.writeInt(mark.kind.ordinal)
                 }
             }
             if (temporary.length() <= MAX_FILE_BYTES)
@@ -89,7 +94,7 @@ internal class PreviewStarIndexDisk(private val directory: File) {
     }
 
     private companion object {
-        const val VERSION = 1
+        const val VERSION = 2
         const val MAX_STARS = 100_000
         const val MAX_CACHED_REVISIONS = 64
         const val MAX_FILE_BYTES = 16L * 1024 * 1024

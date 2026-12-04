@@ -12,7 +12,7 @@ class OrderedEdits<T : Any>(historyLimit: Int = DEFAULT_HISTORY_LIMIT) {
     data class Entry<T>(val id: Long, val value: T)
     private data class Edit<T>(val before: List<Entry<T>>, val after: List<Entry<T>>)
     private sealed interface Pending<T>
-    private class Add<T>(var value: T? = null, var canceled: Boolean = false) : Pending<T>
+    private class Add<T>(var value: T? = null, var canceled: Boolean = false, var prepare: ((T) -> T)? = null) : Pending<T>
     private class Erase<T> : Pending<T> {
         val queries = ArrayDeque<Query<T>>()
         val removed = mutableListOf<Entry<T>>()
@@ -97,9 +97,11 @@ class OrderedEdits<T : Any>(historyLimit: Int = DEFAULT_HISTORY_LIMIT) {
     }
 
     fun reserveStroke(): Long = nextId++.also { pending[it] = Add(); onChange() }
-    fun resolveStroke(id: Long, value: T) {
+    /** Preparation runs once, after earlier edits reach the document. */
+    fun resolveStroke(id: Long, value: T, prepare: ((T) -> T)? = null) {
         val add = pending[id] as? Add<T> ?: return
         add.value = value
+        add.prepare = prepare
         drain()
     }
     fun cancelStroke(id: Long) {
@@ -130,7 +132,8 @@ class OrderedEdits<T : Any>(historyLimit: Int = DEFAULT_HISTORY_LIMIT) {
                 is Add -> {
                     if (op.value == null && !op.canceled) break
                     if (!op.canceled) {
-                        val value = checkNotNull(op.value)
+                        val resolved = checkNotNull(op.value)
+                        val value = op.prepare?.invoke(resolved) ?: resolved
                         content = content.with(id, value)
                         val added = listOf(Entry(id, value))
                         onContentChange(added, emptyList())
