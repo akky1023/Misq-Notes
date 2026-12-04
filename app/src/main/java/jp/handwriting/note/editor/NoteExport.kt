@@ -25,10 +25,10 @@ internal object NoteExport {
         enlargedStrokes: Set<String> = emptySet()): Bitmap = preview(strokes.asIterable(), paper, bounds, enlargedStrokes)
 
     internal suspend fun preview(strokes: Iterable<EditorStroke>, paper: NotePaper, bounds: RectF,
-        enlargedStrokes: Set<String> = emptySet()): Bitmap {
-        val scale = minOf(360f / bounds.width(), 1200f / bounds.height())
-        val bitmap = createBitmap(ceil(bounds.width() * scale).toInt().coerceAtLeast(1),
-            ceil(bounds.height() * scale).toInt().coerceAtLeast(1))
+        enlargedStrokes: Set<String> = emptySet(), maxWidth: Int = 360, maxHeight: Int = 1200): Bitmap {
+        val scale = minOf(maxWidth / bounds.width(), maxHeight / bounds.height())
+        val bitmap = createBitmap(ceil(bounds.width() * scale).toInt().coerceIn(1, maxWidth),
+            ceil(bounds.height() * scale).toInt().coerceIn(1, maxHeight))
         val job = currentCoroutineContext()
         try {
             draw(Canvas(bitmap), strokes, paper, bounds, scale, previewPaper = true,

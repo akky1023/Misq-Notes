@@ -21,6 +21,9 @@ import androidx.core.graphics.createBitmap
 import jp.handwriting.note.editor.EmbeddedImages
 import jp.handwriting.note.editor.ViewPosition
 import jp.handwriting.note.editor.Viewport
+import jp.handwriting.note.editor.PreviewStarMark
+import jp.handwriting.note.editor.SingleStrokeStar
+import jp.handwriting.note.editor.StrokeIndex
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.*
 import java.util.UUID
@@ -393,6 +396,25 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         return LoadedNote(source.manifest, entries, source.recovered, immutableRevisionId = source.revisionId)
     }
 
+    internal suspend fun loadPreviewStarIndex(id: String, expectedRevision: String): Pair<String, List<PreviewStarMark>>? {
+        val source = synchronized(this) {
+            spatialSource?.takeIf { it.manifest.info.id == id && it.revisionId == expectedRevision }
+                ?: files.spatial(id)?.takeIf { it.revisionId == expectedRevision }
+        } ?: return null
+        val context = currentCoroutineContext()
+        val marks = mutableListOf<PreviewStarMark>()
+        source.planAll { context.ensureActive() }.forEachVerifiedPack({ context.ensureActive() }) { pack ->
+            for (indexed in pack) {
+                context.ensureActive()
+                val record = indexed.value
+                if (!isSingleStrokeStar(record.bytes)) continue
+                marks += PreviewStarMark(record.ref.id, record.ref.storageId,
+                    StrokeIndex.Bounds(0f, record.placement.top, Viewport.WIDTH, record.placement.bottom))
+            }
+        }
+        return source.revisionId to marks
+    }
+
     @Synchronized fun load(id: String): LoadedNote {
         val current = files.read(id)
         recent?.takeIf { it.manifest == current.manifest }?.let { return it.copy(recovered = it.recovered || current.recovered) }
@@ -507,29 +529,46 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         fun decodeStroke(storageId: String, bytes: ByteArray): EditorStroke {
             if (bytes.size >= 4 && java.nio.ByteBuffer.wrap(bytes).int == ImageRecord.MAGIC)
                 return EditorStroke(ImageRecord.decode(bytes), storageId)
+            return parseInk(bytes) { kind, curve, color, size, epsilon, inputs ->
+                val family = when (kind) {
+                    1 -> StockBrushes.pressurePen(StockBrushes.PressurePenVersion.V1)
+                    2 -> StockBrushes.marker(StockBrushes.MarkerVersion.V1)
+                    3 -> InkBrushes.highlighter
+                    else -> InkBrushes.pressurePen(checkNotNull(curve))
+                }
+                EditorStroke(Stroke(Brush.createWithColorIntArgb(family, color, size, epsilon), inputs), storageId)
+            }
+        }
+
+        private inline fun <T> parseInk(bytes: ByteArray,
+            consume: (Int, PressureCurve?, Int, Float, Float, StrokeInputBatch) -> T): T {
             val input = DataInputStream(ByteArrayInputStream(bytes))
             require(input.readInt() == INK_HEADER) { "Unsupported stroke header" }
             val version = input.readInt(); val kind = input.readInt()
             require(version == 1 && kind in 1..3 || version == 2 && kind == 4 || version == 3 && kind == 5 || version == 4 && kind == 6 || version == 5 && kind == 7 || version == 6 && kind == 8) { "Unsupported stroke version" }
-            val family = when (kind) {
-                1 -> StockBrushes.pressurePen(StockBrushes.PressurePenVersion.V1)
-                2 -> StockBrushes.marker(StockBrushes.MarkerVersion.V1)
-                3 -> InkBrushes.highlighter
-                4 -> InkBrushes.pressurePen(PressureCurve(input.readInt(), input.readInt()))
-                5 -> InkBrushes.pressurePen(PressureCurveCodec.read(input).also { require(it.bezier != null) })
-                6 -> InkBrushes.pressurePen(PressureCurveCodec.read(input).also {
+            val curve = when (kind) {
+                4 -> PressureCurve(input.readInt(), input.readInt())
+                5 -> PressureCurveCodec.read(input).also { require(it.bezier != null) }
+                6 -> PressureCurveCodec.read(input).also {
                     val spline = it.spline
                     require(spline?.basis == PressureBasis.INTERPOLATED && spline.tangents == null)
-                })
-                7 -> InkBrushes.pressurePen(PressureCurveCodec.read(input).also { require(it.spline?.basis == PressureBasis.BEZIER_CONTROLS) })
-                8 -> InkBrushes.pressurePen(PressureCurveCodec.read(input).also { require(it.spline?.tangents != null) })
-                else -> throw IOException("Unsupported brush")
+                }
+                7 -> PressureCurveCodec.read(input).also { require(it.spline?.basis == PressureBasis.BEZIER_CONTROLS) }
+                8 -> PressureCurveCodec.read(input).also { require(it.spline?.tangents != null) }
+                else -> null
             }
             val color = input.readInt(); val size = input.readFloat(); val epsilon = input.readFloat()
             require(size.isFinite() && size in 0.1f..100f && epsilon.isFinite() && epsilon > 0 && epsilon <= size)
             val count = input.readInt(); require(count > 0 && count == input.available())
             val inputs = StrokeInputBatch.decode(input)
-            return EditorStroke(Stroke(Brush.createWithColorIntArgb(family, color, size, epsilon), inputs), storageId)
+            return consume(kind, curve, color, size, epsilon, inputs)
+        }
+
+        private fun isSingleStrokeStar(bytes: ByteArray): Boolean {
+            if (bytes.size < 4) return false
+            val header = java.nio.ByteBuffer.wrap(bytes).int
+            if (header == ImageRecord.MAGIC) return false
+            return parseInk(bytes) { _, _, _, _, _, inputs -> SingleStrokeStar.matches(inputs) }
         }
     }
 }

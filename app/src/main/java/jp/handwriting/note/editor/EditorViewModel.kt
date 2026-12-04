@@ -27,6 +27,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -148,6 +150,9 @@ class EditorViewModel : ViewModel() {
     internal var canvasRevision = 0L
         private set
     private var repository: NoteRepository? = null
+    private var previewStarIndexDisk: PreviewStarIndexDisk? = null
+    private var previewStarIndexMemory: Pair<Pair<String, String>, List<PreviewStarMark>>? = null
+    private val previewStarIndexMutex = Mutex()
     private data class PendingSave(val info: NoteInfo, val nextId: Long, val entries: PersistentEntries<EditorStroke>,
         val changes: Map<Long, Long>)
     private val strokeChanges = mutableMapOf<Long, Long>()
@@ -195,7 +200,9 @@ class EditorViewModel : ViewModel() {
             it.widthPixels.coerceAtLeast(1).toFloat() to it.heightPixels.coerceAtLeast(1).toFloat()
         }
         mergeCache = File(cache, "merge-reviews")
+        previewStarIndexDisk = PreviewStarIndexDisk(File(cache, "preview-star-index"))
         closedTileDisk = ClosedStrokeTileDisk(cache)
+        previewRasters = NotePreviewRasters(File(cache, "note-preview-v1"))
         if (notebookStorage == null) {
             notebookStorage = NotebookStorage(context.applicationContext, directory, viewModelScope)
             notebookStorage!!.onRemoteUpdate = { withContext(Dispatchers.Main) { refreshRemoteLibrary(directory) } }
@@ -221,6 +228,35 @@ class EditorViewModel : ViewModel() {
     internal var detachedStrokeTiles: StrokeTileCache.CompletedTiles? = null
     internal var captureClosedStrokeTiles: ((String) -> StrokeTileCache.ClosedTiles?)? = null
     private var openEditsRevision = -1L
+    internal var openingPreviewRevision: String? = null
+        private set
+    private var previewRasters = NotePreviewRasters()
+
+    internal fun previewRasterSnapshot(): suspend (android.graphics.RectF) -> android.graphics.Bitmap {
+        val note = checkNotNull(mutableWorkspace.value.current)
+        val entries = edits.snapshot()
+        val revision = edits.revision
+        val diskRevision = openingPreviewRevision.takeIf { revision == openEditsRevision }
+        val unloadedNote = lazyBase?.info?.id
+        val loaded = if (unloadedNote != null) hydrated.toSet() else emptySet()
+        val repo = repository
+        return { band ->
+            previewRasters.render(revision, diskRevision, note.paper, band) {
+                // Keep candidates near the boundary for the enlarged star outline.
+                val top = band.top - 64f
+                val bottom = band.bottom + 64f
+                val missing = if (unloadedNote == null || repo == null) emptyList() else withContext(Dispatchers.IO) {
+                    repo.loadRegion(unloadedNote, top, bottom, loaded)
+                }
+                val context = currentCoroutineContext()
+                val contents = entries.filter { entry ->
+                    context.ensureActive()
+                    entry.value.bounds?.let { it.yMax >= top && it.yMin <= bottom } == true
+                }
+                (contents + missing).sortedBy { it.id }.map { it.value }
+            }
+        }
+    }
     private var closedStrokeTiles: StrokeTileCache.ClosedTiles? = null
     private var closedStrokeTilesExpiry: Job? = null
     internal class InitialGeometry internal constructor(
@@ -797,6 +833,7 @@ class EditorViewModel : ViewModel() {
         refreshBrushes()
         edits.restore(note.entries, note.manifest.nextId)
         openEditsRevision = edits.revision
+        openingPreviewRevision = note.immutableRevisionId.takeUnless { note.recovered }
         lastRevision = edits.revision
         mutableWorkspace.value = mutableWorkspace.value.copy(current = note.manifest.info, working = false, error = null, recovered = note.recovered)
         lastStamp = if (note.recovered) null else SaveStamp(note.manifest.info.id, edits.revision, mutableUi.value.color, mutableUi.value.size, note.manifest.info.paper)
@@ -1073,6 +1110,34 @@ class EditorViewModel : ViewModel() {
         val after = before.copy(previewWidthDp = widthDp, previewHandlePosition = position)
         if (after != before) updateLibrary(after)
     }
+    internal suspend fun previewStarIndex(noteId: String): List<PreviewStarMark>? {
+        val revision = openingPreviewRevision ?: return null
+        if (mutableWorkspace.value.current?.id != noteId || mutableWorkspace.value.recovered) return null
+        val key = noteId to revision
+        previewStarIndexMemory?.takeIf { it.first == key }?.let { return it.second }
+        return previewStarIndexMutex.withLock {
+            previewStarIndexMemory?.takeIf { it.first == key }?.let { return@withLock it.second }
+            val disk = previewStarIndexDisk ?: return@withLock null
+            try {
+                val cached = disk.read(noteId, revision)
+                if (cached != null) {
+                    previewStarIndexMemory = key to cached
+                    return@withLock cached
+                }
+                val scanned = withContext(Dispatchers.IO) {
+                    repository?.loadPreviewStarIndex(noteId, revision)
+                }?.second ?: return@withLock null
+                disk.write(noteId, revision, scanned)
+                previewStarIndexMemory = key to scanned
+                scanned
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+    internal fun previewStarLoadedIds(): Set<Long> = hydrated.toSet()
     internal fun strokeCache(mode: StrokeCacheMode) {
         updateLibrary(mutableLibrary.value.value.copy(strokeCache = mode))
         onCanvasChange?.invoke()

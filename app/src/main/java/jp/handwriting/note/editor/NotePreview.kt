@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -53,7 +54,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlin.math.ceil
 
 internal class PreviewDocument(val bottom: Float, val rows: List<StarPreviewRows.Row>,
-    val render: suspend (RectF) -> Bitmap)
+    val starsLoading: Boolean = false, val render: suspend (RectF) -> Bitmap)
 
 @Composable
 internal fun NotePreview(model: EditorViewModel, modifier: Modifier = Modifier, onRight: Boolean = false,
@@ -62,25 +63,44 @@ internal fun NotePreview(model: EditorViewModel, modifier: Modifier = Modifier, 
     val workspace by model.workspace.collectAsStateWithLifecycle()
     val visibleRegion by model.visibleRegion.collectAsStateWithLifecycle()
     val note = workspace.current ?: return
-    var document by remember(note.id) { mutableStateOf<PreviewDocument?>(null) }
-    val starCache = remember(note.id) { mutableMapOf<String, StrokeIndex.Bounds?>() }
-    LaunchedEffect(note.id, note.paper, renderContent) {
+    val openingRevision = model.openingPreviewRevision
+    var document by remember(note.id, openingRevision) { mutableStateOf<PreviewDocument?>(null) }
+    var cachedStars by remember(note.id, openingRevision) { mutableStateOf<List<PreviewStarMark>>(emptyList()) }
+    var starIndexLoading by remember(note.id, openingRevision) { mutableStateOf(false) }
+    LaunchedEffect(note.id, openingRevision, renderContent) {
+        if (!renderContent) {
+            cachedStars = emptyList()
+            starIndexLoading = false
+        } else {
+            starIndexLoading = true
+            try { cachedStars = model.previewStarIndex(note.id).orEmpty() }
+            finally { starIndexLoading = false }
+        }
+    }
+    LaunchedEffect(note.id, openingRevision, note.paper, renderContent) {
         if (!renderContent) return@LaunchedEffect
         // Hydration publishes frequently. Finish each snapshot instead of restarting a debounce
         // (and the first preview) until the entire note has arrived.
         // Finishing a viewport read alone does not change the preview document.
-        val changes = snapshotFlow { ui.contentRevision to ui.busy }
-            .filter { !it.second }.map { it.first }.distinctUntilChanged().conflate()
+        val changes = snapshotFlow { Triple(ui.contentRevision to ui.busy, cachedStars, starIndexLoading) }
+            .filter { !it.first.second }.map { Triple(it.first.first, it.second, it.third) }
+            .distinctUntilChanged().conflate()
+        val starCache = mutableMapOf<String, StrokeIndex.Bounds?>()
+        var raster: Pair<Long, suspend (RectF) -> Bitmap>? = null
         changes.collect {
             val entries = model.edits.snapshot()
             val strokes = entries.map { it.value }
-            val bottom = maxOf(1000f, model.contentBottom + 24f)
+            val bottom = maxOf(Viewport.WIDTH, model.contentBottom + 24f)
+            val revision = model.edits.revision
+            val render = raster?.takeIf { it.first == revision }?.second ?: model.previewRasterSnapshot().also {
+                raster = revision to it
+            }
+            val loadedIds = model.previewStarLoadedIds()
+            val indexedStars = it.second.associateBy { mark -> mark.storageId }
             fun snapshot(): PreviewDocument {
-                val stars = strokes.mapNotNull { starCache[it.storageId] }
-                val starIds = strokes.filter { starCache[it.storageId] != null }.mapTo(mutableSetOf()) { it.storageId }
-                return PreviewDocument(bottom, StarPreviewRows.group(stars)) { bounds ->
-                    NoteExport.preview(strokes, note.paper, bounds, enlargedStrokes = starIds)
-                }
+                val stars = indexedStars.values.filter { mark -> mark.id !in loadedIds }.map { mark -> mark.bounds } +
+                    strokes.mapNotNull { stroke -> indexedStars[stroke.storageId]?.bounds ?: starCache[stroke.storageId] }
+                return PreviewDocument(bottom, StarPreviewRows.group(stars), it.third, render)
             }
             // Ink is usable before recognition and before the unread regions finish loading.
             document = snapshot()
@@ -90,7 +110,7 @@ internal fun NotePreview(model: EditorViewModel, modifier: Modifier = Modifier, 
                 entries.forEach { entry ->
                     currentCoroutineContext().ensureActive()
                     val stroke = entry.value
-                    if (!starCache.containsKey(stroke.storageId)) {
+                    if (stroke.storageId !in indexedStars && !starCache.containsKey(stroke.storageId)) {
                         val ink = stroke.inkOrNull
                         val bounds = stroke.bounds
                         starCache[stroke.storageId] = if (ink != null && bounds != null &&
@@ -108,7 +128,6 @@ internal fun NotePreview(model: EditorViewModel, modifier: Modifier = Modifier, 
         Box(modifier) {
             NotePreview(document, visibleRegion, ui.busy || workspace.working, Modifier.fillMaxSize(), onRight, renderContent,
                 onMove = model::moveViewportFromPreview, onMoveEnd = model::viewportChanged)
-            if (renderContent && ui.partialContent) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
         }
     }
 }
@@ -162,7 +181,7 @@ private fun PreviewStarButton(checked: Boolean, onClick: () -> Unit, modifier: M
 @Composable
 private fun StarRowsPreview(document: PreviewDocument?, visibleRegion: StrokeIndex.Bounds,
     busy: Boolean, state: LazyListState, modifier: Modifier, onMove: (Float, Float) -> Unit, onMoveEnd: () -> Unit) {
-    if (document == null) {
+    if (document == null || (document.rows.isEmpty() && document.starsLoading)) {
         Box(modifier, contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(24.dp)) }
     } else if (document.rows.isEmpty()) {
         Box(modifier.padding(12.dp), contentAlignment = Alignment.Center) {
@@ -215,6 +234,21 @@ private fun WholeNotePreview(document: PreviewDocument?, visibleRegion: StrokeIn
         }
         LazyColumn(Modifier.fillMaxSize().semantics { contentDescription = AppMessages.text(R.string.note_preview) }
             .pointerInput(scale) {
+                detectTapGestures(onDoubleTap = { position ->
+                    if (currentBusy || scale <= 0f) return@detectTapGestures
+                    val band = state.layoutInfo.visibleItemsInfo.firstOrNull {
+                        position.y >= it.offset && position.y < it.offset + it.size
+                    } ?: return@detectTapGestures
+                    val targetX = position.x / scale
+                    val targetY = band.index * Viewport.WIDTH + (position.y - band.offset) / scale
+                    val width = currentRegion.right - currentRegion.left
+                    val height = currentRegion.bottom - currentRegion.top
+                    currentMove((targetX - width / 2f).coerceAtLeast(0f),
+                        (targetY - height / 2f).coerceAtLeast(0f))
+                    currentMoveEnd()
+                })
+            }
+            .pointerInput(scale) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     val scroll = state.firstVisibleItemIndex * Viewport.WIDTH * scale + state.firstVisibleItemScrollOffset
@@ -263,13 +297,13 @@ private fun PreviewBand(document: PreviewDocument, top: Float, bottom: Float, vi
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     var failed by remember { mutableStateOf(false) }
     var retry by remember { mutableIntStateOf(0) }
-    val currentDocument by rememberUpdatedState(document)
+    val render by rememberUpdatedState(document.render)
     LaunchedEffect(top, bottom, retry) {
-        snapshotFlow { currentDocument }.conflate().collect { snapshot ->
+        snapshotFlow { render }.conflate().collect { drawBand ->
             failed = false
             try {
                 bitmap = withContext(Dispatchers.Default) {
-                    snapshot.render(RectF(0f, top, Viewport.WIDTH, bottom))
+                    drawBand(RectF(0f, top, Viewport.WIDTH, bottom))
                 }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { failed = true }

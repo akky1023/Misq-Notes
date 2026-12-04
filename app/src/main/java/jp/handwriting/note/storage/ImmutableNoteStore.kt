@@ -18,7 +18,8 @@ internal class ImmutableNoteStore(
     constructor(directory: File, fetch: ((String) -> InputStream)? = null) : this(directory, fetch, ::syncNoteDirectory)
 
     data class Body(val objectId: String, val size: Int, val hash: String)
-    data class VerifiedStroke(val ref: StrokeRef, val bytes: ByteArray, val bodyHash: String)
+    data class VerifiedStroke(val ref: StrokeRef, val bytes: ByteArray, val bodyHash: String,
+        val placement: StrokePlacement)
     data class Row(val ref: StrokeRef, val entity: String, val placement: StrokePlacement,
         val body: Body, val heads: List<String>, val order: Long)
     data class Tombstone(val id: Long, val entity: String, val heads: List<String>, val order: Long)
@@ -376,13 +377,25 @@ internal class ImmutableNoteStore(
             .flatMap { page -> rows(page).asSequence().map { it.ref } }.iterator()
     }, root.nextId)
     fun visible(root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit = {}, onePage: Boolean = false): List<Pair<StrokeRef, ByteArray>> =
-        readVisible(root, top, bottom, loaded, checkpoint, onePage) { ref, bytes, _ -> ref to bytes }
+        readVisible(root, top, bottom, loaded, checkpoint, onePage) { row, bytes -> row.ref to bytes }
 
     fun verifiedVisible(root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit, onePage: Boolean = false): List<VerifiedStroke> =
-        readVisible(root, top, bottom, loaded, checkpoint, onePage, ::VerifiedStroke)
+        readVisible(root, top, bottom, loaded, checkpoint, onePage) { row, bytes ->
+            VerifiedStroke(row.ref, bytes, row.body.hash, row.placement)
+        }
 
     fun planVisible(root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit): VisibleRead =
         VisibleRead(selectVisibleRows(root, top, bottom, loaded, checkpoint, onePage = false), checkpoint)
+
+    fun planAll(root: Root, checkpoint: () -> Unit): VisibleRead {
+        if (root.deleted) return VisibleRead(emptyList(), checkpoint)
+        val all = root.pages.asSequence().flatMap { page ->
+            checkpoint()
+            rows(page).asSequence()
+        }
+            .sortedBy { it.ref.id }.toList()
+        return VisibleRead(all, checkpoint)
+    }
 
     inner class VisibleRead internal constructor(selected: List<Row>, checkpoint: () -> Unit) {
         /** Selected metadata in stroke-ID order. The bodies still need to be read and verified. */
@@ -404,7 +417,7 @@ internal class ImmutableNoteStore(
             for ((objectId, members) in packs) {
                 readOnePack(objectId, requestedBodies(members), bytes, checkpoint)
             }
-            return rows.map { row -> VerifiedStroke(row.ref, bytes.getValue(row.ref.storageId), row.body.hash) }
+            return rows.map { row -> VerifiedStroke(row.ref, bytes.getValue(row.ref.storageId), row.body.hash, row.placement) }
         }
 
         suspend fun forEachVerifiedPack(
@@ -416,7 +429,7 @@ internal class ImmutableNoteStore(
                 readOnePack(objectId, requestedBodies(members), bytes, checkpoint)
                 checkpoint()
                 consume(members.map { (index, row) ->
-                    IndexedValue(index, VerifiedStroke(row.ref, bytes.getValue(row.ref.storageId), row.body.hash))
+                    IndexedValue(index, VerifiedStroke(row.ref, bytes.getValue(row.ref.storageId), row.body.hash, row.placement))
                 })
             }
         }
@@ -427,7 +440,7 @@ internal class ImmutableNoteStore(
 
     private fun <T> readVisible(
         root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit, onePage: Boolean,
-        result: (StrokeRef, ByteArray, String) -> T,
+        result: (Row, ByteArray) -> T,
     ): List<T> = readVisibleRows(selectVisibleRows(root, top, bottom, loaded, checkpoint, onePage), checkpoint, result)
 
     private fun selectVisibleRows(
@@ -446,23 +459,25 @@ internal class ImmutableNoteStore(
         require((1 until selected.size).none { selected[it - 1].ref.id == selected[it].ref.id }) { "Duplicate visible stroke ID" }
         return selected
     }
-    private fun <T> readVisibleRows(selected: List<Row>, checkpoint: () -> Unit, result: (StrokeRef, ByteArray, String) -> T): List<T> {
+    private fun <T> readVisibleRows(selected: List<Row>, checkpoint: () -> Unit, result: (Row, ByteArray) -> T): List<T> {
         val wanted = uniqueBodies(selected)
         val bodies = readBodies(wanted, checkpoint)
-        return selected.map { result(it.ref, bodies.getValue(it.ref.storageId), it.body.hash) }
+        return selected.map { result(it, bodies.getValue(it.ref.storageId)) }
     }
     fun pending(root: Root, top: Float, bottom: Float, loaded: Set<Long>) = !root.deleted && root.pages.any { page ->
         page.bottom >= top && page.top <= bottom && rows(page).any { it.ref.id !in loaded && it.placement.bottom >= top && it.placement.top <= bottom }
     }
     fun read(root: Root, refs: List<StrokeRef>): List<Pair<StrokeRef, ByteArray>> = read(root, refs) {}
     fun read(root: Root, refs: List<StrokeRef>, checkpoint: () -> Unit): List<Pair<StrokeRef, ByteArray>> =
-        readSelected(root, refs, checkpoint) { ref, bytes, _ -> ref to bytes }
+        readSelected(root, refs, checkpoint) { row, bytes -> row.ref to bytes }
 
     fun verifiedRead(root: Root, refs: List<StrokeRef>, checkpoint: () -> Unit): List<VerifiedStroke> =
-        readSelected(root, refs, checkpoint, ::VerifiedStroke)
+        readSelected(root, refs, checkpoint) { row, bytes ->
+            VerifiedStroke(row.ref, bytes, row.body.hash, row.placement)
+        }
 
     private fun <T> readSelected(root: Root, refs: List<StrokeRef>, checkpoint: () -> Unit,
-        result: (StrokeRef, ByteArray, String) -> T): List<T> {
+        result: (Row, ByteArray) -> T): List<T> {
         val wanted = refs.associateBy { it.id }; val buckets = wanted.keys.map { it / 256 }.toSet()
         require(wanted.size == refs.size) { "Duplicate requested stroke ID" }
         val rows = root.pages.filter { it.key.substringAfter(':').toLong() in buckets }.flatMap { page ->
@@ -473,7 +488,8 @@ internal class ImmutableNoteStore(
         require(rows.size == refs.size) { "Missing referenced stroke" }
         val bodies = uniqueBodies(rows)
         val bytes = readBodies(bodies, checkpoint)
-        return refs.map { result(it, bytes.getValue(it.storageId), bodies.getValue(it.storageId).hash) }
+        val rowsById = rows.associateBy { it.ref.id }
+        return refs.map { ref -> result(rowsById.getValue(ref.id), bytes.getValue(ref.storageId)) }
     }
     private fun uniqueBodies(rows: List<Row>): Map<String, Body> = rows.associate { it.ref.storageId to it.body }.also {
         require(it.size == rows.size) { "Duplicate stroke storage ID" }

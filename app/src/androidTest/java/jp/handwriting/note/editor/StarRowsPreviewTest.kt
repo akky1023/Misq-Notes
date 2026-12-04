@@ -36,6 +36,44 @@ class StarRowsPreviewTest {
         return EditorStroke(Stroke(Brush.createWithColorIntArgb(StockBrushes.marker(), 0xFF202B33.toInt(), 3f, 0.1f), inputs))
     }
 
+    @Test fun starIndexFindsMarksWithoutHydratingTheEditor() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(context.cacheDir, "unloaded-star-rows-${UUID.randomUUID()}")
+        val store = ViewModelStore()
+        val model = withContext(Dispatchers.Main) {
+            ViewModelProvider(store, ViewModelProvider.NewInstanceFactory())[EditorViewModel::class.java].also {
+                it.configureStorage(context, root, File(root, "ui-cache"))
+                it.start(root)
+            }
+        }
+        try {
+            withTimeout(15_000) { model.workspace.first { !it.working } }
+            withContext(Dispatchers.Main) { model.createNote("Unloaded star") }
+            val note = withTimeout(15_000) { model.workspace.first { !it.working && it.current != null } }.current!!
+            val distantStar = star(100f, 20_500f)
+            withContext(Dispatchers.Main) {
+                model.edits.addAll(listOf(distantStar))
+                model.closeNote()
+            }
+            withTimeout(15_000) { model.workspace.first { !it.working && it.current == null } }
+            withContext(Dispatchers.Main) {
+                model.prefetchIdle.contact(true)
+                model.openNote(note.id)
+            }
+            withTimeout(15_000) { model.workspace.first { !it.working && it.current?.id == note.id } }
+            withContext(Dispatchers.Main) {
+                assertTrue(model.ui.value.partialContent)
+                val mark = checkNotNull(model.previewStarIndex(note.id)).single()
+                assertEquals(distantStar.storageId, mark.storageId)
+                assertTrue(mark.bounds.top < 20_500f && mark.bounds.bottom > 20_500f)
+                assertTrue(model.edits.entries.isEmpty())
+            }
+        } finally {
+            withContext(Dispatchers.Main) { store.clear() }
+            root.deleteRecursively()
+        }
+    }
+
     @Test fun floatingButtonGroupsStarsJumpsToOriginalRowAndUpdatesAfterDeletion(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val root = File(instrumentation.targetContext.cacheDir, "star-rows-${UUID.randomUUID()}")

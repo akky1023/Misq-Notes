@@ -12,6 +12,7 @@ internal class SpatialNoteSource(private val store: ImmutableNoteStore, private 
     fun plan(top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit): ImmutableNoteStore.VisibleRead =
         store.planVisible(root, top, bottom, loaded, checkpoint)
     fun allRecords(checkpoint: () -> Unit) = store.verifiedRead(root, manifest.strokes.sortedBy { it.id }, checkpoint)
+    fun planAll(checkpoint: () -> Unit) = store.planAll(root, checkpoint)
     fun <T> load(top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit = {}, decode: (StrokeRef, ByteArray) -> T): List<T> =
         records(top, bottom, loaded, checkpoint).map { decode(it.ref, it.bytes) }
     fun nextRecords(top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit = {}) =
