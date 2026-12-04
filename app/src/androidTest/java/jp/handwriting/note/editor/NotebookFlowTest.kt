@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import net.neomenia.misqnotes.drawing.WorldPoint
 import java.io.File
 import java.util.UUID
 import org.junit.Assert.*
@@ -23,6 +24,67 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class NotebookFlowTest {
+    @Test fun cutSurvivesRecreatingEditorAndPastesEditableInkIntoAnotherNote() = runBlocking {
+        val cache = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir
+        val root = File(cache, "clipboard-${UUID.randomUUID()}")
+        val sourceStore = ViewModelStore()
+        val destinationStore = ViewModelStore()
+        suspend fun start(store: ViewModelStore) = withContext(Dispatchers.Main) {
+            ViewModelProvider(store, ViewModelProvider.NewInstanceFactory())[EditorViewModel::class.java].also { it.start(root) }
+        }
+        suspend fun EditorViewModel.ready(predicate: (WorkspaceUi) -> Boolean) = withTimeout(15000) {
+            workspace.first { !it.working && !it.saving && predicate(it) }
+        }
+        try {
+            val source = start(sourceStore)
+            source.ready { it.current == null }
+            withContext(Dispatchers.Main) { source.createNote("Source") }
+            val sourceId = source.ready { it.current != null }.current!!.id
+            val inkColor = 0xFF205EB8.toInt()
+            val original = withContext(Dispatchers.Main) {
+                source.viewport.size(1000f, 1000f)
+                val inputs = MutableStrokeInputBatch().add(InputToolType.STYLUS, 100f, 200f, 0, pressure = 0.5f)
+                    .add(InputToolType.STYLUS, 200f, 250f, 20, pressure = 0.7f)
+                val stroke = EditorStroke(Stroke(Brush.createWithColorIntArgb(StockBrushes.pressurePen(), inkColor, 3f, 0.1f), inputs))
+                source.edits.resolveStroke(source.edits.reserveStroke(), stroke)
+                source.selectLasso(listOf(WorldPoint(60f, 160f), WorldPoint(240f, 160f),
+                    WorldPoint(240f, 290f), WorldPoint(60f, 290f)))
+                stroke
+            }
+            withTimeout(15000) { source.ui.first { !it.busy && it.selectionCount == 1 } }
+            withContext(Dispatchers.Main) { source.cutSelection() }
+            withTimeout(15000) { source.ui.first { !it.busy && it.strokes == 0 } }
+            assertTrue(source.clipboardAvailable.value)
+            withContext(Dispatchers.Main) { source.closeNote() }
+            val closed = source.ready { it.current == null }
+            assertEquals(0, closed.notes.single { it.id == sourceId }.strokes)
+            withContext(Dispatchers.Main) { sourceStore.clear() }
+
+            val destination = start(destinationStore)
+            destination.ready { it.current == null }
+            assertTrue(destination.clipboardAvailable.value)
+            withContext(Dispatchers.Main) { destination.createNote("Destination") }
+            destination.ready { it.current != null }
+            withContext(Dispatchers.Main) {
+                destination.viewport.size(1000f, 1000f)
+                destination.pasteAtViewportCenter()
+            }
+            withTimeout(15000) { destination.ui.first { !it.busy && it.selectionCount == 1 } }
+            withContext(Dispatchers.Main) {
+                val pasted = destination.selectedStrokes().single()
+                assertNotEquals(original.storageId, pasted.storageId)
+                assertEquals(inkColor, pasted.ink.brush.colorIntArgb)
+                assertEquals(original.ink.inputs[1].pressure, pasted.ink.inputs[1].pressure, 0.01f)
+                assertEquals(100f, pasted.ink.inputs[1].x - pasted.ink.inputs[0].x, 0.1f)
+                destination.edits.undo()
+                assertTrue(destination.edits.entries.isEmpty())
+            }
+        } finally {
+            withContext(Dispatchers.Main) { sourceStore.clear(); destinationStore.clear() }
+            root.deleteRecursively()
+        }
+    }
+
     @Test fun navigationDoesNotSaveButNextEditRecordsViewport() = runBlocking {
         val root = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "navigation-${UUID.randomUUID()}")
         val store = ViewModelStore()

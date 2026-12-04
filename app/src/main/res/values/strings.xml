@@ -111,6 +111,10 @@
     <string name="width_slot">"太さの保存枠%1$s：%2$s"</string>
     <string name="edit_width_preset" formatted="false">"太さのテンプレートを編集"</string>
     <string name="duplicate_selection" formatted="false">"選択した要素を複製"</string>
+    <string name="cut_selection" formatted="false">"選択した要素を切り取る"</string>
+    <string name="paste_selection" formatted="false">"筆跡を貼り付ける"</string>
+    <string name="stroke_clipboard_too_large" formatted="false">"選択した筆跡が大きすぎて切り取れません"</string>
+    <string name="stroke_clipboard_invalid" formatted="false">"クリップボードの筆跡を読み込めません"</string>
     <string name="capture_selection" formatted="false">"選択範囲をキャプチャー"</string>
     <string name="delete_selection" formatted="false">"選択した要素を削除"</string>
     <string name="clear_selection" formatted="false">"選択を解除"</string>

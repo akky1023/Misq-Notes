@@ -20,7 +20,7 @@ import kotlin.math.roundToInt
 
 @Composable
 internal fun SelectionActionsOverlay(selection: SelectionOverlay?, onDelete: () -> Unit, onClear: () -> Unit,
-    onCopy: () -> Unit = {}, onCapture: () -> Unit = {}) {
+    onCopy: () -> Unit = {}, onCut: () -> Unit = {}, onCapture: () -> Unit = {}) {
     if (selection == null) return
     var area by remember { mutableStateOf(IntSize.Zero) }
     var panel by remember { mutableStateOf(IntSize.Zero) }
@@ -41,6 +41,7 @@ internal fun SelectionActionsOverlay(selection: SelectionOverlay?, onDelete: () 
             CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 36.dp) {
                 Row(Modifier.padding(4.dp)) {
                     ToolAction(AppMessages.text(R.string.duplicate_selection), ToolbarIcons.Copy, selection.enabled, onClick = onCopy)
+                    ToolAction(AppMessages.text(R.string.cut_selection), ToolbarIcons.Cut, selection.enabled, onClick = onCut)
                     if (selection.canCapture) ToolAction(AppMessages.text(R.string.capture_selection), ToolbarIcons.Capture, selection.enabled, onClick = onCapture)
                     ToolAction(AppMessages.text(R.string.delete_selection), ToolbarIcons.Delete, selection.enabled, onClick = onDelete)
                     ToolAction(AppMessages.text(R.string.clear_selection), ToolbarIcons.Close, selection.enabled, onClick = onClear)

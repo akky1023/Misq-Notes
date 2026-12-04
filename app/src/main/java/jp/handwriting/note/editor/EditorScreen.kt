@@ -43,6 +43,7 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
     val palette by model.palette.collectAsStateWithLifecycle()
     val preferences by model.preferences.collectAsStateWithLifecycle()
     val selection by model.selectionOverlay.collectAsStateWithLifecycle()
+    val clipboardAvailable by model.clipboardAvailable.collectAsStateWithLifecycle()
     val zoomPercent by model.zoomPercent.collectAsStateWithLifecycle()
     val zoomInteraction by model.zoomInteraction.collectAsStateWithLifecycle()
     val penNavigationActive by model.penNavigationActive.collectAsStateWithLifecycle()
@@ -175,6 +176,13 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = onNotes, modifier = Modifier.semantics { contentDescription = AppMessages.text(R.string.back_to_notes) }) {
                             Icon(ToolbarIcons.Back, null)
+                        }
+                        if (clipboardAvailable) IconButton(
+                            onClick = model::pasteAtViewportCenter,
+                            enabled = !ui.busy && !workspace.working,
+                            modifier = Modifier.semantics { contentDescription = AppMessages.text(R.string.paste_selection) },
+                        ) {
+                            Icon(ToolbarIcons.Paste, null)
                         }
                         IconButton(onClick = { optionsDialog = true }, modifier = Modifier.editorPopoverAnchor { optionsAnchor = it }.semantics { contentDescription = AppMessages.text(R.string.note_settings) }) {
                             Icon(ToolbarIcons.Settings, null)

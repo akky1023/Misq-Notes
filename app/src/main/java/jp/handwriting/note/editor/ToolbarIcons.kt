@@ -101,6 +101,12 @@ internal object ToolbarIcons {
     }
     val More by icon("More") { for (y in listOf(5f, 12f, 19f)) { moveTo(12f, y); lineTo(12.1f, y) } }
     val Copy by icon("Copy") { moveTo(8f, 8f); lineTo(21f, 8f); lineTo(21f, 21f); lineTo(8f, 21f); close(); moveTo(16f, 4f); lineTo(4f, 4f); lineTo(4f, 16f) }
+    val Cut by icon("Cut") {
+        moveTo(6f, 6f); lineTo(18f, 18f)
+        moveTo(18f, 6f); lineTo(6f, 18f)
+        moveTo(4f, 4f); curveTo(5.65685f, 4f, 7f, 5.34315f, 7f, 7f); curveTo(7f, 8.65685f, 5.65685f, 10f, 4f, 10f); curveTo(2.34315f, 10f, 1f, 8.65685f, 1f, 7f); curveTo(1f, 5.34315f, 2.34315f, 4f, 4f, 4f); close()
+        moveTo(20f, 14f); curveTo(21.65685f, 14f, 23f, 15.34315f, 23f, 17f); curveTo(23f, 18.65685f, 21.65685f, 20f, 20f, 20f); curveTo(18.34315f, 20f, 17f, 18.65685f, 17f, 17f); curveTo(17f, 15.34315f, 18.34315f, 14f, 20f, 14f); close()
+    }
     val OpenSeparate by icon("OpenSeparate") {
         moveTo(13f, 4f); lineTo(21f, 4f); lineTo(21f, 12f)
         moveTo(21f, 4f); lineTo(10f, 15f)

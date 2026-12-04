@@ -116,6 +116,9 @@ class EditorViewModel : ViewModel() {
     internal val preferences = mutablePreferences.asStateFlow()
     private val mutableSelectionOverlay = MutableStateFlow<SelectionOverlay?>(null)
     internal val selectionOverlay = mutableSelectionOverlay.asStateFlow()
+    private val mutableClipboardAvailable = MutableStateFlow(false)
+    internal val clipboardAvailable = mutableClipboardAvailable.asStateFlow()
+    private var strokeClipboard: StrokeClipboard? = null
     private val mutableZoomPercent = MutableStateFlow(100)
     internal val zoomPercent = mutableZoomPercent.asStateFlow()
     private val mutableZoomInteraction = MutableStateFlow(0L)
@@ -331,11 +334,14 @@ class EditorViewModel : ViewModel() {
     fun start(directory: File) {
         if (repository != null || starting) return
         storageDirectory = directory
+        val clipboard = StrokeClipboard(directory)
+        strokeClipboard = clipboard
         if (mergeCache == null) mergeCache = File(directory, "merge-reviews")
         starting = true
         beginWork(R.string.operation_loading_library, initializing = true)
         viewModelScope.launch {
             try {
+                mutableClipboardAvailable.value = withContext(Dispatchers.IO) { clipboard.exists() }
                 withContext(Dispatchers.IO) { notebookStorage?.initialize() }
                 refreshStorageLocation()
                 workMessage(R.string.operation_loading_settings)
@@ -1335,6 +1341,66 @@ class EditorViewModel : ViewModel() {
         check(!mutableUi.value.busy) { AppMessages.text(R.string.wait_stroke_action) }
         return selection.toSortedMap().values.toList()
     }
+    internal fun cutSelection() {
+        val clipboard = strokeClipboard ?: return
+        val noteId = mutableWorkspace.value.current?.id ?: return
+        if (mutableWorkspace.value.working || mutableUi.value.busy || selection.isEmpty()) return
+        val ids = selection.keys.toSet()
+        val strokes = selectedStrokes()
+        selectionWorking = true
+        publish()
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { clipboard.write(strokes) }
+                mutableClipboardAvailable.value = true
+                if (mutableWorkspace.value.current?.id != noteId) return@launch
+                edits.delete(ids)
+                clearSelection()
+                enqueueSave(force = true)?.let { generation ->
+                    // A failed save remains queued for the existing retry action.
+                    if (saves?.flush(generation) == false) return@launch
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { fail(e) }
+            finally {
+                selectionWorking = false
+                publish()
+            }
+        }
+    }
+    internal fun pasteAtViewportCenter() {
+        val clipboard = strokeClipboard ?: return
+        val noteId = mutableWorkspace.value.current?.id ?: return
+        if (!clipboardAvailable.value || mutableWorkspace.value.working || mutableUi.value.busy) return
+        selectionWorking = true
+        publish()
+        viewModelScope.launch {
+            try {
+                val strokes = withContext(Dispatchers.IO) {
+                    try {
+                        clipboard.read()
+                    } catch (e: Exception) {
+                        throw IllegalStateException(AppMessages.text(R.string.stroke_clipboard_invalid), e)
+                    }
+                }
+                if (mutableWorkspace.value.current?.id != noteId) return@launch
+                val centerX = (viewport.position.left + viewport.right) / 2f
+                val centerY = (viewport.position.top + viewport.bottom) / 2f
+                val pasted = withContext(Dispatchers.Default) {
+                    val bounds = NoteExport.selectionBounds(strokes)
+                    val left = (centerX - bounds.width() / 2f).coerceIn(0f, maxOf(0f, Viewport.WIDTH - bounds.width()))
+                    val top = (centerY - bounds.height() / 2f).coerceAtLeast(0f)
+                    strokes.map { it.translated(left - bounds.left, top - bounds.top) }
+                }
+                if (mutableWorkspace.value.current?.id == noteId) selectAddedStrokes(pasted)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { fail(e) }
+            finally {
+                selectionWorking = false
+                publish()
+            }
+        }
+    }
     internal suspend fun exportNotebookFile(id: String, target: File) {
         if (mutableWorkspace.value.current?.id == id) {
             check(!mutableUi.value.busy && !closing) { AppMessages.text(R.string.wait_stroke_export) }
@@ -1364,8 +1430,11 @@ class EditorViewModel : ViewModel() {
         val left = (bounds.left + shift).coerceIn(0f, maxOf(0f, Viewport.WIDTH - bounds.width()))
         val top = (bounds.top + shift).coerceAtLeast(0f)
         val pasted = strokes.map { it.translated(left - bounds.left, top - bounds.top) }
-        val ids = edits.addAll(pasted)
-        selection.clear(); ids.zip(pasted).forEach { (id, stroke) -> selection[id] = stroke }
+        selectAddedStrokes(pasted)
+    }
+    private fun selectAddedStrokes(strokes: List<EditorStroke>) {
+        val ids = edits.addAll(strokes)
+        selection.clear(); ids.zip(strokes).forEach { (id, stroke) -> selection[id] = stroke }
         refreshSelection(); publish()
     }
     internal fun updateSelectionOverlay() {
