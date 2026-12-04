@@ -23,6 +23,7 @@ import jp.handwriting.note.editor.ViewPosition
 import jp.handwriting.note.editor.Viewport
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.*
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +44,7 @@ data class LoadedNote(val manifest: NoteManifest, val entries: List<OrderedEdits
     val partial: Boolean = false, val contentBottom: Float = 0f, val immutableRevisionId: String? = null)
 
 class NoteRepository internal constructor(private val files: NoteFiles,
+    private val persistDraft: ((String, () -> Unit) -> Unit)? = null,
     private val persist: (() -> Unit) -> Unit = { it() }) {
     internal val usesImmutable get() = true
     @Synchronized internal fun prepareMergePrimary(id: String) {
@@ -67,10 +69,14 @@ class NoteRepository internal constructor(private val files: NoteFiles,
     private val decodedViewports = LinkedHashMap<String, DecodedViewport>()
     fun list(): List<NoteSummary> = listWithDeleted().notes
     @Synchronized internal fun listWithDeleted() = files.format3.listing()
+    private fun writeDraft(id: String, block: () -> Unit) {
+        persistDraft?.invoke(id, block) ?: persist(block)
+    }
     fun create(title: String, paper: NotePaper = NotePaper()): NoteManifest {
+        val id = UUID.randomUUID().toString()
         lateinit var created: NoteManifest
         synchronized(this) {
-            persist { created = files.create(title, paper = paper) }
+            writeDraft(id) { created = files.create(title, paper = paper, id = id) }
         }
         immutablePreview(created.info.id)
         return created
@@ -125,12 +131,23 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         if (recent?.manifest?.info?.id == id) recent = null
     }
     fun preview(id: String): File {
+        if (persistDraft != null) {
+            if (files.localThumbnailIsCurrent(id)) return files.thumbnail(id)
+            return immutablePreview(id)
+        }
         if (files.thumbnailIsCurrent(id)) return files.storedThumbnail(id) ?: files.thumbnail(id)
         return immutablePreview(id)
     }
     internal fun previewBitmap(id: String): Bitmap? {
         val store = files.format3.store
         val root = store.current(id)?.takeUnless { it.deleted } ?: return null
+        if (persistDraft != null) synchronized(this) {
+            if (files.localThumbnailIsCurrent(id)) {
+                val cached = files.thumbnail(id)
+                BitmapFactory.decodeFile(cached.path)?.let { return it }
+                cached.delete()
+            }
+        }
         if (root.thumbnail == null || root.thumbnailKey != store.previewKey(root)) {
             return BitmapFactory.decodeFile(immutablePreview(id).path)
         }
@@ -154,11 +171,12 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         return files.thumbnail(id)
     }
     internal fun updatePreview(id: String) {
+        if (persistDraft != null && files.localThumbnailIsCurrent(id)) return
         if (!files.format3.thumbnailCurrent(id)) immutablePreview(id)
     }
     @Synchronized fun save(snapshot: NoteSnapshot) {
         val entries = snapshot.entries.associateBy { it.value.storageId }
-        persist {
+        writeDraft(snapshot.manifest.info.id) {
             files.format3.save(snapshot.manifest, snapshot.entries.associate { it.value.storageId to it.value.placement },
                 snapshot.loadedIds, snapshot.addedSince) { encodeStroke(entries.getValue(it).value) }
             files.invalidateThumbnail(snapshot.manifest.info.id)
@@ -395,14 +413,11 @@ class NoteRepository internal constructor(private val files: NoteFiles,
         synchronized(this) {
             if (files.format3.store.current(info.id)?.id != expectedRevision) return
             if (target.exists()) {
-                val current = files.thumbnailIsCurrent(info.id)
+                val current = if (persistDraft != null) files.localThumbnailIsCurrent(info.id) else files.thumbnailIsCurrent(info.id)
                 val previousKey = thumbnailKeys[info.id]
                 if (previousKey == key || (previousKey == null && current)) {
                     if (current) thumbnailKeys[info.id] = key
-                    else publishThumbnail(info.id, expectedRevision) {
-                        files.markThumbnailCurrent(info.id, expectedRevision)
-                        thumbnailKeys[info.id] = key
-                    }
+                    else runCatching { publishThumbnail(info.id, expectedRevision, key) }
                     return
                 }
             }
@@ -415,20 +430,24 @@ class NoteRepository internal constructor(private val files: NoteFiles,
             try {
                 if (entries.isEmpty()) renderThumbnail(temporary, previewPaper.color, entries)
                 else synchronized(thumbnailRenderLock) { renderThumbnail(temporary, previewPaper.color, entries) }
-                publishThumbnail(info.id, expectedRevision) {
-                    Files.move(temporary.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
-                    files.markThumbnailCurrent(info.id, expectedRevision)
-                    thumbnailKeys[info.id] = key
-                }
+                publishThumbnail(info.id, expectedRevision, key, temporary)
             } finally { temporary.delete() }
         }
     }
-    private fun publishThumbnail(id: String, expectedRevision: String, publish: () -> Unit) {
+    private fun publishThumbnail(id: String, expectedRevision: String, key: Pair<NotePaper, List<String>>, image: File? = null) {
         synchronized(this) {
             if (files.format3.store.current(id)?.id != expectedRevision) return
+            if (persistDraft != null) {
+                if (files.saveLocalThumbnail(id, expectedRevision, image)) thumbnailKeys[id] = key
+                return
+            }
             // Remote incoming revisions can change the head without taking the repository lock.
             persist {
-                if (files.format3.store.current(id)?.id == expectedRevision) publish()
+                if (files.format3.store.current(id)?.id == expectedRevision) {
+                    if (image != null) Files.move(image.toPath(), files.thumbnail(id).toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+                    files.markThumbnailCurrent(id, expectedRevision)
+                    thumbnailKeys[id] = key
+                }
             }
         }
     }

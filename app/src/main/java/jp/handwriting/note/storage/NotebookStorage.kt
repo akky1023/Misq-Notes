@@ -23,9 +23,15 @@ internal class NotebookStorage(private val context: Context, private val directo
     @Volatile var settingsVersions: List<SettingsVersion> = emptyList()
         private set
     private val pending = File(directory, ".notes-pending")
+    private val editSession = File(directory, ".note-edit-session")
+    private val editSessionBackup = File(directory, ".note-edit-session.bak")
+    private data class PreparedEdit(val base: String, val root: String)
+    private data class Draft(val note: String, val openingRoot: String?, val prepared: PreparedEdit? = null)
+    private var draft: Draft? = null
     @Volatile private var active: String? = null
     private var version = 0L
-    private var connection: Job? = null
+    @Volatile private var connection: Job? = null
+    private var remoteRefreshRequested = false
     private class DestinationSync {
         var incoming: IncomingResult? = null
     }
@@ -72,6 +78,9 @@ internal class NotebookStorage(private val context: Context, private val directo
         format3Uri = preferences.getString("format3-tree", null)?.let(Uri::parse)
         val store = storage.open()
         format3 = Format3Library(store, File(directory, "format3-working/notes").also { check(it.isDirectory || it.mkdirs()) })
+        draft = readDraft()
+        // The previous editor is gone after a process restart. Seal its last durable autosave.
+        finishEditSession(requestSync = false)
         externalMode.value = uri != null
         return uri != null
     }
@@ -95,11 +104,85 @@ internal class NotebookStorage(private val context: Context, private val directo
     }
     @Synchronized fun <T> write(block: () -> T): T {
         checkNotNull(format3) { AppMessages.text(R.string.storage_legacy_unsupported) }
-        if (uri != null && !pending.exists()) java.io.FileOutputStream(pending).use { it.write(1); it.fd.sync() }
+        if (uri != null) markPending()
         version++
         val result = block()
         if (uri != null) queue.request(Unit)
         return result
+    }
+    @Synchronized fun writeDraft(id: String, block: () -> Unit) {
+        val library = checkNotNull(format3)
+        if (draft?.prepared != null) finishEditSession()
+        check(draft == null || draft?.note == id)
+        if (draft == null) persistDraft(Draft(id, library.store.current(id)?.id))
+        block()
+    }
+
+    @Synchronized fun hasDraft(id: String): Boolean = draft?.note == id
+
+    @Synchronized fun finishEditSession() = finishEditSession(requestSync = true)
+
+    private fun finishEditSession(requestSync: Boolean) {
+        val session = draft ?: return
+        val library = checkNotNull(format3)
+        val prepared = session.prepared ?: run {
+            val current = library.store.current(session.note)
+            if (current?.id == session.openingRoot) {
+                clearDraft()
+                return
+            }
+            val base = session.openingRoot
+                ?: library.store.create(checkNotNull(current).info.let { it.copy(updatedAt = it.createdAt) }).id
+            val root = library.prepareEditSession(session.note, base)
+            PreparedEdit(base, root.id).also { persistDraft(session.copy(prepared = it)) }
+        }
+        val publish = uri != null && session.openingRoot != prepared.root
+        if (publish) markPending()
+        val root = library.store.root(prepared.root)
+        check(root.info.id == session.note)
+        library.installEditSession(root, prepared.base)
+        clearDraft()
+        if (publish) {
+            version++
+            if (requestSync) queue.request(Unit)
+        }
+    }
+
+    private fun persistDraft(session: Draft) {
+        val json = JSONObject().put("note", session.note).put("openingRoot", session.openingRoot ?: JSONObject.NULL)
+        session.prepared?.let { json.put("base", it.base).put("root", it.root) }
+        NoteFiles.atomicWrite(editSession, json.toString().toByteArray(Charsets.UTF_8))
+        syncNoteDirectory(directory)
+        draft = session
+    }
+
+    private fun readDraft(): Draft? {
+        val file = when {
+            editSession.exists() -> editSession
+            editSessionBackup.exists() -> editSessionBackup
+            else -> return null
+        }
+        val json = JSONObject(String(NoteFiles.readEnvelope(file), Charsets.UTF_8))
+        val note = json.getString("note")
+        require(java.util.UUID.fromString(note).toString() == note)
+        val openingRoot = if (json.isNull("openingRoot")) null else json.getString("openingRoot")
+        val prepared = if (json.has("root")) PreparedEdit(json.getString("base"), json.getString("root")) else null
+        return Draft(note, openingRoot, prepared)
+    }
+
+    private fun clearDraft() {
+        // Remove the fallback first so a stopped process cannot revive a completed draft.
+        check(!editSessionBackup.exists() || editSessionBackup.delete())
+        check(!editSession.exists() || editSession.delete())
+        syncNoteDirectory(directory)
+        draft = null
+    }
+
+    private fun markPending() {
+        if (!pending.exists()) {
+            java.io.FileOutputStream(pending).use { it.write(1); it.fd.sync() }
+            syncNoteDirectory(directory)
+        }
     }
     fun noteFiles(): NoteFiles {
         val library = checkNotNull(format3) { AppMessages.text(R.string.storage_legacy_unsupported) }
@@ -129,15 +212,31 @@ internal class NotebookStorage(private val context: Context, private val directo
         }
     }
     @Synchronized fun retryPending() {
-        if (uri != null && connection?.isActive != true) {
-            connectionState.value = SaveState(saving = true)
-            val generation = queue.state.value.latest
-            connection = scope.launch(Dispatchers.IO) { queue.await(generation); initializeRemote() }
+        if (uri == null) return
+        remoteRefreshRequested = true
+        if (connection != null) return
+        connection = scope.launch(Dispatchers.IO) {
+            while (true) {
+                val generation = synchronized(this@NotebookStorage) {
+                    if (!remoteRefreshRequested || uri == null) {
+                        connection = null
+                        return@launch
+                    }
+                    remoteRefreshRequested = false
+                    connectionState.value = SaveState(saving = true)
+                    val state = queue.state.value
+                    if (state.failed == state.latest && state.latest > state.saved && !state.saving) queue.retry()
+                    queue.state.value.latest
+                }
+                if (queue.await(generation)) initializeRemote()
+                else connectionState.value = SaveState()
+            }
         }
     }
     @android.annotation.SuppressLint("UseKtx")
     suspend fun change(tree: Uri?): Unit = destinationChanges.withLock {
         checkNotNull(format3) { AppMessages.text(R.string.storage_legacy_unsupported) }
+        finishEditSession()
         if (tree != null) {
             val modern = PackedDocumentFiles(context.contentResolver, tree, "misq-v3").names()
             val hasModernNotes = modern.any { it.startsWith("commit-") && !it.startsWith("commit-${Format3Library.SETTINGS_ID}-") }
@@ -236,7 +335,11 @@ internal class NotebookStorage(private val context: Context, private val directo
                 if (previous == null) store.install(base, validate = false)
                 store.install(store.saveThumbnail(base, settings), validate = false)
             }
-            roots = store.allRoots(); captured = version
+            val session = draft
+            roots = store.ids().mapNotNull { id ->
+                if (session != null && id == session.note) session.openingRoot?.let(store::root) else store.current(id)
+            }
+            captured = version
         }
         val tree = uri ?: return
         val transport = synchronized(this) {
@@ -253,6 +356,7 @@ internal class NotebookStorage(private val context: Context, private val directo
                 val noteIds = transport.noteIds()
                 val received = noteIds.associateWith(transport::heads)
                 for ((id, heads) in received) {
+                    if (hasDraft(id)) continue
                     // UI setting changes may still be waiting in their save queues.
                     if (id == Format3Library.SETTINGS_ID && localSettingsEdited) continue
                     if (heads.size == 1) {
@@ -260,7 +364,8 @@ internal class NotebookStorage(private val context: Context, private val directo
                         synchronized(this) {
                             val current = if (version == captured) store.current(id) else return@synchronized
                             if (current?.id == localHeads[id]?.id) {
-                                if (active != null || (id == Format3Library.SETTINGS_ID && localSettingsEdited)) return@synchronized
+                                if (active != null || draft?.note == id ||
+                                    (id == Format3Library.SETTINGS_ID && localSettingsEdited)) return@synchronized
                                 if (id == Format3Library.SETTINGS_ID) applyFormat3Settings(checkNotNull(store.thumbnail(next)))
                                 if (current?.id != next.id || store.recovered(id)) store.install(next, validate = false)
                             }
@@ -273,7 +378,12 @@ internal class NotebookStorage(private val context: Context, private val directo
                             heads.all { store.equivalent(base, it) }
                         }
                         if (same) {
-                            synchronized(this) { if (version == captured) write { store.install(store.resolve(base, heads.map { it.id }), validate = false) } }
+                            synchronized(this) {
+                                if (version == captured && active == null && draft?.note != id &&
+                                    (id != Format3Library.SETTINGS_ID || !localSettingsEdited)) {
+                                    write { store.install(store.resolve(base, heads.map { it.id }), validate = false) }
+                                }
+                            }
                             continue
                         }
                         // Preserve the active branch and expose the alternatives to the existing review UI.

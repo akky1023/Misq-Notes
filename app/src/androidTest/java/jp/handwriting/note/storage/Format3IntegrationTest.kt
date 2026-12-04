@@ -499,6 +499,183 @@ class Format3IntegrationTest {
             } finally { restartedScope.coroutineContext[Job]!!.cancelAndJoin() }
         }
     }
+    @Test fun externalEditDraftStaysLocalAcrossSettingsRetriesAndPublishesOneSquashedRootOnClose() = runBlocking {
+        fixture(external = true) { folder, storage, manifest, entries ->
+            assertTrue(storage.awaitSync())
+            val id = manifest.info.id
+            val files = storage.noteFiles()
+            val library = files.format3!!
+            val store = library.store
+            val opening = checkNotNull(store.current(id))
+            val observer = ImmutableNoteTransport(ImmutableNoteStore(File(folder, "remote-observer")),
+                PackedDocumentFiles(context.contentResolver, checkNotNull(storage.uri), "misq-v3"))
+            val repository = NoteRepository(files)
+            fun edit(y: Float, title: String) {
+                val changed = OrderedEdits.Entry(1L, entries[0].value.translated(0f, y))
+                val refs = manifest.strokes.map { ref -> if (ref.id == changed.id) StrokeRef(ref.id, changed.value.storageId) else ref }
+                val snapshot = NoteSnapshot(NoteManifest(manifest.info.copy(title = title), refs, manifest.nextId),
+                    listOf(changed), loadedIds = setOf(changed.id))
+                storage.writeDraft(id) { repository.save(snapshot) }
+            }
+
+            edit(100f, "first durable draft")
+            val firstDraft = checkNotNull(store.current(id))
+            assertNotEquals(opening.id, firstDraft.id)
+            assertTrue(storage.hasDraft(id))
+            assertEquals(listOf(opening.id), observer.heads(id).map { it.id })
+
+            // Publishing notebook settings must not expose the active note draft.
+            storage.write {
+                val prefs = LibraryPreferencesFile(File(folder, "library.hwp"))
+                prefs.write(prefs.read().added("draft-safe settings", null))
+            }
+            assertTrue(storage.awaitSync())
+            assertEquals(listOf(opening.id), observer.heads(id).map { it.id })
+
+            // A failed settings write and its retry still leave the active note at its opening root.
+            provider("test-fail-writes", Bundle().apply { putBoolean("fail", true) })
+            storage.write {
+                val prefs = LibraryPreferencesFile(File(folder, "library.hwp"))
+                prefs.write(prefs.read().added("retry settings", null))
+            }
+            assertFalse(storage.awaitSync())
+            assertEquals(listOf(opening.id), observer.heads(id).map { it.id })
+            provider("test-fail-writes", Bundle().apply { putBoolean("fail", false) })
+            storage.retryPending()
+            assertTrue(storage.awaitSync())
+            assertEquals(listOf(opening.id), observer.heads(id).map { it.id })
+
+            edit(250f, "final editor save")
+            val finalDraft = checkNotNull(store.current(id))
+            assertNotEquals(firstDraft.id, finalDraft.id)
+            assertEquals("final editor save", library.manifest(id).info.title)
+            assertEquals(listOf(opening.id), observer.heads(id).map { it.id })
+
+            provider("test-hold-writes", Bundle().apply { putBoolean("hold", true) })
+            storage.finishEditSession()
+            assertFalse(storage.hasDraft(id))
+            val finalRoot = checkNotNull(store.current(id))
+            assertNotEquals(finalDraft.id, finalRoot.id)
+            assertEquals(listOf(opening.id), finalRoot.parents)
+            assertFalse(store.closure(finalRoot).contains(finalDraft.id))
+            assertEquals("final editor save", NoteRepository(files).load(id).manifest.info.title)
+
+            // Reopen before the provider accepts the first close. Only its sealed root may be sent.
+            val reopened = repository.load(id)
+            assertEquals("final editor save", reopened.manifest.info.title)
+            edit(400f, "next edit")
+            val nextDraft = checkNotNull(store.current(id))
+            assertNotEquals(finalRoot.id, nextDraft.id)
+            provider("test-hold-writes", Bundle().apply { putBoolean("hold", false) })
+            assertTrue(storage.awaitSync())
+            assertEquals(listOf(finalRoot.id), observer.heads(id).map { it.id })
+            storage.finishEditSession()
+            assertTrue(storage.awaitSync())
+            val nextRoot = checkNotNull(store.current(id))
+            assertEquals(listOf(finalRoot.id), nextRoot.parents)
+            assertFalse(store.closure(nextRoot).contains(nextDraft.id))
+            assertEquals(listOf(nextRoot.id), observer.heads(id).map { it.id })
+            assertEquals("next edit", NoteRepository(files).load(id).manifest.info.title)
+        }
+    }
+
+    @Test fun externalEditorKeepsNewNoteUnadvertisedUntilClosePublishesInk() = runBlocking {
+        fixture(external = true) { folder, storage, _, _ ->
+            assertTrue(storage.awaitSync())
+            val remote = PackedDocumentFiles(context.contentResolver, checkNotNull(storage.uri), "misq-v3")
+            val observer = ImmutableNoteTransport(ImmutableNoteStore(File(folder, "remote-observer")), remote)
+            val settingsBefore = observer.heads(Format3Library.SETTINGS_ID).single().id
+            val models = ViewModelStore()
+            val model = withContext(Dispatchers.Main) {
+                ViewModelProvider(models, ViewModelProvider.NewInstanceFactory())[EditorViewModel::class.java].also {
+                    it.viewport.size(1000f, 1000f)
+                    it.configureStorage(context, folder, File(folder, "editor-cache"))
+                    it.start(folder)
+                }
+            }
+            try {
+                withTimeout(30000) { model.workspace.first { !it.working && !it.syncing } }
+                withContext(Dispatchers.Main) { model.createNote("external draft") }
+                val id = withTimeout(30000) { model.workspace.first { it.current != null && !it.working }.current!!.id }
+                withContext(Dispatchers.Main) {
+                    val strokeId = model.edits.reserveStroke()
+                    model.edits.resolveStroke(strokeId, stroke(strokeId, 180f).value)
+                }
+                withTimeout(30000) {
+                    model.workspace.first { it.current?.id == id && !it.working && !it.saving }
+                    while (Format3Storage(folder).open().current(id)?.count != 1) delay(10)
+                }
+                val preview = File(folder, "format3-working/notes/$id/thumbnail-v2.png")
+                withTimeout(30000) { while (!preview.isFile) delay(10) }
+                assertTrue("Local autosave keeps the stroke", checkNotNull(Format3Storage(folder).open().current(id)).count > 0)
+                assertTrue("Autosave prepares a local preview", preview.isFile)
+                assertTrue("The new note stays hidden remotely while editing", observer.heads(id).isEmpty())
+
+                // Force a real external publication while the editor still owns the new-note draft.
+                withContext(Dispatchers.Main) { model.createFolder("published while editing", null) }
+                withTimeout(30000) {
+                    while (observer.heads(Format3Library.SETTINGS_ID).single().id == settingsBefore) delay(20)
+                }
+                assertTrue("Settings publication does not advertise the open note", observer.heads(id).isEmpty())
+
+                withContext(Dispatchers.Main) { model.closeNote() }
+                withTimeout(30000) { model.workspace.first { it.current == null && !it.working } }
+                val published = withTimeout(30000) {
+                    while (true) {
+                        val heads = observer.heads(id)
+                        if (heads.isNotEmpty()) return@withTimeout heads
+                        delay(20)
+                    }
+                    emptyList()
+                }
+                assertEquals("Close publishes one advertised commit", 1, remote.names().count { it.startsWith("commit-$id-") })
+                assertEquals("The advertised commit contains ink", 1, published.single().count)
+            } finally {
+                val job = model.viewModelScope.coroutineContext[Job]!!
+                withContext(Dispatchers.Main) { models.clear() }
+                job.join()
+            }
+        }
+    }
+
+    @Test fun interruptedExternalEditIsSealedFromItsLastDurableAutosaveOnStartup() = runBlocking {
+        fixture(external = true) { folder, storage, manifest, entries ->
+            assertTrue(storage.awaitSync())
+            val id = manifest.info.id
+            val files = storage.noteFiles()
+            val opening = checkNotNull(files.format3!!.store.current(id))
+            val observer = ImmutableNoteTransport(ImmutableNoteStore(File(folder, "remote-observer")),
+                PackedDocumentFiles(context.contentResolver, checkNotNull(storage.uri), "misq-v3"))
+            val changed = OrderedEdits.Entry(1L, entries[0].value.translated(0f, 900f))
+            val refs = manifest.strokes.map { ref -> if (ref.id == changed.id) StrokeRef(ref.id, changed.value.storageId) else ref }
+            val repository = NoteRepository(files)
+            storage.writeDraft(id) {
+                repository.save(NoteSnapshot(NoteManifest(manifest.info.copy(title = "survived interruption"), refs, manifest.nextId),
+                    listOf(changed), loadedIds = setOf(changed.id)))
+            }
+            val durableDraft = checkNotNull(files.format3!!.store.current(id))
+            assertTrue(storage.hasDraft(id))
+            assertEquals(listOf(opening.id), observer.heads(id).map { it.id })
+
+            // A fresh storage object models process death; initialize seals without replaying edits.
+            val restartedScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val restarted = NotebookStorage(context, folder, restartedScope)
+                assertTrue(restarted.initialize())
+                assertFalse(restarted.hasDraft(id))
+                val sealed = checkNotNull(restarted.noteFiles().format3!!.store.current(id))
+                assertNotEquals(durableDraft.id, sealed.id)
+                assertEquals(listOf(opening.id), sealed.parents)
+                assertFalse(restarted.noteFiles().format3!!.store.closure(sealed).contains(durableDraft.id))
+                assertEquals("survived interruption", restarted.noteFiles().format3!!.manifest(id).info.title)
+                restarted.initializeRemote()
+                assertTrue(restarted.awaitSync())
+                assertEquals(listOf(sealed.id), observer.heads(id).map { it.id })
+            } finally {
+                restartedScope.coroutineContext[Job]!!.cancelAndJoin()
+            }
+        }
+    }
     @Test fun concurrentLibrarySettingsAreRetainedAndCanBeExplicitlyResolved() = runBlocking {
         fixture(external = true) { folder, storage, _, _ ->
             assertTrue(storage.awaitSync())

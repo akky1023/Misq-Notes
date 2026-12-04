@@ -29,8 +29,8 @@ internal class Format3Library(val store: ImmutableNoteStore, private val notes: 
         }
         return NoteListing(summaries.sortedByDescending { it.updatedAt }, deleted)
     }
-    fun create(title: String, paper: NotePaper, now: Long): NoteManifest {
-        val info = NoteInfo(UUID.randomUUID().toString(), NoteFiles.validTitle(title), now, now, paper = paper)
+    fun create(title: String, paper: NotePaper, now: Long, id: String = UUID.randomUUID().toString()): NoteManifest {
+        val info = NoteInfo(id, NoteFiles.validTitle(title), now, now, paper = paper)
         val root = store.installEdit { store.create(info) }
         return store.manifest(root)
     }
@@ -49,6 +49,13 @@ internal class Format3Library(val store: ImmutableNoteStore, private val notes: 
         }
         store.installEdit { store.edit(base, note.info, note.nextId, observed, entries, addedSince, appending) }
     }
+    fun prepareEditSession(id: String, openingRootId: String): ImmutableNoteStore.Root {
+        val base = store.root(openingRootId)
+        val draft = checkNotNull(store.current(id))
+        return store.batchObjectNames { store.squashEditSession(base, draft) }
+    }
+    fun installEditSession(root: ImmutableNoteStore.Root, openingRootId: String) = store.installEditSession(root, openingRootId)
+
     fun rename(id: String, title: String) {
         val root = checkNotNull(store.current(id))
         val info = root.info.copy(title = NoteFiles.validTitle(title), updatedAt = System.currentTimeMillis())

@@ -3,6 +3,7 @@ package jp.handwriting.note.storage
 import java.io.*
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.Collections
 import java.util.UUID
 import org.json.JSONArray
@@ -185,6 +186,23 @@ internal class ImmutableNoteStore(
         NoteFiles.atomicWrite(File(heads, uuid(root.info.id)), root.id.toByteArray(Charsets.US_ASCII))
         syncNoteDirectory(heads)
         recoveredHeads.remove(root.info.id)
+    }
+
+    /** The journal keeps the frozen result reachable until neither local head points at a draft. */
+    fun installEditSession(root: Root, openingRootId: String) {
+        require(root.id == openingRootId || root.parents == listOf(openingRootId))
+        val head = File(heads, uuid(root.info.id))
+        fun pointsAt(file: File, id: String) =
+            runCatching { String(NoteFiles.readEnvelope(file), Charsets.US_ASCII) == id }.getOrDefault(false)
+
+        if (!pointsAt(head, root.id)) install(root, validate = false)
+        val backup = File(head.path + ".bak")
+        if (!pointsAt(backup, openingRootId)) {
+            val staged = File(heads, ".${head.name}.session-backup")
+            NoteFiles.atomicWrite(staged, openingRootId.toByteArray(Charsets.US_ASCII), skipUnchanged = true)
+            Files.move(staged.toPath(), backup.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        }
+        syncNoteDirectory(heads)
     }
     private fun json(id: String, kind: String): JSONObject {
         if (!objectFile(id).exists()) openObject(id).close()
@@ -686,13 +704,105 @@ internal class ImmutableNoteStore(
         if (base.thumbnail == null || base.thumbnailKey == null || base.info.paper.color != info.paper.color) {
             return publish(updated)
         }
-        // Page identities cover both the visible rows and their immutable stroke bodies.
         val orderedPages = pages.sortedBy { it.key }
-        fun previewPages(pages: List<Page>) = pages.filter { it.bottom >= 0f && it.top <= PREVIEW_LIMIT }
         val thumbnailKey = if (previewPages(base.pages) == previewPages(orderedPages) &&
             base.thumbnailKey == previewKey(base)) previewKey(updated.copy(pages = orderedPages)) else null
         return publish(updated.copy(thumbnailKey = thumbnailKey))
     }
+    // Page identities cover both the visible rows and their immutable stroke bodies.
+    private fun previewPages(pages: List<Page>) = pages.filter { it.bottom >= 0f && it.top <= PREVIEW_LIMIT }
+
+    /** Derive the final stroke changes from page identities, without loading untouched pages or draft history. */
+    fun squashEditSession(base: Root, draft: Root): Root {
+        require(!base.deleted && !draft.deleted && base.info.id == draft.info.id && draft.nextId >= base.nextId)
+        if (draft.id == base.id) return base
+        require(base.info.createdAt == draft.info.createdAt)
+
+        val openingPages = base.pages.associateBy(Page::key)
+        val draftPages = draft.pages.associateBy(Page::key)
+        val changedKeys = (openingPages.keys + draftPages.keys).filterTo(mutableSetOf()) { openingPages[it] != draftPages[it] }
+        val openingRows = changedKeys.mapNotNull(openingPages::get).flatMap(::rows).associateBy { it.ref.id }
+        val draftRows = changedKeys.mapNotNull(draftPages::get).flatMap(::rows).associateBy { it.ref.id }
+        val deletedIds = openingRows.keys - draftRows.keys
+        val addedIds = draftRows.keys - openingRows.keys
+        val replacements = draftRows.values.filter { openingRows[it.ref.id]?.ref != it.ref }
+
+        val sameHeader = draft.info.title == base.info.title && draft.info.paper == base.info.paper &&
+            draft.info.color == base.info.color && draft.info.size == base.info.size
+        val sameStrokes = deletedIds.isEmpty() && replacements.isEmpty() && draftRows.values.all { row ->
+            val old = openingRows.getValue(row.ref.id)
+            require(old.body.hash == row.body.hash && old.body.size == row.body.size) { "Conflicting immutable body" }
+            old.placement == row.placement
+        }
+        if (sameHeader && sameStrokes) return base
+
+        val tombstoneBuckets = (deletedIds + addedIds).map { it / 256 }.toSet()
+        val removed = base.tombstones.filterKeys { it in tombstoneBuckets }.values
+            .flatMap(::tombstones).associateBy { it.id }.toMutableMap()
+        val bodies = sessionBodies(replacements)
+        val events = mutableListOf<MisqFile.Event>()
+        val entities = mutableMapOf<Long, String>()
+        val placements = mutableMapOf<String, StrokePlacement>()
+        for (id in deletedIds.sorted()) {
+            val old = openingRows.getValue(id)
+            val event = MisqFile.Event(UUID.randomUUID().toString(), old.entity, old.heads, null, old.order)
+            events += event
+            removed[id] = Tombstone(id, old.entity, listOf(event.version), old.order)
+        }
+        val retained = draftRows.values.sortedBy { it.ref.id }.map { row ->
+            val id = row.ref.id
+            val old = openingRows[id]
+            if (old?.ref == row.ref) {
+                require(old.body.hash == row.body.hash && old.body.size == row.body.size) { "Conflicting immutable body" }
+                old.copy(placement = row.placement)
+            } else {
+                val dead = removed.remove(id)
+                val entity = old?.entity ?: dead?.entity ?: row.entity
+                val order = old?.order ?: dead?.order ?: row.order
+                require(row.entity == entity && row.order == order)
+                val event = MisqFile.Event(UUID.randomUUID().toString(), entity, old?.heads ?: dead?.heads.orEmpty(), row.ref.storageId, order)
+                events += event
+                entities[id] = entity
+                placements[row.ref.storageId] = row.placement
+                row.copy(body = bodies.getValue(row.ref.storageId), heads = listOf(event.version))
+            }
+        }
+
+        val changedPages = retained.groupBy { pageKey(it.ref.id, it.placement) }.map { (key, entries) ->
+            page(key, entries)
+        }
+        val pages = (base.pages.filter { it.key !in changedKeys } + changedPages).sortedBy(Page::key)
+        val tombstoneObjects = base.tombstones.filterKeys { it !in tombstoneBuckets } +
+            removed.values.groupBy { it.id / 256 }.mapValues { saveTombstones(it.value) }
+        // Page IDs can change during compaction even though the preview still represents the same rows.
+        val validDraftPreview = draft.thumbnail != null && draft.thumbnailKey == previewKey(draft)
+        val validOpeningPreview = base.thumbnail != null && base.thumbnailKey == previewKey(base) &&
+            base.info.paper.color == draft.info.paper.color && previewPages(base.pages) == previewPages(pages)
+        val updated = draft.copy(id = "", pages = pages, parents = listOf(base.id), tombstones = tombstoneObjects,
+            lastOrder = maxOf(base.lastOrder, retained.maxOfOrNull(Row::order) ?: 0L),
+            history = if (events.isEmpty()) base.history else history(base.history, events, entities, bodies, placements),
+            thumbnail = if (validDraftPreview) draft.thumbnail else base.thumbnail, thumbnailKey = null)
+        return publish(if (validDraftPreview || validOpeningPreview) updated.copy(thumbnailKey = previewKey(updated)) else updated)
+    }
+
+    private fun sessionBodies(rows: List<Row>): Map<String, Body> = buildMap {
+        for ((objectId, members) in rows.groupBy { it.body.objectId }) {
+            val requested = uniqueBodies(members)
+            val count = DataInputStream(openObject(objectId)).use { input ->
+                require(input.readInt() == PACK_MAGIC)
+                input.readInt().also { require(it in requested.size..1_000_000) }
+            }
+            if (count == requested.size) {
+                putAll(requested)
+            } else {
+                // Do not publish transient records that happen to share a pack with surviving strokes.
+                val bytes = linkedMapOf<String, ByteArray>()
+                readOnePack(objectId, requested, bytes, checkpoint = {})
+                putAll(pack(bytes))
+            }
+        }
+    }
+
     fun remove(base: Root): Root {
         if (base.deleted) return base
         val removed = edit(base, base.info, base.nextId, base.pages.flatMap(::rows).map { it.ref.id }.toSet(), emptyList())

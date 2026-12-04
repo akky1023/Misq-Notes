@@ -31,6 +31,22 @@ class NoteFiles internal constructor(directory: File, internal val format3: Form
         return MisqFile(file)
     }
     fun thumbnail(id: String) = File(folder(id), "thumbnail-v2.png")
+    private fun thumbnailKey(id: String) = File(folder(id), "thumbnail-v2.key")
+    internal fun localThumbnailIsCurrent(id: String) = format3.store.current(id)?.takeUnless { it.deleted }?.let { root ->
+        val key = format3.store.previewKey(root)
+        thumbnail(id).isFile && runCatching { readEnvelope(thumbnailKey(id)).contentEquals(key.toByteArray()) }.getOrDefault(false)
+    } == true
+    internal fun saveLocalThumbnail(id: String, expectedRevision: String, image: File?): Boolean {
+        val root = format3.store.current(id)?.takeIf { it.id == expectedRevision && !it.deleted } ?: return false
+        val key = thumbnailKey(id)
+        if (image != null) {
+            // Remove the previous key before replacing the image so an interrupted write is a cache miss.
+            check(!key.exists() || key.delete())
+            Files.move(image.toPath(), thumbnail(id).toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        }
+        atomicWrite(key, format3.store.previewKey(root).toByteArray(), skipUnchanged = true)
+        return true
+    }
     fun thumbnailIsCurrent(id: String) = format3.thumbnailCurrent(id) && thumbnail(id).exists()
     fun markThumbnailCurrent(id: String, expectedRevision: String? = null) =
         format3.saveThumbnail(id, thumbnail(id).readBytes(), expectedRevision)
@@ -41,7 +57,8 @@ class NoteFiles internal constructor(directory: File, internal val format3: Form
         if (!target.exists() || !target.readBytes().contentEquals(bytes)) target.writeBytes(bytes)
         return target
     }
-    fun create(title: String, now: Long = System.currentTimeMillis(), paper: NotePaper = NotePaper()) = format3.create(title, paper, now)
+    fun create(title: String, now: Long = System.currentTimeMillis(), paper: NotePaper = NotePaper(),
+        id: String = UUID.randomUUID().toString()) = format3.create(title, paper, now, id)
     fun list() = format3.listing().notes
     fun read(id: String) = ReadManifest(format3.manifest(id), format3.store.recovered(id))
     fun save(note: NoteManifest, placements: Map<String, StrokePlacement> = emptyMap(), encode: (String) -> ByteArray) =

@@ -6,6 +6,7 @@ import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import jp.handwriting.note.editor.ViewPosition
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
@@ -128,6 +129,141 @@ class ImmutableNoteStoreTest {
     }
 
     @get:Rule val temp = TemporaryFolder()
+
+    @Test fun closingSessionPublishesOnlyNetChangesAndKeepsStrokeEntities() {
+        val store = ImmutableNoteStore(temp.newFolder())
+        val noteId = UUID.randomUUID().toString()
+        val info = NoteInfo(noteId, "Opening title", 1, 1)
+        fun ref(id: Long) = StrokeRef(id, UUID.randomUUID().toString())
+        fun placement(y: Float) = StrokePlacement(y, y, y + 10f)
+        fun entry(ref: StrokeRef, y: Float, value: Byte) = ref to (placement(y) to byteArrayOf(value))
+        val original = ref(1)
+        val moved = ref(2)
+        val erased = ref(3)
+        val restored = ref(4)
+        val untouched = ref(513)
+        val empty = store.create(info)
+        val initial = store.edit(empty, info, 514, emptySet(), listOf(
+            entry(original, 100f, 1), entry(moved, 200f, 2), entry(erased, 300f, 3),
+            entry(restored, 400f, 4), entry(untouched, 9000f, 5),
+        ))
+        val base = store.edit(initial, info, 514, setOf(restored.id), emptyList())
+        val openingEvents = store.history(base).first
+        val openingRows = store.find(base, setOf(original.id, moved.id, erased.id))
+        val untouchedPage = base.pages.single { it.top == 9000f }
+
+        val intermediate = ref(original.id)
+        val surviving = ref(514)
+        val discarded = ref(515)
+        val first = store.edit(base, info, 516, emptySet(), listOf(
+            entry(intermediate, 100f, 6), entry(surviving, 100f, 7), entry(discarded, 100f, 8),
+        ))
+        val mixedPack = store.find(first, setOf(surviving.id, discarded.id)).values.map { it.body.objectId }.distinct().single()
+        val finalRef = ref(original.id)
+        val closedInfo = info.copy(title = "Closed title", updatedAt = 2, paper = NotePaper(pattern = PaperPattern.GRID))
+        val draft = store.edit(first, closedInfo, 516, setOf(erased.id, discarded.id), listOf(
+            entry(finalRef, 3100f, 9), moved to (placement(2500f) to ByteArray(0)), entry(restored, 400f, 4),
+        ))
+        store.install(draft, validate = false)
+        val cold = ImmutableNoteStore(store.directory) { error("Unexpected object fetch: $it") }
+        val library = Format3Library(cold, temp.newFolder())
+        val unread = listOf(untouchedPage.objectId, checkNotNull(base.history)).associate { objectId ->
+            val file = File(store.directory, "objects/$objectId")
+            file to file.readBytes().also { assertTrue(file.delete()) }
+        }
+        val compact = try {
+            library.prepareEditSession(noteId, base.id)
+        } finally {
+            unread.forEach { (file, bytes) -> file.writeBytes(bytes) }
+        }
+        assertEquals(draft.id, cold.current(noteId)?.id)
+        assertEquals(listOf(base.id), compact.parents)
+        assertEquals(closedInfo, compact.info)
+        assertTrue(untouchedPage in compact.pages)
+        cold.verify(compact)
+        val finalBody = cold.find(compact, setOf(finalRef.id)).getValue(finalRef.id).body
+        assertEquals(store.find(draft, setOf(finalRef.id)).getValue(finalRef.id).body, finalBody)
+        val rows = cold.find(compact, setOf(finalRef.id, moved.id, restored.id, surviving.id))
+        assertEquals(openingRows.getValue(original.id).entity, rows.getValue(finalRef.id).entity)
+        assertEquals(openingRows.getValue(moved.id).copy(placement = placement(2500f)), rows.getValue(moved.id))
+        val (events, entities, bodies) = cold.history(compact)
+        assertEquals(openingEvents, events.take(openingEvents.size))
+        val addedEvents = events.drop(openingEvents.size).associateBy { it.entity }
+        assertEquals(4, addedEvents.size)
+        val erasedEvent = addedEvents.getValue(openingRows.getValue(erased.id).entity)
+        assertNull(erasedEvent.blob)
+        assertEquals(openingRows.getValue(erased.id).heads, erasedEvent.parents)
+        val restoreEvent = addedEvents.getValue(entities.getValue(restored.id))
+        assertEquals(listOf(openingEvents.last().version), restoreEvent.parents)
+        assertEquals(restored.storageId, restoreEvent.blob)
+        assertFalse(intermediate.storageId in bodies)
+        assertFalse(discarded.storageId in bodies)
+        assertArrayEquals(byteArrayOf(7), cold.read(compact, listOf(surviving)).single().second)
+        val closure = cold.closure(compact)
+        assertTrue(listOf(first.id, draft.id, checkNotNull(first.history), checkNotNull(draft.history), mixedPack).none { it in closure })
+        val remote = Memory()
+        ImmutableNoteTransport(cold, remote).publish(compact)
+        val advertisements = remote.data.keys.filter { it.startsWith("commit-$noteId-") }
+        assertTrue(advertisements.single().startsWith("commit-$noteId-${compact.id.removePrefix("o-")}-"))
+        assertTrue(remote.data.keys.none { it.startsWith("object-${mixedPack.removePrefix("o-")}-") })
+    }
+
+    @Test fun undoingAllInkChangesIgnoresViewportButKeepsPenPreferences() {
+        val store = ImmutableNoteStore(temp.newFolder())
+        val noteId = UUID.randomUUID().toString()
+        val info = NoteInfo(noteId, "Undo", 1, 1)
+        val original = StrokeRef(1, UUID.randomUUID().toString())
+        val replacement = StrokeRef(1, UUID.randomUUID().toString())
+        val transient = StrokeRef(2, UUID.randomUUID().toString())
+        val placement = StrokePlacement(20f, 20f, 30f)
+        val empty = store.create(info)
+        val base = store.edit(empty, info, 2, emptySet(), listOf(original to (placement to byteArrayOf(1))))
+        val edit = store.edit(base, info, 3, emptySet(), listOf(
+            replacement to (placement to byteArrayOf(2)), transient to (placement to byteArrayOf(3)),
+        ))
+        val movedViewport = info.copy(updatedAt = 2, position = ViewPosition(top = 60f))
+        val draft = store.edit(edit, movedViewport, 3, setOf(transient.id), listOf(original to (placement to byteArrayOf(1))))
+        val objects = store.objectNames()
+        assertEquals(base.id, store.squashEditSession(base, draft).id)
+        assertEquals(objects, store.objectNames())
+
+        val penPreferences = movedViewport.copy(size = 5f, color = 0xFF111111.toInt())
+        val penEdit = store.edit(draft, penPreferences, 3, emptySet(), emptyList())
+        val compact = store.squashEditSession(base, penEdit)
+        assertEquals(penPreferences, compact.info)
+        assertEquals(listOf(base.id), compact.parents)
+        assertEquals(base.history, compact.history)
+        assertEquals(base.pages, compact.pages)
+    }
+
+    @Test fun metadataCloseDiscardsInvalidDraftPreviewAndRepairsTheBackupAfterInterruption() {
+        val store = ImmutableNoteStore(temp.newFolder())
+        val noteId = UUID.randomUUID().toString()
+        val info = NoteInfo(noteId, "Opening title", 1, 1)
+        val base = store.saveThumbnail(store.create(info), byteArrayOf(1))
+        val ref = StrokeRef(1, UUID.randomUUID().toString())
+        val drawn = store.edit(base, info, 2, emptySet(), listOf(ref to (StrokePlacement(20f, 20f, 30f) to byteArrayOf(2))))
+        val previewed = store.saveThumbnail(store.root(drawn.id), byteArrayOf(3))
+        val draft = store.edit(previewed, info.copy(title = "Closed title", updatedAt = 2), 2, setOf(ref.id), emptyList())
+        store.install(draft, validate = false)
+        val compact = Format3Library(store, temp.newFolder()).prepareEditSession(noteId, base.id)
+        assertEquals("Closed title", compact.info.title)
+        assertEquals(base.history, compact.history)
+        assertEquals(base.thumbnail, compact.thumbnail)
+        assertEquals(store.previewKey(compact), compact.thumbnailKey)
+        assertFalse(previewed.thumbnail in store.closure(compact))
+
+        // Simulate interruption after installing the primary but before replacing its draft backup.
+        store.install(compact, validate = false)
+        val reopened = ImmutableNoteStore(store.directory)
+        val library = Format3Library(reopened, temp.newFolder())
+        library.installEditSession(reopened.root(compact.id), base.id)
+        assertEquals(compact.id, reopened.current(noteId)?.id)
+        File(store.directory, "heads/$noteId").writeBytes(byteArrayOf(4))
+        assertEquals(base.id, reopened.current(noteId)?.id)
+        assertTrue(reopened.recovered(noteId))
+    }
+
     @Test fun lazyManifestPreservesPageOrderIndexedReadsAndIterationAcrossBoundaries() {
         val notes = MisqTestFiles(temp.newFolder()); val empty = notes.create("many pages")
         val refs = (1L..1025L).map { StrokeRef(it, UUID.randomUUID().toString()) }
