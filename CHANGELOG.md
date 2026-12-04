@@ -1,5 +1,86 @@
 # Changelog
 
+## [0.8.0](https://github.com/akky1023/Misq-Notes/compare/v0.7.1...v0.8.0) (2026-12-04)
+
+
+### 機能追加
+
+* bound notebook undo history ([c9a7af8](https://github.com/akky1023/Misq-Notes/commit/c9a7af85edf39ecc48deabb8b99620f53fd3ab55))
+* sync notebook edits on close ([f391fcb](https://github.com/akky1023/Misq-Notes/commit/f391fcb582776aa3ac9c87c730dba014e75f46bd))
+* ノート間で筆跡を切り取り・貼り付けできるようにする ([6ceaadd](https://github.com/akky1023/Misq-Notes/commit/6ceaadd2b3a5f0ba1b5c387fef590ff59a010e31))
+* 単下線をノートプレビューの目印にする ([3bbc280](https://github.com/akky1023/Misq-Notes/commit/3bbc28092cffbf3a0eb2ff7072ac5d96a8f39638))
+
+
+### 修正
+
+* ノート全体プレビューを改善 ([955c80b](https://github.com/akky1023/Misq-Notes/commit/955c80be4cec1962807df24d2b276fef1f027add))
+* 検証ファイルの読み込みを65バイトに制限する ([aa21cf3](https://github.com/akky1023/Misq-Notes/commit/aa21cf32380573cf98c8f4f430f9473a43a195dc))
+* 長時間使用時のメモリ負荷を抑える ([bf716d6](https://github.com/akky1023/Misq-Notes/commit/bf716d6c63d4813ef43d5131176f0ebc47f12fde))
+
+
+### 性能改善
+
+* PDF出力でページに重なる筆跡だけを走査する ([547b493](https://github.com/akky1023/Misq-Notes/commit/547b49338d5e70cd7f6b5a3980c32e2b71f5e773))
+* ノートを開くとき表示範囲の筆跡を優先する ([1e667f4](https://github.com/akky1023/Misq-Notes/commit/1e667f4a2caf836e4f67469382f1b680cb569270))
+* ノート一覧と削除状態を一度に読み込む ([fc78101](https://github.com/akky1023/Misq-Notes/commit/fc7810141e5d13f50dd33325af03cbcbae0aad67))
+* ノート下部の編集で一覧サムネイルを再利用する ([ec9510b](https://github.com/akky1023/Misq-Notes/commit/ec9510bc634abb57571609d827a09c81d6982052))
+* ノート切替時も復元済みの筆跡を再利用する ([45b03cd](https://github.com/akky1023/Misq-Notes/commit/45b03cd04493ff948c257466910a7a4f4725a0f8))
+* ノート初回表示で先頭の筆跡を先に描く ([226edff](https://github.com/akky1023/Misq-Notes/commit/226edffd4bf4e3129b7d217db1e21a49d2fbc675))
+* ノート管理のディレクトリ同期をまとめる ([99c86a9](https://github.com/akky1023/Misq-Notes/commit/99c86a95b253b6aec4c1aa5015f8e3f01805b63e))
+* パックの検証と筆跡復元を重ねる ([1ed5425](https://github.com/akky1023/Misq-Notes/commit/1ed5425a40d897a19e54663f462b9855db17577a))
+* フォルダの検証と一覧表示を軽くする ([d08af2e](https://github.com/akky1023/Misq-Notes/commit/d08af2e3964158802b87f9ea29b369b9f6f48dcf))
+* プレビュー描画から本体保存を切り離す ([2d5b694](https://github.com/akky1023/Misq-Notes/commit/2d5b6946e26c6d60f4648d9aeff59816ce78f38b))
+* 一覧のサムネイルと復旧確認の重複読込みを省く ([85d7c59](https://github.com/akky1023/Misq-Notes/commit/85d7c5999ddf76337515220b83845b9a3b13cb83))
+* 一覧の起動時に使わない描画準備を遅延する ([7c0c7eb](https://github.com/akky1023/Misq-Notes/commit/7c0c7eb8e53b5d0eb53f1a650d0f102374083a93))
+* 依存関係の走査で同じ保存情報を再読込しない ([589cc59](https://github.com/akky1023/Misq-Notes/commit/589cc59a16d8ae9c2cbfe2ffd0d545dcb937396b))
+* 保存対象の筆跡を変更IDから直接取得する ([c4067f0](https://github.com/akky1023/Misq-Notes/commit/c4067f08fb8a29d4ff791a16d9828131fb3bf1ac))
+* 保存版が一致する描画タイルをディスクから再利用する ([b90929d](https://github.com/akky1023/Misq-Notes/commit/b90929dce3a2d385085fdf18d62152dcd3cc9aa2))
+* 再オープン時に描画済みタイルを再利用する ([b8d2921](https://github.com/akky1023/Misq-Notes/commit/b8d29214d939e0da479e9126b88d352b10e2042e))
+* 再オープン時に検証済みの筆跡を再利用する ([80ed735](https://github.com/akky1023/Misq-Notes/commit/80ed73557304d5b89c34fe62b49b34552af0fafa))
+* 再描画で筆跡の形状を再利用する ([1145f48](https://github.com/akky1023/Misq-Notes/commit/1145f480bcdd20fee2228fe1576d711e82df3ae1))
+* 再表示の範囲が重なる筆跡を再利用する ([8ed8afe](https://github.com/akky1023/Misq-Notes/commit/8ed8afed8e7fac9d1f27d3118d47d29f090ccc0a))
+* 初回受信のディレクトリ同期をまとめる ([148b1bc](https://github.com/akky1023/Misq-Notes/commit/148b1bcae428a429d2e551f2a37e6fd3e56d1177))
+* 初回描画の筆跡輪郭をタイルで再利用する ([1300cdf](https://github.com/akky1023/Misq-Notes/commit/1300cdff3ae65db0f97217180e1695a1f20e6275))
+* 受信時に検証済みの履歴を再利用する ([245b626](https://github.com/akky1023/Misq-Notes/commit/245b626c4d5907047ef3af997f403ec071540e7c))
+* 同じ設定の書き直しを省く ([2f2276f](https://github.com/akky1023/Misq-Notes/commit/2f2276f587ba4d7e93c2bf34d1bd4402a533ab6b))
+* 同期で変更のないノートの保存を省く ([80ba2a0](https://github.com/akky1023/Misq-Notes/commit/80ba2a07687788bd714da9a514a6ca68f26b4241))
+* 同期中のコミット照合結果を共有する ([1b42ab7](https://github.com/akky1023/Misq-Notes/commit/1b42ab7d01312a922bb67b19df14041d0c36ff96))
+* 同期先選択時の送受信で一覧を共有する ([8e0ab16](https://github.com/akky1023/Misq-Notes/commit/8e0ab1666ac340b6e7bb4c6277bae48744b2dc68))
+* 同期履歴の検証済み依存情報を再利用する ([79ac143](https://github.com/akky1023/Misq-Notes/commit/79ac143ac129c3f342ad7603b0d0247bbd5a3d6c))
+* 同期設定をメモリ上で組み立てる ([a5f0e15](https://github.com/akky1023/Misq-Notes/commit/a5f0e15b30b73f82d6fca52fa9e7803fa1cc183f))
+* 増分同期パックの記録形式を小さくする ([3ef84f5](https://github.com/akky1023/Misq-Notes/commit/3ef84f50b4ba12389e8bed2fd1605b9b1c6bcd37))
+* 外部ファイルのハッシュ変換を軽くする ([b526f63](https://github.com/akky1023/Misq-Notes/commit/b526f631117a4c66956a4886686f8800f910a90d))
+* 外部ファイル一覧のコピーを省く ([f1b8c37](https://github.com/akky1023/Misq-Notes/commit/f1b8c37d92203d5b9ba5380ed08af53f3c045fbe))
+* 外部公開で確認可能な小規模履歴の全件照会を省く ([564bd07](https://github.com/akky1023/Misq-Notes/commit/564bd07e3b383781102a9d982f8e5cde59e3a30a))
+* 外部同期で確認済みの依存関係を再利用する ([5d81e54](https://github.com/akky1023/Misq-Notes/commit/5d81e548b15ff2c778b10f5dd2ddb4f02a400055))
+* 外部同期の履歴走査と読み取りを減らす ([442f635](https://github.com/akky1023/Misq-Notes/commit/442f635ae721238864888a42d63ef04d4957aa41))
+* 外部同期の索引を追加分だけ更新する ([66165d9](https://github.com/akky1023/Misq-Notes/commit/66165d9e36af0f9a81bb88057ea4e72c2a2e9b43))
+* 外部履歴の再確認で祖先の広告読込みを省く ([cd909eb](https://github.com/akky1023/Misq-Notes/commit/cd909eb3da7263631f114da238fbc5f4cbed24f4))
+* 復元前に保存済みの筆跡を表示する ([bd72584](https://github.com/akky1023/Misq-Notes/commit/bd725843aea312662413a9f3e61c843a0b4f17d3))
+* 投げ縄判定で離れた辺を走査しない ([7c24e19](https://github.com/akky1023/Misq-Notes/commit/7c24e19952c01a56b6e857630c10bc4b8326b834))
+* 描画ビューの再生成でタイルを引き継ぐ ([4ff0402](https://github.com/akky1023/Misq-Notes/commit/4ff04026abf2737feba1934e2df2a3f68e030a30))
+* 明示的な保存で自動保存の待ち時間を省く ([91c6b7c](https://github.com/akky1023/Misq-Notes/commit/91c6b7cbabe5aa6cbd06e10bc04685dba9c29a92))
+* 星印判定で入力点のリスト化を省く ([7948d92](https://github.com/akky1023/Misq-Notes/commit/7948d92a28ce73f03ec5d90565bdd5c979611a8d))
+* 書き出し用の筆跡復元を並列化する ([c67a8e0](https://github.com/akky1023/Misq-Notes/commit/c67a8e04fcd7f7a72cd257c50388de25b18c9b46))
+* 消しゴムの初回に輪郭を読まず外れを判定する ([26ec87b](https://github.com/akky1023/Misq-Notes/commit/26ec87bf50a5d97a6ee71271acb5e4321057659e))
+* 消しゴムの密な輪郭判定を絞り込む ([ed86b27](https://github.com/akky1023/Misq-Notes/commit/ed86b279542245f0b65183848b43d65f073a5ecf))
+* 消しゴムの範囲にない筆跡の輪郭走査を省く ([a1d3b86](https://github.com/akky1023/Misq-Notes/commit/a1d3b869df512ad2dbd5501945a1df44313f73b1))
+* 画面外の編集後に描画タイルを再利用する ([f6db309](https://github.com/akky1023/Misq-Notes/commit/f6db3096499ab60364a7f3788444826fe2c0bf61))
+* 筆跡が同じノートの再表示で描画を再利用する ([162219f](https://github.com/akky1023/Misq-Notes/commit/162219ffd14c71230f500cd17735cb24c26191f4))
+* 筆跡の座標変換で入力オブジェクトを再利用する ([84a3d8e](https://github.com/akky1023/Misq-Notes/commit/84a3d8ebf9bbc8a2abafa04ef5165e57c25fff3e))
+* 筆跡復元時の圧縮データコピーを省く ([25d0c49](https://github.com/akky1023/Misq-Notes/commit/25d0c495b01e81863e5040c1eea602d9c3c4bec4))
+* 編集後も本文が同じ筆跡を再利用する ([1d36d08](https://github.com/akky1023/Misq-Notes/commit/1d36d08ddb82e7530227efa40581947100ed472e))
+* 表示範囲の周辺にある筆跡を並列に復元する ([dbcc3f6](https://github.com/akky1023/Misq-Notes/commit/dbcc3f6772a2372e0072940eab3547d1bf3d0dca))
+* 起動中の空の一覧を組み立てない ([d137bf4](https://github.com/akky1023/Misq-Notes/commit/d137bf491a4f3989257819484b0d88416f6133e4))
+* 追記保存で検証済みの筆跡ページを再利用する ([68b2ffb](https://github.com/akky1023/Misq-Notes/commit/68b2ffb7ac019c0d326c4b1842902a42bc65e500))
+* 追記時に既存の描画タイルを再利用する ([548e6ee](https://github.com/akky1023/Misq-Notes/commit/548e6eed6848be6e7391c1be4e5e6ff2997ef91e))
+* 部分読み込みで筆跡パックの索引を再利用する ([de1acb0](https://github.com/akky1023/Misq-Notes/commit/de1acb05a48f88414d4996561a5be866fdb23694))
+* 長い筆跡の復元負荷を分散する ([744c7c5](https://github.com/akky1023/Misq-Notes/commit/744c7c52e97916bd36470c58f5e26b51efb76e5d))
+* 高密度な初回描画の記録を並列化する ([17e5092](https://github.com/akky1023/Misq-Notes/commit/17e50923a98d3ae90498abb005d3a2f7cb31facc))
+* 高密度な筆跡の復元を並列化する ([762a30e](https://github.com/akky1023/Misq-Notes/commit/762a30e441937af20dcdb161576a9af4a2c9e6ce))
+* 高密度ノートの初回復元を並列化する ([b813b1f](https://github.com/akky1023/Misq-Notes/commit/b813b1ff7f9695258e2df1dd5e21589835dda735))
+* 高密度ノートの初回描画をバックグラウンドで準備する ([e66a59c](https://github.com/akky1023/Misq-Notes/commit/e66a59cd9b58708b2ead329d5f96931d5dae155a))
+
 ## [0.7.1](https://github.com/akky1023/Misq-Notes/compare/v0.7.0...v0.7.1) (2026-11-19)
 
 
