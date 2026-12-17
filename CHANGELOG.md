@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.9.0](https://github.com/akky1023/Misq-Notes/compare/v0.8.0...v0.9.0) (2026-12-17)
+
+
+### 機能追加
+
+* 単下線の認識時に星と同じフラッシュを表示する ([4c5189a](https://github.com/akky1023/Misq-Notes/commit/4c5189a83fcd28c23cc6ce24dd667823c4221a87))
+
+
+### 修正
+
+* 余白挿入の開始時にノート全体の読み込みを待たないようにする ([312434c](https://github.com/akky1023/Misq-Notes/commit/312434c40839c2645d026b0e02b563618ad056d0))
+* 外部同期の一時失敗とノート終了時のnullエラーを防ぐ ([facb53c](https://github.com/akky1023/Misq-Notes/commit/facb53cf73a1e02576f5c442d5affa83d81ca7ae))
+
 ## [0.8.0](https://github.com/akky1023/Misq-Notes/compare/v0.7.1...v0.8.0) (2026-12-04)
 
 
