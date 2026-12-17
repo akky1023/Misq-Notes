@@ -1506,7 +1506,11 @@ class EditorViewModel : ViewModel() {
         selection.clear(); ids.zip(strokes).forEach { (id, stroke) -> selection[id] = stroke }
         refreshSelection(); publish()
     }
-    internal fun resolveCompletedStroke(operation: Long, stroke: Stroke): EditorStroke {
+    internal fun resolveCompletedStroke(
+        operation: Long,
+        stroke: Stroke,
+        onUnderlineMarked: ((EditorStroke) -> Unit)? = null,
+    ): EditorStroke {
         val source = EditorStroke(stroke)
         val underlineBounds = source.bounds?.let { StrokeIndex.Bounds(it.xMin, it.yMin, it.xMax, it.yMax) }
         if (underlineBounds == null || !UnderlineMarkRecognition.isCandidateLine(underlineBounds)) {
@@ -1518,7 +1522,9 @@ class EditorViewModel : ViewModel() {
                 if (existing.inkOrNull == null) null
                 else existing.bounds?.let { StrokeIndex.Bounds(it.xMin, it.yMin, it.xMax, it.yMax) }
             }
-            if (UnderlineMarkRecognition.matches(underlineBounds, existingInk)) line.withUnderlineMark() else line
+            if (UnderlineMarkRecognition.matches(underlineBounds, existingInk)) {
+                line.withUnderlineMark().also { onUnderlineMarked?.invoke(it) }
+            } else line
         }
         return source
     }

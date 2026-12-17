@@ -147,8 +147,8 @@ class InkCanvasView(
             } finally { pending.forEach { pendingStarClassifications.remove(it.second) } }
         }
     }
-    private data class StarFlash(val source: EditorStroke, val orange: Stroke, val noteId: String, val startedAt: Long)
-    private val starFlashes = mutableListOf<StarFlash>()
+    private data class MarkFlash(val source: EditorStroke, val orange: Stroke, val noteId: String, val startedAt: Long)
+    private val markFlashes = mutableListOf<MarkFlash>()
 
     /** Only newly completed pen contacts flash; restoring, undo and preview navigation do not. */
     private fun flashIfStar(source: EditorStroke) {
@@ -159,22 +159,39 @@ class InkCanvasView(
                 if (!SingleStrokeStar.matches(stroke.inputs)) null
                 else stroke.copy(stroke.brush.copyWithColorIntArgb(0xFFFF9800.toInt()))
             } ?: return@launch
-            if (isAttachedToWindow && model.workspace.value.current?.id == noteId &&
-                model.visibleStrokeEntries().any { it.second === source }) {
-                starClassifications[source] = true
-                starFlashes.add(StarFlash(source, orange, noteId, SystemClock.uptimeMillis()))
-                completed.invalidate()
-                postInvalidateOnAnimation()
-            }
+            if (addMarkFlash(source, orange, noteId)) starClassifications[source] = true
         }
     }
 
-    private fun drawStarFlashes(canvas: Canvas) {
-        if (starFlashes.isEmpty()) return
+    /** Flashes a newly recognized underline mark with the same orange effect as a star. */
+    private fun flashMark(source: EditorStroke) {
+        val noteId = model.workspace.value.current?.id ?: return
+        val stroke = source.inkOrNull ?: return
+        prefetchScope?.launch {
+            val orange = withContext(Dispatchers.Default) {
+                stroke.copy(stroke.brush.copyWithColorIntArgb(0xFFFF9800.toInt()))
+            }
+            addMarkFlash(source, orange, noteId)
+        }
+    }
+
+    private fun addMarkFlash(source: EditorStroke, orange: Stroke, noteId: String): Boolean {
+        if (!isAttachedToWindow || model.workspace.value.current?.id != noteId ||
+            model.visibleStrokeEntries().none { it.second === source }) return false
+        if (markFlashes.none { it.source === source }) {
+            markFlashes.add(MarkFlash(source, orange, noteId, SystemClock.uptimeMillis()))
+        }
+        completed.invalidate()
+        postInvalidateOnAnimation()
+        return true
+    }
+
+    private fun drawMarkFlashes(canvas: Canvas) {
+        if (markFlashes.isEmpty()) return
         val now = SystemClock.uptimeMillis()
         val visible = model.visibleStrokeEntries().mapTo(mutableSetOf()) { it.second }
-        starFlashes.removeAll { now - it.startedAt >= 400L || it.noteId != model.workspace.value.current?.id || it.source !in visible }
-        for (flash in starFlashes) {
+        markFlashes.removeAll { now - it.startedAt >= 400L || it.noteId != model.workspace.value.current?.id || it.source !in visible }
+        for (flash in markFlashes) {
             val bounds = flash.source.bounds ?: continue
             val elapsed = now - flash.startedAt
             val alpha = if (elapsed < 80L) 255 else ((400L - elapsed) * 255 / 320L).toInt().coerceIn(0, 255)
@@ -186,7 +203,7 @@ class InkCanvasView(
             canvas.restore()
             canvas.restore()
         }
-        if (starFlashes.isNotEmpty()) postInvalidateOnAnimation()
+        if (markFlashes.isNotEmpty()) postInvalidateOnAnimation()
     }
 
     private fun updateRetention(visible: List<Pair<Long, EditorStroke>>) {
@@ -463,7 +480,7 @@ class InkCanvasView(
         }
     }
     private val liveInk = LiveInk(this) { operation, stroke ->
-        val source = model.resolveCompletedStroke(operation, stroke)
+        val source = model.resolveCompletedStroke(operation, stroke, onUnderlineMarked = ::flashMark)
         flashIfStar(source)
         // Transfer both layers in the same UI loop to avoid gaps or double drawing.
         completed.invalidate()
@@ -768,7 +785,7 @@ class InkCanvasView(
         prefetchScope?.cancel(); prefetchScope = null; prefetchJob = null
         prefetchPending = emptyList(); prefetchVersion++
         pendingStarClassifications.clear(); detectedStars.clear(); starClassifications.clear(); starNoteId = null
-        starFlashes.clear()
+        markFlashes.clear()
         retentionState = null; retainedStrokes = emptySet()
         strokeCache.clear()
         renderer.clear()
@@ -911,7 +928,7 @@ class InkCanvasView(
                             sampleHoldLine(event, i)
                             if (holdLine?.active == true) {
                                 liveInk.cancelActiveStroke()?.let { operation ->
-                                    linePreview?.let { model.resolveCompletedStroke(operation, it) }
+                                    linePreview?.let { model.resolveCompletedStroke(operation, it, onUnderlineMarked = ::flashMark) }
                                         ?: model.edits.cancelStroke(operation)
                                 }
                                 completed.invalidate()
@@ -1010,7 +1027,7 @@ class InkCanvasView(
     }
     override fun dispatchDraw(canvas: Canvas) {
         super.dispatchDraw(canvas)
-        drawStarFlashes(canvas)
+        drawMarkFlashes(canvas)
         linePreview?.let { stroke ->
             canvas.save()
             canvas.concat(strokeToView)
