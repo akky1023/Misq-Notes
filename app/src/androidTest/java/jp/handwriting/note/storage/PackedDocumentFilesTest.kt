@@ -1,9 +1,11 @@
 package jp.handwriting.note.storage
 
 import android.net.Uri
+import android.os.Bundle
 import android.provider.DocumentsContract
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Assume.assumeNotNull
@@ -113,5 +115,30 @@ class PackedDocumentFilesTest {
             assertEquals(setOf(name), second.names())
             assertArrayEquals(byteArrayOf(5), second.read(name))
         } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun retriesTransientNullDirectoryQueryAndThrowsIOExceptionWhenPersistent() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        check(context.packageName == "net.neomenia.misqnotes.probe")
+        val id = UUID.randomUUID().toString()
+        val directory = File(context.cacheDir, "working-set-provider/$id").also { check(it.mkdirs()) }
+        val folder = File(directory, "misq-v3").also { check(it.mkdirs()) }
+        File(folder, "alpha").writeBytes(byteArrayOf(7))
+        val provider = Uri.parse("content://net.neomenia.misqnotes.probe.tests.working-set")
+        val tree = DocumentsContract.buildTreeDocumentUri("net.neomenia.misqnotes.probe.tests.working-set", id)
+        val packed = PackedDocumentFiles(context.contentResolver, tree, "misq-v3", retryDelayMillis = 10L)
+        try {
+            assertEquals(setOf("alpha"), packed.names())
+
+            context.contentResolver.call(provider, "test-null-child-queries", null, Bundle().apply { putInt("count", 2) })
+            assertEquals(setOf("alpha"), packed.names())
+
+            context.contentResolver.call(provider, "test-null-child-queries", null, Bundle().apply { putInt("count", 5) })
+            val error = assertThrows(IOException::class.java) { packed.names() }
+            assertFalse(error.message.orEmpty().contains("Required value was null"))
+        } finally {
+            context.contentResolver.call(provider, "test-null-child-queries", null, Bundle().apply { putInt("count", 0) })
+            directory.deleteRecursively()
+        }
     }
 }

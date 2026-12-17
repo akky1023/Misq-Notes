@@ -21,6 +21,7 @@ class WorkingSetDocumentsProvider : DocumentsProvider() {
     private val root get() = File(context!!.cacheDir, "working-set-provider").canonicalFile.also { it.mkdirs() }
     private var failWrites = false
     private var failReads = false
+    private val remainingNullChildQueries = AtomicInteger(0)
     private val countedFormat3Folders = ConcurrentHashMap<String, AtomicInteger>()
     @Volatile private var writeGate: java.util.concurrent.CountDownLatch? = null
     @Volatile private var writeWaiting = false
@@ -70,8 +71,9 @@ class WorkingSetDocumentsProvider : DocumentsProvider() {
         }
         return DocumentsContract.Path(if (parentDocumentId == null) "test" else null, path.asReversed())
     }
-    override fun queryChildDocuments(parentDocumentId: String, projection: Array<out String>?, sortOrder: String?): Cursor {
+    override fun queryChildDocuments(parentDocumentId: String, projection: Array<out String>?, sortOrder: String?): Cursor? {
         countedFormat3Folders[parentDocumentId]?.incrementAndGet()
+        if (remainingNullChildQueries.getAndUpdate { if (it > 0) it - 1 else 0 } > 0) return null
         val parent = file(parentDocumentId)
         val config = File(parent, ".virtual-object-count")
         if (config.isFile) {
@@ -147,6 +149,7 @@ class WorkingSetDocumentsProvider : DocumentsProvider() {
         }
         if (method == "test-fail-writes") { failWrites = extras!!.getBoolean("fail"); return Bundle() }
         if (method == "test-fail-reads") { failReads = extras!!.getBoolean("fail"); return Bundle() }
+        if (method == "test-null-child-queries") { remainingNullChildQueries.set(extras!!.getInt("count")); return Bundle() }
         if (method == "test-hold-reads") {
             readGate?.countDown()
             readGate = if (extras!!.getBoolean("hold")) java.util.concurrent.CountDownLatch(1) else null

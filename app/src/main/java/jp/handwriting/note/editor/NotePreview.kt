@@ -98,13 +98,14 @@ internal fun NotePreview(model: EditorViewModel, modifier: Modifier = Modifier, 
         val starCache = mutableMapOf<String, StrokeIndex.Bounds?>()
         var raster: Pair<Long, suspend (RectF) -> Bitmap>? = null
         changes.collect {
+            if (model.workspace.value.current?.id != note.id) return@collect
             val entries = model.edits.snapshot()
             val strokes = entries.map { it.value }
             val bottom = maxOf(Viewport.WIDTH, model.contentBottom + 24f)
             val revision = model.edits.revision
-            val render = raster?.takeIf { it.first == revision }?.second ?: model.previewRasterSnapshot().also {
-                raster = revision to it
-            }
+            val render = raster?.takeIf { it.first == revision }?.second
+                ?: model.previewRasterSnapshotOrNull(note.id)?.also { raster = revision to it }
+                ?: return@collect
             val loadedIds = model.previewStarLoadedIds()
             val indexedStars = it.second.filter { mark -> mark.kind == PreviewMarkKind.STAR }.associateBy { mark -> mark.storageId }
             val indexedUnderlines = it.second.filter { mark -> mark.kind == PreviewMarkKind.UNDERLINE }.associateBy { mark -> mark.storageId }

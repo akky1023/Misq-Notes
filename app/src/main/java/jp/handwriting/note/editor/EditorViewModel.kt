@@ -236,8 +236,12 @@ class EditorViewModel : ViewModel() {
         private set
     private var previewRasters = NotePreviewRasters()
 
-    internal fun previewRasterSnapshot(): suspend (android.graphics.RectF) -> android.graphics.Bitmap {
-        val note = checkNotNull(mutableWorkspace.value.current)
+    internal fun previewRasterSnapshot(): suspend (android.graphics.RectF) -> android.graphics.Bitmap =
+        checkNotNull(previewRasterSnapshotOrNull())
+
+    internal fun previewRasterSnapshotOrNull(noteId: String? = null): (suspend (android.graphics.RectF) -> android.graphics.Bitmap)? {
+        val note = mutableWorkspace.value.current ?: return null
+        if (noteId != null && note.id != noteId) return null
         val entries = edits.snapshot()
         val revision = edits.revision
         val diskRevision = openingPreviewRevision.takeIf { revision == openEditsRevision }
