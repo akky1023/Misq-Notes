@@ -921,4 +921,20 @@ class ImmutableNoteStoreTest {
         assertTrue(savedBytes < source.file.length() / 8)
         println("FORMAT3_EDIT writtenAndFetchedBytes=$savedBytes newObjects=${added.size}")
     }
+
+    @Test fun infiniteRangeVisibleReadReturnsMatchingPagesWithoutNaNSort() {
+        val files = MisqTestFiles(temp.newFolder()); val empty = files.create("infinite")
+        val refs = (1L..192L).map { StrokeRef(it, UUID.randomUUID().toString()) }
+        val placements = refs.associate { ref -> val y = ((ref.id - 1) / 64) * 5000f; ref.storageId to StrokePlacement(y, y, y + 20) }
+        files.save(empty.copy(strokes = refs, nextId = 193), placements) { byteArrayOf(1, 2, 3) }
+        val store = ImmutableNoteStore(temp.newFolder())
+        val root = store.importNote(files.document(empty.info.id))
+        store.install(root)
+        val all = store.verifiedVisible(root, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, emptySet(), {})
+        assertEquals((1L..192L).toList(), all.map { it.ref.id })
+        val lower = store.verifiedVisible(root, 4000f, Float.POSITIVE_INFINITY, emptySet(), {})
+        assertEquals((65L..192L).toList(), lower.map { it.ref.id })
+        assertTrue(store.pending(root, 9000f, Float.POSITIVE_INFINITY, (1L..128L).toSet()))
+        assertFalse(store.pending(root, 12000f, Float.POSITIVE_INFINITY, emptySet()))
+    }
 }

@@ -447,7 +447,11 @@ internal class ImmutableNoteStore(
         root: Root, top: Float, bottom: Float, loaded: Set<Long>, checkpoint: () -> Unit, onePage: Boolean,
     ): List<Row> {
         if (root.deleted) return emptyList()
-        val pages = root.pages.filter { it.bottom >= top && it.top <= bottom }.sortedBy { kotlin.math.abs((it.top.toDouble() + it.bottom) / 2 - (top.toDouble() + bottom) / 2) }
+        val filtered = root.pages.filter { it.bottom >= top && it.top <= bottom }
+        val pages = if (top.isFinite() && bottom.isFinite()) {
+            val center = (top.toDouble() + bottom) / 2
+            filtered.sortedBy { kotlin.math.abs((it.top.toDouble() + it.bottom) / 2 - center) }
+        } else filtered.sortedBy { it.top }
         val selected = mutableListOf<Row>()
         for (page in pages) {
             checkpoint()

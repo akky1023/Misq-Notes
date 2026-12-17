@@ -18,6 +18,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -54,6 +56,8 @@ class NotePreviewRastersTest {
             val render = withContext(Dispatchers.Main) {
                 assertTrue(model.ui.value.partialContent)
                 assertTrue(model.edits.entries.isEmpty())
+                assertNull(model.previewRasterSnapshotOrNull("different-note-id"))
+                assertNotNull(model.previewRasterSnapshotOrNull(note.id))
                 model.previewRasterSnapshot()
             }
             val bitmap = render(RectF(0f, 20_000f, Viewport.WIDTH, 21_000f))
@@ -64,6 +68,10 @@ class NotePreviewRastersTest {
                 model.closeNote()
             }
             withTimeout(15_000) { model.workspace.first { !it.working && it.current == null } }
+            withContext(Dispatchers.Main) {
+                assertNull(model.previewRasterSnapshotOrNull())
+                assertNull(model.previewRasterSnapshotOrNull(note.id))
+            }
         } finally {
             withContext(Dispatchers.Main) { store.clear() }
             directory.deleteRecursively()

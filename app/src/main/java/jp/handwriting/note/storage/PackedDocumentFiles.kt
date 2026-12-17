@@ -6,7 +6,9 @@ import android.net.Uri
 import android.os.OperationCanceledException
 import android.provider.DocumentsContract
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.util.Collections
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
@@ -18,6 +20,7 @@ internal class PackedDocumentFiles(
     private val directoryName: String,
     // A known ID only proves this name is unambiguous on a file-system-backed provider.
     private val uniqueSiblingNames: Boolean = tree.authority == "com.android.externalstorage.documents",
+    private val retryDelayMillis: Long = 250L,
 ) : PackedFiles {
     private val root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
     @Volatile private var folder: Uri? = null
@@ -43,9 +46,28 @@ internal class PackedDocumentFiles(
     @Volatile private var known = Inventory()
     private val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME)
 
+    private fun <T> retryOnNull(description: String, attempts: Int = QUERY_RETRY_ATTEMPTS, action: () -> T?): T {
+        var remaining = attempts
+        while (true) {
+            val value = action()
+            if (value != null) return value
+            if (--remaining <= 0) throw IOException(description)
+            if (retryDelayMillis > 0L) {
+                try {
+                    Thread.sleep(retryDelayMillis)
+                } catch (interrupted: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw InterruptedIOException(description).apply { initCause(interrupted) }
+                }
+            }
+        }
+    }
+
     private inline fun <T> queryChildren(parent: Uri, read: (Cursor) -> T): T {
         val uri = DocumentsContract.buildChildDocumentsUriUsingTree(parent, DocumentsContract.getDocumentId(parent))
-        return checkNotNull(resolver.query(uri, columns, null, null, null)).use(read)
+        return retryOnNull("External storage query returned null: $directoryName") {
+            resolver.query(uri, columns, null, null, null)
+        }.use(read)
     }
 
     @Synchronized override fun names(): Set<String> {
@@ -95,8 +117,10 @@ internal class PackedDocumentFiles(
                 }
                 found
             }
-            parent = id?.let { DocumentsContract.buildDocumentUriUsingTree(parent, it) } ?: if (create) checkNotNull(DocumentsContract.createDocument(
-                resolver, parent, DocumentsContract.Document.MIME_TYPE_DIR, name)) else return null
+            parent = id?.let { DocumentsContract.buildDocumentUriUsingTree(parent, it) } ?: if (create) {
+                DocumentsContract.createDocument(resolver, parent, DocumentsContract.Document.MIME_TYPE_DIR, name)
+                    ?: throw IOException("Failed to create external directory: $name")
+            } else return null
         }
         return parent
     }
@@ -104,7 +128,12 @@ internal class PackedDocumentFiles(
         val document = known[name] ?: throw NoSuchElementException("Unknown external document: $name")
         return DocumentsContract.buildDocumentUriUsingTree(root, document.id)
     }
-    override fun openRead(name: String): InputStream = checkNotNull(resolver.openInputStream(uri(name)))
+    override fun openRead(name: String): InputStream {
+        val target = uri(name)
+        return retryOnNull("Failed to open external document for reading: $name") {
+            resolver.openInputStream(target)
+        }
+    }
     override fun read(name: String): ByteArray = openRead(name).use { input ->
         val output = ByteArrayOutputStream(); val buffer = ByteArray(8192)
         while (true) {
@@ -120,11 +149,18 @@ internal class PackedDocumentFiles(
     }
     @Synchronized override fun writeStream(name: String, input: InputStream) {
         check(known[name] == null)
-        if (folder == null) folder = checkNotNull(locate(true))
-        val uri = checkNotNull(DocumentsContract.createDocument(resolver, checkNotNull(folder), "application/octet-stream", name))
-        checkNotNull(resolver.openOutputStream(uri, "w")).use { output -> input.copyTo(output, 8192); output.flush() }
+        val targetFolder = folder ?: (locate(true) ?: throw IOException("Failed to locate external directory: $directoryName")).also { folder = it }
+        val uri = DocumentsContract.createDocument(resolver, targetFolder, "application/octet-stream", name)
+            ?: throw IOException("Failed to create external document: $name")
+        val output = resolver.openOutputStream(uri, "w")
+            ?: throw IOException("Failed to open external document for writing: $name")
+        output.use { stream -> input.copyTo(stream, 8192); stream.flush() }
         known.add(Document(name, DocumentsContract.getDocumentId(uri)))
     }
     @Synchronized override fun delete(name: String) { known[name]?.let { check(DocumentsContract.deleteDocument(resolver,
         DocumentsContract.buildDocumentUriUsingTree(root, it.id))); known.remove(name) } }
+
+    companion object {
+        private const val QUERY_RETRY_ATTEMPTS = 3
+    }
 }

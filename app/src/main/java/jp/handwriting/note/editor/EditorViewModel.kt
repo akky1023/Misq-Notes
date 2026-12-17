@@ -19,9 +19,11 @@ import androidx.lifecycle.viewModelScope
 import jp.handwriting.note.storage.*
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -138,6 +140,9 @@ class EditorViewModel : ViewModel() {
     private var selectionGesture = false
     internal var insertingSpace = false
         private set
+    private var spaceInsertionY: Float? = null
+    private var spacePrepareJob: Job? = null
+    private var spacePrefetchJob: Deferred<List<OrderedEdits.Entry<EditorStroke>>>? = null
     private val selection = linkedMapOf<Long, EditorStroke>()
     private var selectedStorageIds = emptySet<String>()
     internal var selectionOffset = WorldPoint(0f, 0f)
@@ -236,8 +241,12 @@ class EditorViewModel : ViewModel() {
         private set
     private var previewRasters = NotePreviewRasters()
 
-    internal fun previewRasterSnapshot(): suspend (android.graphics.RectF) -> android.graphics.Bitmap {
-        val note = checkNotNull(mutableWorkspace.value.current)
+    internal fun previewRasterSnapshot(): suspend (android.graphics.RectF) -> android.graphics.Bitmap =
+        checkNotNull(previewRasterSnapshotOrNull())
+
+    internal fun previewRasterSnapshotOrNull(noteId: String? = null): (suspend (android.graphics.RectF) -> android.graphics.Bitmap)? {
+        val note = mutableWorkspace.value.current ?: return null
+        if (noteId != null && note.id != noteId) return null
         val entries = edits.snapshot()
         val revision = edits.revision
         val diskRevision = openingPreviewRevision.takeIf { revision == openEditsRevision }
@@ -820,6 +829,9 @@ class EditorViewModel : ViewModel() {
         if (initialGeometry.noteId != note.manifest.info.id)
             initialGeometry = InitialGeometry(note.manifest.info.id, emptyMap())
         stopBackgroundLoading()
+        spacePrepareJob?.cancel(); spacePrepareJob = null
+        spacePrefetchJob?.cancel(); spacePrefetchJob = null
+        insertingSpace = false; spaceInsertionY = null
         prefetchIdle.interaction()
         regionRun++
         regionJob?.cancel()
@@ -856,6 +868,8 @@ class EditorViewModel : ViewModel() {
         saveViewportPosition()
         closing = true
         stopBackgroundLoading()
+        spacePrepareJob?.cancel(); spacePrepareJob = null
+        spacePrefetchJob?.cancel(); spacePrefetchJob = null
         regionJob?.cancel()
         beginWork(R.string.saving, clearError = false)
         viewModelScope.launch {
@@ -890,6 +904,7 @@ class EditorViewModel : ViewModel() {
                 mutableWorkspace.value = mutableWorkspace.value.copy(current = null, recovered = false)
                 regionJob?.cancel()
                 lazyBase = null; hydrated.clear(); hydratingAll = false; regionLoading = false; regionFailed = false
+        insertingSpace = false; spaceInsertionY = null
                 closing = false
                 edits.restore(emptyList()); restoring = false
                 refreshList()
@@ -1278,8 +1293,14 @@ class EditorViewModel : ViewModel() {
         }
     }
     internal fun previewSelectionMove(dx: Float, dy: Float) {
-        val b = selectionBounds ?: return
         if (!dx.isFinite() || !dy.isFinite() || selectionWorking) return
+        if (insertingSpace) {
+            selectionOffset = WorldPoint(0f, dy.coerceAtLeast(0f))
+            updateSelectionOverlay()
+            onCanvasChange?.invoke()
+            return
+        }
+        val b = selectionBounds ?: return
         // Keep an edge-crossing legacy stroke where it is on a tap; a drag cannot
         // push it farther outside the writable area.
         selectionOffset = WorldPoint(dx.coerceIn(minOf(0f, -b.left), maxOf(0f, Viewport.WIDTH - b.right)), dy.coerceAtLeast(minOf(0f, -b.top)))
@@ -1287,49 +1308,96 @@ class EditorViewModel : ViewModel() {
         onCanvasChange?.invoke()
     }
     internal fun cancelSelectionMove() { selectionOffset = WorldPoint(0f, 0f); selectionScale = 1f; selectionGesture = false; publish() }
-    internal fun beginSpaceInsertion(y: Float): Boolean {
-        if (mutableUi.value.busy || lazyBase != null || !y.isFinite()) return false
+    internal fun beginSpaceInsertion(y: Float, hasUnloadedBelow: Boolean = false): Boolean {
+        if (mutableUi.value.busy || !y.isFinite()) return false
         clearSelection()
         // A stroke crossing the insertion line moves as a whole; never cut handwriting.
         edits.snapshot().filter { (it.value.bounds?.yMax ?: Float.NEGATIVE_INFINITY) >= y }
             .forEach { selection[it.id] = it.value }
         refreshSelection()
-        if (selection.isEmpty()) { publish(); return false }
+        if (selection.isEmpty() && !hasUnloadedBelow) { publish(); return false }
         insertingSpace = true
+        spaceInsertionY = y
         beginSelectionGesture()
         return true
     }
+    internal fun cancelPendingSpaceInsertion() {
+        val hadPending = spacePrepareJob?.isActive == true
+        spacePrepareJob?.cancel(); spacePrepareJob = null
+        if (hadPending && !closing && !insertingSpace && !hydratingAll && lazyBase != null && regionJob?.isActive != true) {
+            startBackgroundLoading()
+        }
+    }
     internal fun cancelSpaceInsertion() {
+        spacePrepareJob?.cancel(); spacePrepareJob = null
+        spacePrefetchJob?.cancel(); spacePrefetchJob = null
         insertingSpace = false
+        spaceInsertionY = null
         selectionGesture = false
         clearSelection()
         publish()
+        if (!closing && lazyBase != null && !hydratingAll && regionJob?.isActive != true) startBackgroundLoading()
     }
     internal fun commitSelectionMove(clearAfter: Boolean = false, onFinished: (() -> Unit)? = null) {
         val delta = selectionOffset
         val factor = selectionScale
         if (edits.busy || selectionWorking) return
         selectionGesture = false
-        if (selection.isEmpty() || (delta == WorldPoint(0f, 0f) && factor == 1f)) {
+        val spaceY = spaceInsertionY.takeIf { insertingSpace }
+        if ((selection.isEmpty() && spaceY == null) || (delta == WorldPoint(0f, 0f) && factor == 1f)) {
             if (clearAfter) cancelSpaceInsertion() else cancelSelectionMove()
             onFinished?.invoke()
             return
         }
         val before = selection.toMap()
+        val prefetch = if (spaceY != null) spacePrefetchJob else null
+        spacePrefetchJob = null
+        val noteId = mutableWorkspace.value.current?.id
         selectionWorking = true; publish()
         viewModelScope.launch {
             try {
-                val moved = withContext(Dispatchers.Default) { before.mapValues { (_, stroke) ->
-                    if (factor != 1f && stroke.image != null) EditorStroke(stroke.image.resized(factor).translated(delta.x, delta.y))
-                    else stroke.translated(delta.x, delta.y)
-                } }
-                selectionOffset = WorldPoint(0f, 0f); selectionScale = 1f
-                edits.replace(moved)
-            } catch (e: Exception) { fail(e) }
+                val unloadedBelow = if (spaceY != null && noteId != null) {
+                    val base = lazyBase?.takeIf { it.info.id == noteId }
+                    when {
+                        prefetch != null -> prefetch.await()
+                        base != null -> {
+                            val loaded = hydrated.toSet()
+                            withContext(Dispatchers.IO) {
+                                repository!!.loadRegion(base.info.id, spaceY, Float.POSITIVE_INFINITY, loaded)
+                            }
+                        }
+                        else -> emptyList()
+                    }
+                } else emptyList()
+                if (noteId != null && (mutableWorkspace.value.current?.id != noteId || closing)) return@launch
+                val extraToMove = if (unloadedBelow.isNotEmpty() && spaceY != null) {
+                    val added = unloadedBelow.filter { it.id !in hydrated }
+                    if (added.isNotEmpty()) {
+                        hydrated.addAll(added.map { it.id })
+                        hydrateRead(added)
+                        lazyBase?.let { base -> if (base.strokes.size == hydrated.size) lazyBase = null }
+                    }
+                    added.filter { (it.value.bounds?.yMax ?: Float.NEGATIVE_INFINITY) >= spaceY }
+                        .associate { it.id to it.value }
+                } else emptyMap()
+                val targets = if (extraToMove.isEmpty()) before else before + extraToMove
+                if (targets.isNotEmpty()) {
+                    val moved = withContext(Dispatchers.Default) { targets.mapValues { (_, stroke) ->
+                        if (factor != 1f && stroke.image != null) EditorStroke(stroke.image.resized(factor).translated(delta.x, delta.y))
+                        else stroke.translated(delta.x, delta.y)
+                    } }
+                    selectionOffset = WorldPoint(0f, 0f); selectionScale = 1f
+                    edits.replace(moved)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { fail(e) }
             finally {
                 selectionOffset = WorldPoint(0f, 0f); selectionScale = 1f; selectionWorking = false
-                if (clearAfter) { insertingSpace = false; clearSelection() }
+                if (clearAfter) { insertingSpace = false; spaceInsertionY = null; clearSelection() }
                 publish()
+                if (clearAfter && !closing && lazyBase != null && !hydratingAll && regionJob?.isActive != true) {
+                    startBackgroundLoading()
+                }
                 onFinished?.invoke()
             }
         }
@@ -1438,7 +1506,11 @@ class EditorViewModel : ViewModel() {
         selection.clear(); ids.zip(strokes).forEach { (id, stroke) -> selection[id] = stroke }
         refreshSelection(); publish()
     }
-    internal fun resolveCompletedStroke(operation: Long, stroke: Stroke): EditorStroke {
+    internal fun resolveCompletedStroke(
+        operation: Long,
+        stroke: Stroke,
+        onUnderlineMarked: ((EditorStroke) -> Unit)? = null,
+    ): EditorStroke {
         val source = EditorStroke(stroke)
         val underlineBounds = source.bounds?.let { StrokeIndex.Bounds(it.xMin, it.yMin, it.xMax, it.yMax) }
         if (underlineBounds == null || !UnderlineMarkRecognition.isCandidateLine(underlineBounds)) {
@@ -1450,7 +1522,9 @@ class EditorViewModel : ViewModel() {
                 if (existing.inkOrNull == null) null
                 else existing.bounds?.let { StrokeIndex.Bounds(it.xMin, it.yMin, it.xMax, it.yMax) }
             }
-            if (UnderlineMarkRecognition.matches(underlineBounds, existingInk)) line.withUnderlineMark() else line
+            if (UnderlineMarkRecognition.matches(underlineBounds, existingInk)) {
+                line.withUnderlineMark().also { onUnderlineMarked?.invoke(it) }
+            } else line
         }
         return source
     }
@@ -1606,10 +1680,84 @@ class EditorViewModel : ViewModel() {
             while (interacting()) kotlinx.coroutines.delay(20)
         } while (!prefetchIdle.isIdle())
     }
+    private suspend fun hydrateRange(base: NoteManifest, top: Float, bottom: Float) {
+        stopBackgroundLoading()
+        regionJob?.cancel(); regionJob?.join()
+        regionLoading = true; publish()
+        try {
+            val loaded = hydrated.toSet()
+            val entries = withContext(Dispatchers.IO) {
+                repository!!.loadRegion(base.info.id, top, bottom, loaded)
+            }
+            if (lazyBase !== base || closing) return
+            val added = entries.filter { it.id !in hydrated }
+            if (added.isNotEmpty()) {
+                hydrated.addAll(added.map { it.id })
+                hydrateRead(added)
+                if (base.strokes.size == hydrated.size) lazyBase = null
+            }
+            if (top == viewport.position.top && bottom == viewport.bottom) {
+                regionTop = top; regionBottom = bottom
+            }
+        } finally {
+            regionLoading = false; publish()
+        }
+    }
+    private fun startSpacePrefetch(noteId: String, y: Float) {
+        val base = lazyBase?.takeIf { it.info.id == noteId } ?: return
+        val loaded = hydrated.toSet()
+        spacePrefetchJob?.cancel()
+        spacePrefetchJob = viewModelScope.async(Dispatchers.IO) {
+            repository!!.loadRegion(base.info.id, y, Float.POSITIVE_INFINITY, loaded)
+        }
+    }
     internal fun prepareSpaceInsertion(y: Float, ready: (Boolean) -> Unit) {
-        viewModelScope.launch {
-            try { hydrateAll(); ready(beginSpaceInsertion(y)) }
-            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        if (!y.isFinite() || mutableUi.value.busy || closing) { ready(false); return }
+        val noteId = mutableWorkspace.value.current?.id ?: run { ready(false); return }
+        spacePrepareJob?.cancel()
+        val initialBase = lazyBase?.takeIf { it.info.id == noteId }
+        if (initialBase == null) {
+            ready(beginSpaceInsertion(y))
+            return
+        }
+        spacePrepareJob = viewModelScope.launch {
+            try {
+                val top = viewport.position.top
+                val bottom = viewport.bottom
+                val viewportKnownLoaded = regionTop == top && regionBottom == bottom &&
+                    !regionLoading && !regionFailed && regionJob?.isActive != true
+                if (!viewportKnownLoaded) {
+                    val loaded = hydrated.toSet()
+                    val visiblePending = withContext(Dispatchers.IO) {
+                        repository!!.regionPending(initialBase.info.id, top, bottom, loaded)
+                    }
+                    if (mutableWorkspace.value.current?.id != noteId || closing) return@launch
+                    if (visiblePending && lazyBase === initialBase) {
+                        hydrateRange(initialBase, top, bottom)
+                    }
+                }
+                if (mutableWorkspace.value.current?.id != noteId || closing) return@launch
+                val hasLoadedBelow = edits.snapshot().any { (it.value.bounds?.yMax ?: Float.NEGATIVE_INFINITY) >= y }
+                val currentBase = lazyBase?.takeIf { it.info.id == noteId }
+                val hasUnloadedBelow = if (!hasLoadedBelow && currentBase != null) {
+                    val loaded = hydrated.toSet()
+                    withContext(Dispatchers.IO) {
+                        repository!!.regionPending(currentBase.info.id, y, Float.POSITIVE_INFINITY, loaded)
+                    }
+                } else false
+                if (mutableWorkspace.value.current?.id != noteId || closing) return@launch
+                if (!hasLoadedBelow && !hasUnloadedBelow) {
+                    ready(false)
+                    return@launch
+                }
+                stopBackgroundLoading()
+                regionJob?.cancel()
+                val started = beginSpaceInsertion(y, hasUnloadedBelow = hasUnloadedBelow)
+                if (started && lazyBase?.info?.id == noteId) {
+                    startSpacePrefetch(noteId, y)
+                }
+                ready(started)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (e: Exception) { fail(e); ready(false) }
         }
     }
