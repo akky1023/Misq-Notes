@@ -978,7 +978,7 @@ class InkCanvasView(
         if (spaceInsertionY != null) {
             spaceInsertionY = null; spaceDragStart = null; fingerDevice = null
             model.cancelSpaceInsertion()
-        }
+        } else model.cancelPendingSpaceInsertion()
         finishFingerGesture(canceled = true)
         val erase = erasing
         if (selectionMoving || lasso != null) model.cancelSelectionMove()

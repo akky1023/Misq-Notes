@@ -122,6 +122,55 @@ class EditorToolsTest {
         }
     }
 
+    @Test fun prepareSpaceInsertionStartsWithoutHydratingWholeNotebookAndMovesUnloadedLowerStrokes() = runBlocking {
+        withModel { model ->
+            val id = withContext(Dispatchers.Main) {
+                model.viewport.size(1000f, 800f)
+                model.edits.restore(listOf(
+                    OrderedEdits.Entry(1L, stroke(100f, 100f)),
+                    OrderedEdits.Entry(2L, stroke(100f, 20000f)),
+                    OrderedEdits.Entry(3L, stroke(100f, 40000f)),
+                ))
+                model.viewport.restore(ViewPosition(1f, 0f, 19800f))
+                model.workspace.value.current!!.id
+            }
+            withContext(Dispatchers.Main) { model.closeNote() }
+            withTimeout(15000) { model.workspace.first { it.current == null && !it.working } }
+            withContext(Dispatchers.Main) {
+                model.prefetchIdle.contact(true)
+                model.openNote(id)
+            }
+            withTimeout(15000) { model.workspace.first { it.current?.id == id && !it.working } }
+            try {
+                val prepared = CompletableDeferred<Boolean>()
+                withContext(Dispatchers.Main) {
+                    assertTrue(model.ui.value.partialContent)
+                    model.prepareSpaceInsertion(19900f) { prepared.complete(it) }
+                }
+                assertTrue(withTimeout(15000) { prepared.await() })
+                withContext(Dispatchers.Main) {
+                    assertTrue(model.insertingSpace)
+                    // Upper unloaded stroke (y=100) did not need to be hydrated before starting space insertion.
+                    assertTrue(model.ui.value.partialContent)
+                    model.previewSelectionMove(0f, 150f)
+                    model.commitSelectionMove(clearAfter = true)
+                }
+                idle(model)
+                withContext(Dispatchers.Main) {
+                    // Upper unloaded stroke still remains unloaded while lower strokes moved.
+                    assertTrue(model.ui.value.partialContent)
+                }
+                val exported = withContext(Dispatchers.Main) { model.exportSnapshot(id) }
+                assertEquals(listOf(100f, 20150f, 40150f), exported.entries.map { it.value.ink.inputs[0].y })
+                withContext(Dispatchers.Main) { model.edits.undo() }
+                val undone = withContext(Dispatchers.Main) { model.exportSnapshot(id) }
+                assertEquals(listOf(100f, 20000f, 40000f), undone.entries.map { it.value.ink.inputs[0].y })
+            } finally {
+                withContext(Dispatchers.Main) { model.prefetchIdle.contact(false) }
+            }
+        }
+    }
+
     @Test fun selectedStrokesSurviveToolChangesUntilAnOutsideContact() = runBlocking {
         withModel { model ->
             withContext(Dispatchers.Main) {
