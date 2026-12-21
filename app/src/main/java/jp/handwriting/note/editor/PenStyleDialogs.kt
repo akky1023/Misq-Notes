@@ -7,12 +7,15 @@ import jp.handwriting.note.R
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -136,7 +139,11 @@ internal fun ColorSwatch(rgb: Int, active: Boolean, enabled: Boolean, onClick: (
 
 @Composable
 internal fun PenPreview(color: Int, width: Float, curve: PressureCurve? = null) {
-    Canvas(Modifier.fillMaxWidth().height(72.dp)) {
+    Canvas(
+        Modifier.fillMaxWidth().height(72.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f), RoundedCornerShape(12.dp)),
+    ) {
         val cell = 8.dp.toPx()
         for (row in 0..(size.height / cell).toInt()) for (column in 0..(size.width / cell).toInt()) {
             drawRect(if ((row + column) % 2 == 0) Color.White else Color(0xFFE1E5E7),

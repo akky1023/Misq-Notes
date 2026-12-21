@@ -12,6 +12,7 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -60,6 +61,8 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
     val previewFraction = previewSwipeFraction ?: animatedPreviewFraction
     var optionsAnchor by remember { mutableStateOf<IntRect?>(null) }
     var toolbarDock by remember { mutableStateOf(ToolbarDock(0.5f, 0f, DockEdge.TOP)) }
+    var canvasView by remember { mutableStateOf<InkCanvasView?>(null) }
+    var canvasMenu by remember(workspace.current?.id) { mutableStateOf<CanvasMenuRequest?>(null) }
     val context = LocalContext.current
     val backGuard = remember { BackPressGuard() }
     var backNotice by remember { mutableStateOf<Toast?>(null) }
@@ -72,7 +75,17 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
         }
     }
     DisposableEffect(Unit) { onDispose { backNotice?.cancel() } }
-    BackHandler(enabled = !paperDialog && !optionsDialog) {
+    LaunchedEffect(optionsDialog, paperDialog, previewVisible) {
+        if (optionsDialog || paperDialog || previewVisible) {
+            canvasView?.dismissCanvasMenu()
+            canvasMenu = null
+        }
+    }
+    BackHandler(enabled = canvasMenu != null) {
+        canvasView?.dismissCanvasMenu()
+        canvasMenu = null
+    }
+    BackHandler(enabled = !paperDialog && !optionsDialog && canvasMenu == null) {
         if (library.value.suppressPenGestures && penNavigationActive) { backNotice?.cancel(); backGuard.reset() }
         else if (backGuard.confirm(SystemClock.elapsedRealtime())) { backNotice?.cancel(); onNotes() }
         else {
@@ -96,10 +109,24 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
                     end = if (library.value.previewOnRight) previewWidth else 0.dp,
                 )) {
                     AndroidView(
-                        factory = { InkCanvasView(it, model, onInitialInkPreparing = { preparing -> initialInkPreparing = preparing }).also(onCanvas) },
+                        factory = {
+                            InkCanvasView(
+                                it,
+                                model,
+                                onInitialInkPreparing = { preparing -> initialInkPreparing = preparing },
+                                onCanvasMenu = { canvasMenu = it },
+                            ).also { view ->
+                                canvasView = view
+                                onCanvas(view)
+                            }
+                        },
                         modifier = Modifier.fillMaxSize(),
                         onReset = null,
-                        onRelease = onCanvasDisposed,
+                        onRelease = {
+                            if (canvasView === it) canvasView = null
+                            canvasMenu = null
+                            onCanvasDisposed(it)
+                        },
                     )
                     Box(Modifier.fillMaxSize()) {
                         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 36.dp) {
@@ -129,6 +156,17 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
                         }
                     }
                     SelectionClipboard(model, selection)
+                    CanvasLongPressMenu(
+                        request = canvasMenu,
+                        canPaste = clipboardAvailable,
+                        pasteEnabled = !ui.busy && !workspace.working,
+                        onInsertSpace = { worldY -> canvasView?.startSpaceInsertion(worldY) },
+                        onPaste = { worldX, worldY -> model.pasteAt(worldX, worldY) },
+                        onDismiss = {
+                            canvasView?.dismissCanvasMenu()
+                            canvasMenu = null
+                        },
+                    )
                 if (zoomPercent != 100) Surface(
                     Modifier.align(Alignment.BottomStart).padding(start = 12.dp, bottom = when {
                         toolbarDock.edge == DockEdge.CORNER && toolbarDock.x == 0f && toolbarDock.y == 1f -> 120.dp
@@ -136,10 +174,11 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
                         else -> 12.dp
                     })
                         .semantics { contentDescription = AppMessages.text(R.string.zoom_level, zoomPercent) },
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.9f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
                 ) {
-                    Text("$zoomPercent%", Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    Text("$zoomPercent%", Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                         style = MaterialTheme.typography.labelMedium)
                 }
                 AnimatedVisibility(zoomNotice, Modifier.align(Alignment.Center), enter = fadeIn(tween(80)), exit = fadeOut(tween(200))) {
@@ -170,19 +209,19 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
                     }
                     }
                 }
-                Surface(Modifier.align(Alignment.TopStart)
-                    .padding(start = if (library.value.previewOnRight) 0.dp else previewWidth)
-                    .padding(8.dp), shape = RoundedCornerShape(28.dp), shadowElevation = 3.dp) {
+                Surface(
+                    Modifier.align(Alignment.TopStart)
+                        .padding(start = if (library.value.previewOnRight) 0.dp else previewWidth)
+                        .padding(8.dp),
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+                    tonalElevation = 3.dp,
+                    shadowElevation = 4.dp,
+                ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = onNotes, modifier = Modifier.semantics { contentDescription = AppMessages.text(R.string.back_to_notes) }) {
                             Icon(ToolbarIcons.Back, null)
-                        }
-                        if (clipboardAvailable) IconButton(
-                            onClick = model::pasteAtViewportCenter,
-                            enabled = !ui.busy && !workspace.working,
-                            modifier = Modifier.semantics { contentDescription = AppMessages.text(R.string.paste_selection) },
-                        ) {
-                            Icon(ToolbarIcons.Paste, null)
                         }
                         IconButton(onClick = { optionsDialog = true }, modifier = Modifier.editorPopoverAnchor { optionsAnchor = it }.semantics { contentDescription = AppMessages.text(R.string.note_settings) }) {
                             Icon(ToolbarIcons.Settings, null)

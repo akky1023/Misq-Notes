@@ -111,8 +111,11 @@
     <string name="width_slot">"Width preset %1$s: %2$s"</string>
     <string name="edit_width_preset" formatted="false">"Edit width preset"</string>
     <string name="duplicate_selection" formatted="false">"Duplicate selected items"</string>
+    <string name="copy_selection" formatted="false">"Copy selected items"</string>
+    <string name="copied_selection" formatted="false">"Copied selected items"</string>
     <string name="cut_selection" formatted="false">"Cut selected items"</string>
     <string name="paste_selection" formatted="false">"Paste strokes"</string>
+    <string name="paste" formatted="false">"Paste"</string>
     <string name="stroke_clipboard_too_large" formatted="false">"The selected strokes are too large to cut"</string>
     <string name="stroke_clipboard_invalid" formatted="false">"Could not read strokes from the clipboard"</string>
     <string name="capture_selection" formatted="false">"Capture selection"</string>
@@ -150,9 +153,9 @@
     <string name="ascending" formatted="false">"Ascending"</string>
     <string name="list_view" formatted="false">"List view"</string>
     <string name="grid_view" formatted="false">"Grid view"</string>
-    <string name="empty_library" formatted="false">"Tap + at the bottom right to create a note. Press and hold to create a folder."</string>
+    <string name="empty_library" formatted="false">"Use the buttons at the bottom right to create a note or folder."</string>
     <string name="create_folder" formatted="false">"Create folder"</string>
-    <string name="create_note_description" formatted="false">"New note. Press and hold to create a folder."</string>
+    <string name="create_note_description" formatted="false">"New note"</string>
     <string name="dragging_note" formatted="false">"Note being dragged"</string>
     <string name="new_note" formatted="false">"New note"</string>
     <string name="rename_note" formatted="false">"Rename note"</string>
@@ -294,4 +297,9 @@
     <string name="draw_shapes">Draw shapes</string>
     <string name="snap_shapes">Enable snapping</string>
     <string name="storage_legacy_unsupported">Legacy storage cannot be opened directly. The original data has not been changed.</string>
+    <string name="grid_max_columns">Maximum grid columns</string>
+    <string name="grid_max_columns_help">Adjusts automatically up to the selected number of columns based on screen width.</string>
+    <string name="grid_max_columns_portrait">Portrait max columns</string>
+    <string name="grid_max_columns_landscape">Landscape max columns</string>
+    <string name="grid_columns_count">%1$s</string>
 </resources>

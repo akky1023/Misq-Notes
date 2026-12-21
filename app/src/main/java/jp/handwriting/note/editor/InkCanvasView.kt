@@ -18,7 +18,6 @@ import android.graphics.Picture
 import android.graphics.DashPathEffect
 import android.graphics.RectF
 import android.graphics.Rect
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -26,10 +25,7 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.Gravity
 import android.widget.FrameLayout
-import android.widget.PopupWindow
-import android.widget.TextView
 import android.widget.Toast
 import androidx.ink.brush.Brush
 import androidx.ink.brush.InputToolType
@@ -47,6 +43,7 @@ class InkCanvasView(
     private val useTileCache: Boolean = true,
     private val prepareInitialInk: Boolean = true,
     private val onInitialInkPreparing: (Boolean) -> Unit = {},
+    private val onCanvasMenu: (CanvasMenuRequest?) -> Unit = {},
 ) : FrameLayout(context) {
     private val strokeToView = Matrix()
     private val viewToStroke = Matrix()
@@ -532,6 +529,7 @@ class InkCanvasView(
         invalidate()
     }
     private var erasing: Long? = null
+    private var erasingSelectionDeleted = false
     private var eraseRadius = 10f
     private var lastX = 0f
     private var lastY = 0f
@@ -551,7 +549,7 @@ class InkCanvasView(
     private var longPressPoint: WorldPoint? = null
     private var longPressWorldY = 0f
     private var longPressPointerId = 0
-    private var canvasMenu: PopupWindow? = null
+    private var canvasMenuVisible = false
     private var spaceInsertionY: Float? = null
     private var spaceDragStart: Float? = null
     private var spaceDragOffset = 0f
@@ -619,7 +617,7 @@ class InkCanvasView(
                 model.beginSelectionGesture()
                 performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
                 completed.invalidate(); invalidate()
-            } else showCanvasMenu(point, y)
+            } else showCanvasMenu(point, x, y)
         }
     }
 
@@ -629,35 +627,27 @@ class InkCanvasView(
         longPressPoint = null
     }
 
-    private fun showCanvasMenu(point: WorldPoint, y: Float) {
-        canvasMenu?.dismiss()
-        val label = TextView(context).apply {
-            text = AppMessages.text(R.string.insert_space)
-            textSize = 16f
-            setTextColor(Color.rgb(32, 43, 51))
-            val padding = (16 * resources.displayMetrics.density).toInt()
-            setPadding(padding, padding, padding, padding)
-            setBackgroundColor(Color.WHITE)
-        }
-        val popup = PopupWindow(label, LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, true).apply {
-            setBackgroundDrawable(GradientDrawable().apply { setColor(Color.WHITE) })
-            elevation = 8 * resources.displayMetrics.density
-            isOutsideTouchable = true
-        }
-        label.setOnClickListener {
-            popup.dismiss()
-            model.prepareSpaceInsertion(y) { prepared -> if (prepared) {
+    private fun showCanvasMenu(point: WorldPoint, worldX: Float, worldY: Float) {
+        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+        canvasMenuVisible = true
+        onCanvasMenu(CanvasMenuRequest(point.x, point.y, worldX, worldY))
+    }
+
+    internal fun dismissCanvasMenu() {
+        if (!canvasMenuVisible) return
+        canvasMenuVisible = false
+        onCanvasMenu(null)
+    }
+
+    internal fun startSpaceInsertion(y: Float) {
+        dismissCanvasMenu()
+        model.prepareSpaceInsertion(y) { prepared ->
+            if (prepared) {
                 spaceInsertionY = y
                 Toast.makeText(context, AppMessages.text(R.string.insert_space_drag), Toast.LENGTH_LONG).show()
                 invalidate()
-            } else Toast.makeText(context, AppMessages.text(R.string.insert_space_empty), Toast.LENGTH_SHORT).show() }
+            } else Toast.makeText(context, AppMessages.text(R.string.insert_space_empty), Toast.LENGTH_SHORT).show()
         }
-        popup.setOnDismissListener { if (canvasMenu === popup) canvasMenu = null }
-        canvasMenu = popup
-        val location = IntArray(2)
-        getLocationOnScreen(location)
-        popup.showAtLocation(this, Gravity.TOP or Gravity.LEFT,
-            location[0] + point.x.toInt(), location[1] + point.y.toInt())
     }
     private var lasso: MutableList<WorldPoint>? = null
     private var lassoMode = LassoMode.FREE
@@ -852,6 +842,7 @@ class InkCanvasView(
             return true
         }
         if (spaceInsertionY != null) cancelGesture()
+        if (canvasMenuVisible) dismissCanvasMenu()
         finishFingerGesture(canceled = true)
         // Some tablets deliver palm and pen as separate devices, both with pointer ID 0.
         if (activeDevice != null && event.deviceId != activeDevice) return true
@@ -874,35 +865,53 @@ class InkCanvasView(
                     contactTargets = targets
                     if (model.selectionComputing) { resetGesture(); return true }
                     val x = model.viewport.worldX(event.getX(i)); val y = model.viewport.worldY(event.getY(i))
-                    val moveSelection = model.beginCanvasContact(x, y)
-                    val tool = if (moveSelection) EditorTool.LASSO else if (physicalEraser) EditorTool.ERASER else model.effectiveTool()
-                    if (tool == EditorTool.LASSO) {
+                    val eraserActive = physicalEraser || model.isEraserActive
+                    if (eraserActive && model.hasSelection) {
                         if (model.ui.value.busy) { resetGesture(); return true }
-                        model.penButton.beginLassoContact()
-                        selectionMoving = moveSelection
-                        selectionStart = WorldPoint(x, y)
-                        if (!selectionMoving) {
-                            lassoMode = model.preferences.value.value.lassoMode
-                            lasso = mutableListOf(selectionStart)
-                        }
-                        model.beginSelectionGesture()
-                        invalidate()
-                    } else if (tool == EditorTool.ERASER) {
                         model.penButton.beginEraserContact()
-                        erasing = model.edits.beginErase()
                         eraseRadius = model.eraserRadius
-                        lastX = model.viewport.worldX(event.getX(i)); lastY = model.viewport.worldY(event.getY(i))
-                        eraseSamples(event, i)
+                        lastX = x; lastY = y
+                        if (model.hitsSelection(x, y, eraseRadius)) {
+                            model.deleteSelection()
+                            performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
+                            erasingSelectionDeleted = true
+                            cursor = lastX to lastY
+                            invalidate()
+                        } else {
+                            erasing = model.edits.beginErase()
+                            eraseSamples(event, i)
+                        }
                     } else {
-                        val operation = model.edits.reserveStroke()
-                        val pressureRange = event.device?.getMotionRange(MotionEvent.AXIS_PRESSURE, event.source)
-                        val pressureSupported = pressureRange != null && pressureRange.max > pressureRange.min
-                        val brush = model.brushForPressure(pressureSupported)
-                        liveInk.start(event, i, brush, viewToStroke, operation, pressureSupported)
-                        val prefs = model.preferences.value.value
-                        if (prefs.drawShapes) {
-                            holdLine = HoldLine(WorldPoint(x, y), scale / resources.displayMetrics.density, prefs.snapShapes, event.eventTime)
-                            postDelayed(holdLineTimer, HoldLine.HOLD_MS)
+                        val moveSelection = model.beginCanvasContact(x, y)
+                        val tool = if (moveSelection) EditorTool.LASSO else if (physicalEraser) EditorTool.ERASER else model.effectiveTool()
+                        if (tool == EditorTool.LASSO) {
+                            if (model.ui.value.busy) { resetGesture(); return true }
+                            model.penButton.beginLassoContact()
+                            selectionMoving = moveSelection
+                            selectionStart = WorldPoint(x, y)
+                            if (!selectionMoving) {
+                                lassoMode = model.preferences.value.value.lassoMode
+                                lasso = mutableListOf(selectionStart)
+                            }
+                            model.beginSelectionGesture()
+                            invalidate()
+                        } else if (tool == EditorTool.ERASER) {
+                            model.penButton.beginEraserContact()
+                            erasing = model.edits.beginErase()
+                            eraseRadius = model.eraserRadius
+                            lastX = model.viewport.worldX(event.getX(i)); lastY = model.viewport.worldY(event.getY(i))
+                            eraseSamples(event, i)
+                        } else {
+                            val operation = model.edits.reserveStroke()
+                            val pressureRange = event.device?.getMotionRange(MotionEvent.AXIS_PRESSURE, event.source)
+                            val pressureSupported = pressureRange != null && pressureRange.max > pressureRange.min
+                            val brush = model.brushForPressure(pressureSupported)
+                            liveInk.start(event, i, brush, viewToStroke, operation, pressureSupported)
+                            val prefs = model.preferences.value.value
+                            if (prefs.drawShapes) {
+                                holdLine = HoldLine(WorldPoint(x, y), scale / resources.displayMetrics.density, prefs.snapShapes, event.eventTime)
+                                postDelayed(holdLineTimer, HoldLine.HOLD_MS)
+                            }
                         }
                     }
                 }
@@ -916,6 +925,10 @@ class InkCanvasView(
                         liveInk.add(event, i)
                     }
                     if (erasing != null) eraseSamples(event, i)
+                    else if (erasingSelectionDeleted) {
+                        cursor = model.viewport.worldX(event.getX(i)) to model.viewport.worldY(event.getY(i))
+                        postInvalidateOnAnimation()
+                    }
                     if (lasso != null || selectionMoving) selectionSamples(event, i)
                 }
             }
@@ -935,10 +948,17 @@ class InkCanvasView(
                             } else liveInk.finish(event, i)
                         }
                         if (erasing != null) eraseSamples(event, i)
+                    else if (erasingSelectionDeleted) {
+                        cursor = model.viewport.worldX(event.getX(i)) to model.viewport.worldY(event.getY(i))
+                        postInvalidateOnAnimation()
+                    }
                         if (lasso != null || selectionMoving) selectionSamples(event, i)
                         lasso?.let { model.selectLasso(it.toList(), contactTargets) }
                         if (selectionMoving) model.commitSelectionMove()
-                        erasing?.let { model.edits.endErase(it) }
+                        erasing?.let {
+                            model.edits.endErase(it)
+                            if (model.hasSelection) model.clearSelection()
+                        }
                         resetGesture()
                     }
                 }
@@ -954,6 +974,17 @@ class InkCanvasView(
             val x = model.viewport.worldX(if (h < event.historySize) event.getHistoricalX(i, h) else event.getX(i))
             val y = model.viewport.worldY(if (h < event.historySize) event.getHistoricalY(i, h) else event.getY(i))
             if (!x.isFinite() || !y.isFinite()) continue
+            if (model.hasSelection && model.hitsSelection(x, y, eraseRadius)) {
+                model.edits.endErase(operation)
+                erasing = null
+                model.deleteSelection()
+                performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
+                erasingSelectionDeleted = true
+                lastX = x; lastY = y
+                cursor = lastX to lastY
+                postInvalidateOnAnimation()
+                return
+            }
             model.erase(operation, lastX, lastY, x, y, eraseRadius, contactTargets)
             lastX = x; lastY = y
         }
@@ -991,7 +1022,7 @@ class InkCanvasView(
         spaceExitTouches?.forEach { it.event.recycle() }
         spaceExitTouches?.clear()
         spaceExitTouches = null
-        if (dismissMenu) canvasMenu?.dismiss()
+        if (dismissMenu) dismissCanvasMenu()
         if (spaceInsertionY != null) {
             spaceInsertionY = null; spaceDragStart = null; fingerDevice = null
             model.cancelSpaceInsertion()
@@ -1006,7 +1037,7 @@ class InkCanvasView(
     private fun resetGesture() {
         removeCallbacks(holdLineTimer)
         holdLine = null; linePreview = null
-        pointerId = null; activeDevice = null; erasing = null; cursor = null
+        pointerId = null; activeDevice = null; erasing = null; erasingSelectionDeleted = false; cursor = null
         contactTargets = null
         model.penButton.endContact()
         model.buttonChanged()
@@ -1141,6 +1172,7 @@ class InkCanvasView(
             return
         }
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (canvasMenuVisible) { dismissCanvasMenu(); return }
             if (model.ui.value.busy || event.getToolType(event.actionIndex) != MotionEvent.TOOL_TYPE_FINGER) return
             val x = model.viewport.worldX(event.x); val y = model.viewport.worldY(event.y)
             imageResizing = resizeHandle()?.let { hypot(event.x - it.x, event.y - it.y) <= resizeHandleRadius * 2 } == true

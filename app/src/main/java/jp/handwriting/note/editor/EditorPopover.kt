@@ -3,6 +3,7 @@ package jp.handwriting.note.editor
 import jp.handwriting.note.AppMessages
 import jp.handwriting.note.R
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -14,11 +15,13 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import kotlin.math.roundToInt
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.graphics.graphicsLayer
@@ -59,7 +62,11 @@ internal fun CompactPopover(onDismiss: () -> Unit, width: Dp = 320.dp, dismissEn
     var visible by remember { mutableStateOf(false) }
     var closing by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { visible = true }
-    val progress by animateFloatAsState(if (visible) 1f else 0f, tween(140), label = AppMessages.text(R.string.popover_animation))
+    val progress by animateFloatAsState(
+        if (visible) 1f else 0f,
+        tween(160, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
+        label = AppMessages.text(R.string.popover_animation),
+    )
     val close: (() -> Unit) -> Unit = { action ->
         if (!closing) {
             closing = true; visible = false
@@ -75,9 +82,15 @@ internal fun CompactPopover(onDismiss: () -> Unit, width: Dp = 320.dp, dismissEn
     Popup(popupPositionProvider = position, onDismissRequest = { if (dismissEnabled) close(onDismiss) },
         properties = PopupProperties(focusable = true, dismissOnBackPress = true, dismissOnClickOutside = true)) {
         Box(Modifier.padding(12.dp)) {
-            Surface(Modifier.width(minOf(width, maxWidth)).heightIn(max = maxHeight).graphicsLayer {
-                alpha = progress; scaleX = 0.94f + 0.06f * progress; scaleY = scaleX
-            }, shape = RoundedCornerShape(16.dp), shadowElevation = 8.dp) {
+            Surface(
+                Modifier.width(minOf(width, maxWidth)).heightIn(max = maxHeight).graphicsLayer {
+                    alpha = progress; scaleX = 0.94f + 0.06f * progress; scaleY = scaleX
+                },
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+                shadowElevation = 10.dp,
+            ) {
                 CompositionLocalProvider(LocalPopoverExit provides close) { content() }
             }
         }
@@ -91,7 +104,7 @@ internal fun EditorPopover(title: String?, onDismiss: () -> Unit, dismissEnabled
 }, content: @Composable ColumnScope.() -> Unit) {
     CompactPopover(onDismiss, dismissEnabled = dismissEnabled) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (title != null) Text(title, style = MaterialTheme.typography.titleMedium)
+            if (title != null) Text(title, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, content = actions)
         }

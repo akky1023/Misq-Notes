@@ -20,17 +20,25 @@ internal enum class NoteSort(private val labelResource: Int) {
     fun direction(descending: Boolean) = if (this == MANUAL) this else entries[field * 2 + if (descending) 1 else 0]
     val fieldLabel get() = listOf(AppMessages.text(R.string.sort_name), AppMessages.text(R.string.sort_created), AppMessages.text(R.string.sort_updated), AppMessages.text(R.string.sort_manual))[field]
 }
+internal const val DEFAULT_GRID_COLUMNS_PORTRAIT = 4
+internal const val DEFAULT_GRID_COLUMNS_LANDSCAPE = 6
+internal val GRID_COLUMNS_RANGE = 1..10
+
 internal data class LibraryPreferences(val folders: List<NoteFolder> = emptyList(), val locations: Map<String, String> = emptyMap(),
     val grid: Boolean = true, val paper: NotePaper = NotePaper(), val suppressPenGestures: Boolean = false,
     val sorts: Map<String, NoteSort> = emptyMap(), val orders: Map<String, List<String>> = emptyMap(),
     val theme: AppThemeMode = AppThemeMode.SYSTEM, val amoled: Boolean = false,
     val strokeCache: StrokeCacheMode = StrokeCacheMode.NEARBY,
-    val previewOnRight: Boolean = false, val previewWidthDp: Float = 0f, val previewHandlePosition: Float = 0.5f) {
+    val previewOnRight: Boolean = false, val previewWidthDp: Float = 0f, val previewHandlePosition: Float = 0.5f,
+    val gridColumnsPortrait: Int = DEFAULT_GRID_COLUMNS_PORTRAIT,
+    val gridColumnsLandscape: Int = DEFAULT_GRID_COLUMNS_LANDSCAPE) {
     private val foldersById: Map<String, NoteFolder>
 
     init {
         require(previewWidthDp.isFinite() && previewWidthDp >= 0f)
         require(previewHandlePosition.isFinite() && previewHandlePosition in 0f..1f)
+        require(gridColumnsPortrait in GRID_COLUMNS_RANGE)
+        require(gridColumnsLandscape in GRID_COLUMNS_RANGE)
         require(folders.size <= 10000 && locations.size <= 100000)
         foldersById = folders.associateBy { it.id }
         val ids = foldersById.keys
@@ -110,7 +118,7 @@ internal class LibraryPreferencesFile(private val file: File) {
     fun write(value: LibraryPreferences) {
         check(file.parentFile!!.isDirectory || file.parentFile!!.mkdirs())
         val bytes = ByteArrayOutputStream().also { b -> DataOutputStream(b).use { out ->
-            out.writeInt(12); out.writeBoolean(value.grid)
+            out.writeInt(13); out.writeBoolean(value.grid)
             out.writeInt(value.paper.color); out.writeInt(value.paper.pattern.ordinal); out.writeInt(value.paper.lineColor); out.writeInt(value.paper.spacing)
             out.writeFloat(value.paper.lineWidth); out.writeBoolean(value.suppressPenGestures)
             out.writeInt(value.folders.size)
@@ -126,13 +134,15 @@ internal class LibraryPreferencesFile(private val file: File) {
             out.writeBoolean(value.previewOnRight)
             out.writeFloat(value.previewWidthDp)
             out.writeFloat(value.previewHandlePosition)
+            out.writeInt(value.gridColumnsPortrait)
+            out.writeInt(value.gridColumnsLandscape)
         } }.toByteArray()
         NoteFiles.atomicWrite(file, bytes, skipUnchanged = true)
         LibraryJson.write(File(file.parentFile, "library.json"), value)
     }
     private fun decode(bytes: ByteArray): LibraryPreferences = DataInputStream(ByteArrayInputStream(bytes)).use { input ->
         try {
-            val version = input.readInt(); require(version in 1..12); val grid = input.readBoolean()
+            val version = input.readInt(); require(version in 1..13); val grid = input.readBoolean()
             var paper = NotePaper(input.readInt(), PaperPattern.entries[input.readInt()], input.readInt(), input.readInt(), if (version >= 2) input.readFloat() else 1f)
             val suppress = version >= 2 && input.readBoolean()
             val count = input.readInt(); require(count in 0..10000)
@@ -162,9 +172,11 @@ internal class LibraryPreferencesFile(private val file: File) {
             val previewOnRight = version >= 11 && input.readBoolean()
             val previewWidth = if (version >= 12) input.readFloat() else 0f
             val previewHandlePosition = if (version >= 12) input.readFloat() else 0.5f
+            val gridColumnsPortrait = if (version >= 13) input.readInt() else DEFAULT_GRID_COLUMNS_PORTRAIT
+            val gridColumnsLandscape = if (version >= 13) input.readInt() else DEFAULT_GRID_COLUMNS_LANDSCAPE
             require(input.available() == 0)
             LibraryPreferences(folders, pairs.toMap(), grid, paper, suppress, sorts, orders, theme, amoled, strokeCache, previewOnRight,
-                previewWidth, previewHandlePosition)
+                previewWidth, previewHandlePosition, gridColumnsPortrait, gridColumnsLandscape)
         } catch (e: RuntimeException) { throw IOException("Invalid library settings", e) }
     }
 }

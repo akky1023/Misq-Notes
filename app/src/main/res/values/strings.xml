@@ -111,8 +111,11 @@
     <string name="width_slot">"太さの保存枠%1$s：%2$s"</string>
     <string name="edit_width_preset" formatted="false">"太さのテンプレートを編集"</string>
     <string name="duplicate_selection" formatted="false">"選択した要素を複製"</string>
+    <string name="copy_selection" formatted="false">"選択した要素をコピー"</string>
+    <string name="copied_selection" formatted="false">"選択した要素をコピーしました"</string>
     <string name="cut_selection" formatted="false">"選択した要素を切り取る"</string>
     <string name="paste_selection" formatted="false">"筆跡を貼り付ける"</string>
+    <string name="paste" formatted="false">"貼り付け"</string>
     <string name="stroke_clipboard_too_large" formatted="false">"選択した筆跡が大きすぎて切り取れません"</string>
     <string name="stroke_clipboard_invalid" formatted="false">"クリップボードの筆跡を読み込めません"</string>
     <string name="capture_selection" formatted="false">"選択範囲をキャプチャー"</string>
@@ -150,9 +153,9 @@
     <string name="ascending" formatted="false">"昇順"</string>
     <string name="list_view" formatted="false">"リスト表示"</string>
     <string name="grid_view" formatted="false">"グリッド表示"</string>
-    <string name="empty_library" formatted="false">"右下の＋からノートを作成できます。長押しでフォルダを作成できます。"</string>
+    <string name="empty_library" formatted="false">"右下のボタンからノートやフォルダを作成できます。"</string>
     <string name="create_folder" formatted="false">"フォルダを作成"</string>
-    <string name="create_note_description" formatted="false">"新しいノート。長押しでフォルダを作成"</string>
+    <string name="create_note_description" formatted="false">"新しいノート"</string>
     <string name="dragging_note" formatted="false">"ドラッグ中のノート"</string>
     <string name="new_note" formatted="false">"新しいノート"</string>
     <string name="rename_note" formatted="false">"ノート名変更"</string>
@@ -294,4 +297,9 @@
     <string name="draw_shapes">図形の描画</string>
     <string name="snap_shapes">スナップ機能の有効化</string>
     <string name="storage_legacy_unsupported">旧形式の保存先は直接使用できません。元データは変更していません。</string>
+    <string name="grid_max_columns">グリッド表示の最大列数</string>
+    <string name="grid_max_columns_help">画面幅に合わせて、指定した列数以下で自動調整されます。</string>
+    <string name="grid_max_columns_portrait">縦画面の最大列数</string>
+    <string name="grid_max_columns_landscape">横画面の最大列数</string>
+    <string name="grid_columns_count">%1$s列</string>
 </resources>

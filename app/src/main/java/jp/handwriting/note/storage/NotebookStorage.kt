@@ -18,7 +18,7 @@ internal data class SettingsVersion(val id: String, val local: Boolean, val fold
 internal class NotebookStorage(private val context: Context, private val directory: File, private val scope: CoroutineScope) {
     private var format3: Format3Library? = null
     private var format3Uri: Uri? = null
-    private var format3Transport: ImmutableNoteTransport? = null
+    private var format3Transport: IndexedExternalTransport? = null
     internal val usesImmutable get() = format3 != null
     @Volatile var settingsVersions: List<SettingsVersion> = emptyList()
         private set
@@ -238,11 +238,17 @@ internal class NotebookStorage(private val context: Context, private val directo
         checkNotNull(format3) { AppMessages.text(R.string.storage_legacy_unsupported) }
         finishEditSession()
         if (tree != null) {
-            val modern = PackedDocumentFiles(context.contentResolver, tree, "misq-v3").names()
-            val hasModernNotes = modern.any { it.startsWith("commit-") && !it.startsWith("commit-${Format3Library.SETTINGS_ID}-") }
-            val oldNotes = PackedDocumentFiles(context.contentResolver, tree, "inkdata").names()
-            val oldPacked = PackedDocumentFiles(context.contentResolver, tree, "packed-v1").names()
-            check(hasModernNotes || (oldNotes.none { it.endsWith(".misq") } && oldPacked.isEmpty())) {
+            val remoteRoot = PackedDocumentDirectory(context.contentResolver, tree)
+            val hasV4Notes = remoteRoot.hasChildDirectory(IndexedExternalTransport.DIRECTORY_NAME) &&
+                remoteRoot.directory(IndexedExternalTransport.DIRECTORY_NAME).directory("notes").childDirectories()
+                    .any { it != Format3Library.SETTINGS_ID }
+            // Never bulk-list a legacy misq-v3 directory (it can exceed ExternalStorageProvider's heap limit).
+            val hasModern = hasV4Notes || remoteRoot.hasChildDirectory("misq-v3")
+            val oldNotes = if (hasModern || !remoteRoot.hasChildDirectory("inkdata")) emptySet()
+                else PackedDocumentFiles(context.contentResolver, tree, "inkdata").names()
+            val oldPacked = if (hasModern || !remoteRoot.hasChildDirectory("packed-v1")) emptySet()
+                else PackedDocumentFiles(context.contentResolver, tree, "packed-v1").names()
+            check(hasModern || (oldNotes.none { it.endsWith(".misq") } && oldPacked.isEmpty())) {
                 AppMessages.text(R.string.storage_legacy_unsupported)
             }
         }
@@ -343,8 +349,11 @@ internal class NotebookStorage(private val context: Context, private val directo
         }
         val tree = uri ?: return
         val transport = synchronized(this) {
-            format3Transport ?: ImmutableNoteTransport(store, PackedDocumentFiles(context.contentResolver, tree, "misq-v3"))
-                .also { format3Transport = it }
+            format3Transport ?: IndexedExternalTransport(
+                store,
+                PackedDocumentDirectory(context.contentResolver, tree, IndexedExternalTransport.DIRECTORY_NAME),
+                File(directory, "format3-sync-staging"),
+            ).also { format3Transport = it }
         }
         if (!incoming) transport.publishAll(roots)
         else transport.withInventorySnapshot {
@@ -405,6 +414,9 @@ internal class NotebookStorage(private val context: Context, private val directo
                         }
                         blockedByRemoteChange = true
                     }
+                }
+                if (!blockedByRemoteChange) {
+                    runCatching { transport.pruneObsolete() }
                 }
             }
         }

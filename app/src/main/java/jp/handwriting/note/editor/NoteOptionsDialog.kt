@@ -5,6 +5,7 @@ import jp.handwriting.note.R
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -14,7 +15,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -80,29 +84,97 @@ internal fun NoteOptionsDialog(model: EditorViewModel, id: String, title: String
     EditorPopover(onDismiss = onDismiss, dismissEnabled = !busy, title = null, content = {
         HideDialogStatusBar()
         val close = LocalPopoverExit.current
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             onBackground?.let { open ->
-                Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(12.dp)).clickable(enabled = !busy, onClick = { close(open) }),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text(AppMessages.text(R.string.note_background), Modifier.weight(1f))
-                    Icon(ToolbarIcons.ChevronRight, AppMessages.text(R.string.open_note_background))
+                Surface(
+                    onClick = { close(open) },
+                    enabled = !busy,
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 50.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(ToolbarIcons.Paper, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+                        Text(AppMessages.text(R.string.note_background), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium))
+                        Icon(ToolbarIcons.ChevronRight, AppMessages.text(R.string.open_note_background), Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                IconButton(enabled = !busy, onClick = { export(NoteExportFormat.PDF) }, modifier = Modifier.size(56.dp)) {
-                    Icon(ToolbarIcons.Pdf, AppMessages.text(R.string.export_pdf), Modifier.size(32.dp), tint = MaterialTheme.colorScheme.error)
-                }
-                IconButton(enabled = !busy, onClick = { export(NoteExportFormat.PNG) }, modifier = Modifier.size(56.dp)) {
-                    Icon(ToolbarIcons.Image, AppMessages.text(R.string.export_png), Modifier.size(32.dp), tint = MaterialTheme.colorScheme.primary)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ExportFormatTile(
+                    icon = ToolbarIcons.Pdf,
+                    label = "PDF",
+                    description = AppMessages.text(R.string.export_pdf),
+                    tint = MaterialTheme.colorScheme.error,
+                    enabled = !busy,
+                    modifier = Modifier.weight(1f),
+                    onClick = { export(NoteExportFormat.PDF) },
+                )
+                ExportFormatTile(
+                    icon = ToolbarIcons.Image,
+                    label = "PNG",
+                    description = AppMessages.text(R.string.export_png),
+                    tint = MaterialTheme.colorScheme.primary,
+                    enabled = !busy,
+                    modifier = Modifier.weight(1f),
+                    onClick = { export(NoteExportFormat.PNG) },
+                )
+            }
+            Surface(
+                onClick = ::exportNotebook,
+                enabled = !busy,
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(ToolbarIcons.Save, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+                    Text(AppMessages.text(R.string.export_notebook_file), style = MaterialTheme.typography.labelLarge)
                 }
             }
-            if (busy) CircularProgressIndicator(Modifier.size(24.dp))
-            TextButton(enabled = !busy, onClick = ::exportNotebook) { Text(AppMessages.text(R.string.export_notebook_file)) }
-            if (success) Text(AppMessages.text(R.string.export_complete))
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            if (busy) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+            if (success) Text(AppMessages.text(R.string.export_complete), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         }
     }, actions = {
         val close = LocalPopoverExit.current
         TextButton(enabled = !busy, onClick = { close(onDismiss) }) { Text(AppMessages.text(R.string.close)) }
     })
+}
+
+@Composable
+private fun ExportFormatTile(
+    icon: ImageVector,
+    label: String,
+    description: String,
+    tint: Color,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+    ) {
+        Column(
+            Modifier.padding(vertical = 12.dp, horizontal = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(icon, description, Modifier.size(26.dp), tint = tint)
+            Text(label, style = MaterialTheme.typography.labelLarge)
+        }
+    }
 }

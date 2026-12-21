@@ -236,6 +236,29 @@ class ImmutableNoteStoreTest {
         assertEquals(base.pages, compact.pages)
     }
 
+    @Test fun squashEditSessionRetainsOpeningBodyWhenUndoneStrokeReencodesDifferently() {
+        val store = ImmutableNoteStore(temp.newFolder())
+        val noteId = UUID.randomUUID().toString()
+        val info = NoteInfo(noteId, "UndoReencode", 1, 1)
+        val original = StrokeRef(1, UUID.randomUUID().toString())
+        val added = StrokeRef(2, UUID.randomUUID().toString())
+        val placement = StrokePlacement(20f, 20f, 30f)
+        val originalBytes = byteArrayOf(1, 2, 3)
+        val reencodedBytes = byteArrayOf(1, 2, 3, 4)
+        val base = store.edit(store.create(info), info, 2, emptySet(), listOf(original to (placement to originalBytes)))
+        val deleted = store.edit(base, info.copy(updatedAt = 2), 2, setOf(original.id), emptyList())
+        val undoneOnly = store.edit(deleted, info.copy(updatedAt = 3), 2, emptySet(), listOf(original to (placement to reencodedBytes)))
+        assertEquals(base.id, store.squashEditSession(base, undoneOnly).id)
+
+        val undoneWithNew = store.edit(undoneOnly, info.copy(updatedAt = 4), 3, emptySet(), listOf(
+            original to (placement to reencodedBytes),
+            added to (placement to byteArrayOf(9, 9)),
+        ))
+        val compact = store.squashEditSession(base, undoneWithNew)
+        store.verify(compact)
+        assertArrayEquals(originalBytes, store.read(compact, listOf(original)).single().second)
+    }
+
     @Test fun metadataCloseDiscardsInvalidDraftPreviewAndRepairsTheBackupAfterInterruption() {
         val store = ImmutableNoteStore(temp.newFolder())
         val noteId = UUID.randomUUID().toString()
