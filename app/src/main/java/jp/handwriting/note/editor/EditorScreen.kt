@@ -12,6 +12,7 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -173,10 +174,11 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
                         else -> 12.dp
                     })
                         .semantics { contentDescription = AppMessages.text(R.string.zoom_level, zoomPercent) },
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.9f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
                 ) {
-                    Text("$zoomPercent%", Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    Text("$zoomPercent%", Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                         style = MaterialTheme.typography.labelMedium)
                 }
                 AnimatedVisibility(zoomNotice, Modifier.align(Alignment.Center), enter = fadeIn(tween(80)), exit = fadeOut(tween(200))) {
@@ -207,9 +209,16 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
                     }
                     }
                 }
-                Surface(Modifier.align(Alignment.TopStart)
-                    .padding(start = if (library.value.previewOnRight) 0.dp else previewWidth)
-                    .padding(8.dp), shape = RoundedCornerShape(28.dp), shadowElevation = 3.dp) {
+                Surface(
+                    Modifier.align(Alignment.TopStart)
+                        .padding(start = if (library.value.previewOnRight) 0.dp else previewWidth)
+                        .padding(8.dp),
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+                    tonalElevation = 3.dp,
+                    shadowElevation = 4.dp,
+                ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = onNotes, modifier = Modifier.semantics { contentDescription = AppMessages.text(R.string.back_to_notes) }) {
                             Icon(ToolbarIcons.Back, null)

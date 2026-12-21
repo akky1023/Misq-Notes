@@ -202,10 +202,10 @@ internal fun FloatingEditorToolbar(
             .offset { animatedOffset }
             .editorPopoverAnchor { popoverAnchor = it }
             .onSizeChanged { window = it }
-            .shadow(8.dp, if (minimized) CircleShape else RoundedCornerShape(12.dp), clip = false)
+            .shadow(8.dp, if (minimized) CircleShape else RoundedCornerShape(16.dp), clip = false)
             .animateContentSize(animationSpec = spring(dampingRatio = 1f, stiffness = 450f))
             .then(if (minimized) Modifier.size(96.dp) else if (verticalLayout) Modifier.widthIn(max = 84.dp).heightIn(max = 400.dp) else Modifier.widthIn(max = 340.dp).fillMaxWidth())
-            .clip(if (minimized) CircleShape else RoundedCornerShape(12.dp))
+            .clip(if (minimized) CircleShape else RoundedCornerShape(16.dp))
             .semantics { contentDescription = AppMessages.text(R.string.toolbar_description) }
             .systemGestureExclusion()
             .pointerInput(travelX, travelY) {
@@ -219,8 +219,10 @@ internal fun FloatingEditorToolbar(
                     vertical = (vertical + delta.y / maxOf(1, travelY, area.height / 2)).coerceIn(0f, 1f)
                 }
             }.then(if (minimized) Modifier.clickable { reopen() } else Modifier),
-            shape = if (minimized) CircleShape else RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surface, tonalElevation = 3.dp, shadowElevation = 0.dp) {
+            shape = if (minimized) CircleShape else RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+            tonalElevation = 3.dp, shadowElevation = 0.dp) {
             if (minimized) Box(contentAlignment = Alignment.Center) {
                 Icon(ToolbarIcons.Pen, AppMessages.text(R.string.open_toolbar), Modifier.size(40.dp))
             } else if (verticalLayout) {

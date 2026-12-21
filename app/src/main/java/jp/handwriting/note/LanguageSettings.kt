@@ -1,9 +1,7 @@
 package jp.handwriting.note
 
-import jp.handwriting.note.AppMessages
-import jp.handwriting.note.R
-
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,18 +22,23 @@ internal fun LanguageSettings() {
         AppLanguage.ENGLISH -> "English"
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(AppMessages.text(R.string.language), Modifier.weight(1f))
+        Text(AppMessages.text(R.string.language), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
         Box {
-            TextButton(onClick = { menu = true }) {
-                Text(label(selected)); Icon(ToolbarIcons.Expand, null, Modifier.padding(start = 8.dp))
-            }
-            DropdownMenu(menu, { menu = false }) {
-                AppLanguage.entries.forEach { language -> DropdownMenuItem({ Text(label(language)) }, {
-                    menu = false
-                    runCatching { AppLanguages.select(context, language) }.onFailure { error = AppMessages.text(R.string.language_change_failed, it.localizedMessage) }
-                }) }
+            SettingsDropdownChip(text = label(selected), onClick = { menu = true })
+            DropdownMenu(menu, { menu = false }, shape = RoundedCornerShape(14.dp), containerColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                AppLanguage.entries.forEach { language ->
+                    DropdownMenuItem(
+                        text = { Text(label(language)) },
+                        onClick = {
+                            menu = false
+                            runCatching { AppLanguages.select(context, language) }
+                                .onFailure { error = AppMessages.text(R.string.language_change_failed, it.localizedMessage) }
+                        },
+                        trailingIcon = { if (selected == language) Icon(ToolbarIcons.Check, null, tint = MaterialTheme.colorScheme.primary) },
+                    )
+                }
             }
         }
     }
-    error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
 }
