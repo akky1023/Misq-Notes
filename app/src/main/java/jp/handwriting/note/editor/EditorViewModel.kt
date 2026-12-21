@@ -1438,6 +1438,12 @@ class EditorViewModel : ViewModel() {
         }
     }
     internal fun pasteAtViewportCenter() {
+        pasteAt(
+            worldX = (viewport.position.left + viewport.right) / 2f,
+            worldY = (viewport.position.top + viewport.bottom) / 2f,
+        )
+    }
+    internal fun pasteAt(worldX: Float, worldY: Float) {
         val clipboard = strokeClipboard ?: return
         val noteId = mutableWorkspace.value.current?.id ?: return
         if (!clipboardAvailable.value || mutableWorkspace.value.working || mutableUi.value.busy) return
@@ -1453,12 +1459,10 @@ class EditorViewModel : ViewModel() {
                     }
                 }
                 if (mutableWorkspace.value.current?.id != noteId) return@launch
-                val centerX = (viewport.position.left + viewport.right) / 2f
-                val centerY = (viewport.position.top + viewport.bottom) / 2f
                 val pasted = withContext(Dispatchers.Default) {
                     val bounds = NoteExport.selectionBounds(strokes)
-                    val left = (centerX - bounds.width() / 2f).coerceIn(0f, maxOf(0f, Viewport.WIDTH - bounds.width()))
-                    val top = (centerY - bounds.height() / 2f).coerceAtLeast(0f)
+                    val left = (worldX - bounds.width() / 2f).coerceIn(0f, maxOf(0f, Viewport.WIDTH - bounds.width()))
+                    val top = (worldY - bounds.height() / 2f).coerceAtLeast(0f)
                     strokes.map { it.translated(left - bounds.left, top - bounds.top) }
                 }
                 if (mutableWorkspace.value.current?.id == noteId) selectAddedStrokes(pasted)

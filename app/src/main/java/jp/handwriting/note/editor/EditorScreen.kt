@@ -60,6 +60,8 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
     val previewFraction = previewSwipeFraction ?: animatedPreviewFraction
     var optionsAnchor by remember { mutableStateOf<IntRect?>(null) }
     var toolbarDock by remember { mutableStateOf(ToolbarDock(0.5f, 0f, DockEdge.TOP)) }
+    var canvasView by remember { mutableStateOf<InkCanvasView?>(null) }
+    var canvasMenu by remember(workspace.current?.id) { mutableStateOf<CanvasMenuRequest?>(null) }
     val context = LocalContext.current
     val backGuard = remember { BackPressGuard() }
     var backNotice by remember { mutableStateOf<Toast?>(null) }
@@ -72,7 +74,17 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
         }
     }
     DisposableEffect(Unit) { onDispose { backNotice?.cancel() } }
-    BackHandler(enabled = !paperDialog && !optionsDialog) {
+    LaunchedEffect(optionsDialog, paperDialog, previewVisible) {
+        if (optionsDialog || paperDialog || previewVisible) {
+            canvasView?.dismissCanvasMenu()
+            canvasMenu = null
+        }
+    }
+    BackHandler(enabled = canvasMenu != null) {
+        canvasView?.dismissCanvasMenu()
+        canvasMenu = null
+    }
+    BackHandler(enabled = !paperDialog && !optionsDialog && canvasMenu == null) {
         if (library.value.suppressPenGestures && penNavigationActive) { backNotice?.cancel(); backGuard.reset() }
         else if (backGuard.confirm(SystemClock.elapsedRealtime())) { backNotice?.cancel(); onNotes() }
         else {
@@ -96,10 +108,24 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
                     end = if (library.value.previewOnRight) previewWidth else 0.dp,
                 )) {
                     AndroidView(
-                        factory = { InkCanvasView(it, model, onInitialInkPreparing = { preparing -> initialInkPreparing = preparing }).also(onCanvas) },
+                        factory = {
+                            InkCanvasView(
+                                it,
+                                model,
+                                onInitialInkPreparing = { preparing -> initialInkPreparing = preparing },
+                                onCanvasMenu = { canvasMenu = it },
+                            ).also { view ->
+                                canvasView = view
+                                onCanvas(view)
+                            }
+                        },
                         modifier = Modifier.fillMaxSize(),
                         onReset = null,
-                        onRelease = onCanvasDisposed,
+                        onRelease = {
+                            if (canvasView === it) canvasView = null
+                            canvasMenu = null
+                            onCanvasDisposed(it)
+                        },
                     )
                     Box(Modifier.fillMaxSize()) {
                         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 36.dp) {
@@ -129,6 +155,17 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
                         }
                     }
                     SelectionClipboard(model, selection)
+                    CanvasLongPressMenu(
+                        request = canvasMenu,
+                        canPaste = clipboardAvailable,
+                        pasteEnabled = !ui.busy && !workspace.working,
+                        onInsertSpace = { worldY -> canvasView?.startSpaceInsertion(worldY) },
+                        onPaste = { worldX, worldY -> model.pasteAt(worldX, worldY) },
+                        onDismiss = {
+                            canvasView?.dismissCanvasMenu()
+                            canvasMenu = null
+                        },
+                    )
                 if (zoomPercent != 100) Surface(
                     Modifier.align(Alignment.BottomStart).padding(start = 12.dp, bottom = when {
                         toolbarDock.edge == DockEdge.CORNER && toolbarDock.x == 0f && toolbarDock.y == 1f -> 120.dp
@@ -176,13 +213,6 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = onNotes, modifier = Modifier.semantics { contentDescription = AppMessages.text(R.string.back_to_notes) }) {
                             Icon(ToolbarIcons.Back, null)
-                        }
-                        if (clipboardAvailable) IconButton(
-                            onClick = model::pasteAtViewportCenter,
-                            enabled = !ui.busy && !workspace.working,
-                            modifier = Modifier.semantics { contentDescription = AppMessages.text(R.string.paste_selection) },
-                        ) {
-                            Icon(ToolbarIcons.Paste, null)
                         }
                         IconButton(onClick = { optionsDialog = true }, modifier = Modifier.editorPopoverAnchor { optionsAnchor = it }.semantics { contentDescription = AppMessages.text(R.string.note_settings) }) {
                             Icon(ToolbarIcons.Settings, null)

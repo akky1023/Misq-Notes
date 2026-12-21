@@ -200,6 +200,11 @@ internal object ToolbarIcons {
     }
     val ArrowUp by icon("ArrowUp") { moveTo(12f, 20f); lineTo(12f, 4f); moveTo(5f, 11f); lineTo(12f, 4f); lineTo(19f, 11f) }
     val ArrowDown by icon("ArrowDown") { moveTo(12f, 4f); lineTo(12f, 20f); moveTo(5f, 13f); lineTo(12f, 20f); lineTo(19f, 13f) }
+    val InsertSpace by icon("InsertSpace") {
+        moveTo(4f, 12f); lineTo(20f, 12f)
+        moveTo(8.5f, 7.5f); lineTo(12f, 4f); lineTo(15.5f, 7.5f)
+        moveTo(8.5f, 16.5f); lineTo(12f, 20f); lineTo(15.5f, 16.5f)
+    }
 
     private fun icon(name: String, cap: StrokeCap = StrokeCap.Round, draw: PathBuilder.() -> Unit) = lazy {
         ImageVector.Builder(

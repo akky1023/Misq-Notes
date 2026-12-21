@@ -18,7 +18,6 @@ import android.graphics.Picture
 import android.graphics.DashPathEffect
 import android.graphics.RectF
 import android.graphics.Rect
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -26,10 +25,7 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.Gravity
 import android.widget.FrameLayout
-import android.widget.PopupWindow
-import android.widget.TextView
 import android.widget.Toast
 import androidx.ink.brush.Brush
 import androidx.ink.brush.InputToolType
@@ -47,6 +43,7 @@ class InkCanvasView(
     private val useTileCache: Boolean = true,
     private val prepareInitialInk: Boolean = true,
     private val onInitialInkPreparing: (Boolean) -> Unit = {},
+    private val onCanvasMenu: (CanvasMenuRequest?) -> Unit = {},
 ) : FrameLayout(context) {
     private val strokeToView = Matrix()
     private val viewToStroke = Matrix()
@@ -551,7 +548,7 @@ class InkCanvasView(
     private var longPressPoint: WorldPoint? = null
     private var longPressWorldY = 0f
     private var longPressPointerId = 0
-    private var canvasMenu: PopupWindow? = null
+    private var canvasMenuVisible = false
     private var spaceInsertionY: Float? = null
     private var spaceDragStart: Float? = null
     private var spaceDragOffset = 0f
@@ -619,7 +616,7 @@ class InkCanvasView(
                 model.beginSelectionGesture()
                 performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
                 completed.invalidate(); invalidate()
-            } else showCanvasMenu(point, y)
+            } else showCanvasMenu(point, x, y)
         }
     }
 
@@ -629,35 +626,27 @@ class InkCanvasView(
         longPressPoint = null
     }
 
-    private fun showCanvasMenu(point: WorldPoint, y: Float) {
-        canvasMenu?.dismiss()
-        val label = TextView(context).apply {
-            text = AppMessages.text(R.string.insert_space)
-            textSize = 16f
-            setTextColor(Color.rgb(32, 43, 51))
-            val padding = (16 * resources.displayMetrics.density).toInt()
-            setPadding(padding, padding, padding, padding)
-            setBackgroundColor(Color.WHITE)
-        }
-        val popup = PopupWindow(label, LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, true).apply {
-            setBackgroundDrawable(GradientDrawable().apply { setColor(Color.WHITE) })
-            elevation = 8 * resources.displayMetrics.density
-            isOutsideTouchable = true
-        }
-        label.setOnClickListener {
-            popup.dismiss()
-            model.prepareSpaceInsertion(y) { prepared -> if (prepared) {
+    private fun showCanvasMenu(point: WorldPoint, worldX: Float, worldY: Float) {
+        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+        canvasMenuVisible = true
+        onCanvasMenu(CanvasMenuRequest(point.x, point.y, worldX, worldY))
+    }
+
+    internal fun dismissCanvasMenu() {
+        if (!canvasMenuVisible) return
+        canvasMenuVisible = false
+        onCanvasMenu(null)
+    }
+
+    internal fun startSpaceInsertion(y: Float) {
+        dismissCanvasMenu()
+        model.prepareSpaceInsertion(y) { prepared ->
+            if (prepared) {
                 spaceInsertionY = y
                 Toast.makeText(context, AppMessages.text(R.string.insert_space_drag), Toast.LENGTH_LONG).show()
                 invalidate()
-            } else Toast.makeText(context, AppMessages.text(R.string.insert_space_empty), Toast.LENGTH_SHORT).show() }
+            } else Toast.makeText(context, AppMessages.text(R.string.insert_space_empty), Toast.LENGTH_SHORT).show()
         }
-        popup.setOnDismissListener { if (canvasMenu === popup) canvasMenu = null }
-        canvasMenu = popup
-        val location = IntArray(2)
-        getLocationOnScreen(location)
-        popup.showAtLocation(this, Gravity.TOP or Gravity.LEFT,
-            location[0] + point.x.toInt(), location[1] + point.y.toInt())
     }
     private var lasso: MutableList<WorldPoint>? = null
     private var lassoMode = LassoMode.FREE
@@ -852,6 +841,7 @@ class InkCanvasView(
             return true
         }
         if (spaceInsertionY != null) cancelGesture()
+        if (canvasMenuVisible) dismissCanvasMenu()
         finishFingerGesture(canceled = true)
         // Some tablets deliver palm and pen as separate devices, both with pointer ID 0.
         if (activeDevice != null && event.deviceId != activeDevice) return true
@@ -991,7 +981,7 @@ class InkCanvasView(
         spaceExitTouches?.forEach { it.event.recycle() }
         spaceExitTouches?.clear()
         spaceExitTouches = null
-        if (dismissMenu) canvasMenu?.dismiss()
+        if (dismissMenu) dismissCanvasMenu()
         if (spaceInsertionY != null) {
             spaceInsertionY = null; spaceDragStart = null; fingerDevice = null
             model.cancelSpaceInsertion()
@@ -1141,6 +1131,7 @@ class InkCanvasView(
             return
         }
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (canvasMenuVisible) { dismissCanvasMenu(); return }
             if (model.ui.value.busy || event.getToolType(event.actionIndex) != MotionEvent.TOOL_TYPE_FINGER) return
             val x = model.viewport.worldX(event.x); val y = model.viewport.worldY(event.y)
             imageResizing = resizeHandle()?.let { hypot(event.x - it.x, event.y - it.y) <= resizeHandleRadius * 2 } == true
