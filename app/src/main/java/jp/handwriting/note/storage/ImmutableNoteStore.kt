@@ -1,11 +1,14 @@
 package jp.handwriting.note.storage
 
 import java.io.*
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.Collections
 import java.util.UUID
+import java.util.zip.Deflater
+import java.util.zip.Inflater
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -86,8 +89,8 @@ internal class ImmutableNoteStore(
     private val appendedPages = object : LinkedHashMap<String, AppendedPage>(4, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, AppendedPage>?) = size > 4
     }
-    private data class PackRecord(val offset: Long, val size: Int)
-    private data class PackIndex(val length: Long, val records: Map<String, PackRecord>)
+    private data class PackRecord(val offset: Long, val payloadSize: Int, val headerIndex: Int = -1)
+    private data class PackIndex(val length: Long, val records: Map<String, PackRecord>, val headers: List<ByteArray> = emptyList())
     private val packIndexes = object : LinkedHashMap<String, PackIndex>(8, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PackIndex>?) = size > 8
     }
@@ -210,10 +213,63 @@ internal class ImmutableNoteStore(
         require(objectFile(id).length() <= MAX_METADATA_BYTES) { "Storage metadata exceeds supported size" }
         return decodeMetadata(objectBytes(id), kind)
     }
+    private fun decodeMetadataJson(bytes: ByteArray): JSONObject {
+        val plain = if (bytes.size >= 4 && ByteBuffer.wrap(bytes, 0, 4).int == METADATA_MAGIC) {
+            decompressMetadata(bytes)
+        } else bytes
+        return JSONObject(String(plain, Charsets.UTF_8))
+    }
     private fun decodeMetadata(bytes: ByteArray, kind: String): JSONObject =
-        JSONObject(String(bytes, Charsets.UTF_8)).also {
+        decodeMetadataJson(bytes).also {
             require(it.getInt("format") == 3 && it.getInt("minReader") == 3 && it.getInt("minWriter") == 3 && it.getString("kind") == kind) { "Unsupported storage format" }
         }
+    private fun compressMetadata(raw: ByteArray): ByteArray {
+        val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+        return try {
+            val out = ByteArrayOutputStream(raw.size / 2 + 16)
+            out.write((METADATA_MAGIC ushr 24) and 0xFF)
+            out.write((METADATA_MAGIC ushr 16) and 0xFF)
+            out.write((METADATA_MAGIC ushr 8) and 0xFF)
+            out.write(METADATA_MAGIC and 0xFF)
+            deflater.setInput(raw)
+            deflater.finish()
+            val buffer = ByteArray(4096)
+            while (!deflater.finished()) {
+                val n = deflater.deflate(buffer)
+                if (n == 0 && deflater.needsInput()) break
+                out.write(buffer, 0, n)
+            }
+            val compressed = out.toByteArray()
+            if (compressed.size < raw.size) compressed else raw
+        } finally {
+            deflater.end()
+        }
+    }
+    private fun decompressMetadata(bytes: ByteArray): ByteArray {
+        val inflater = Inflater(true)
+        return try {
+            inflater.setInput(bytes, 4, bytes.size - 4)
+            val out = ByteArrayOutputStream(minOf(bytes.size * 3, MAX_METADATA_BYTES))
+            val buffer = ByteArray(4096)
+            var total = 0
+            while (!inflater.finished()) {
+                val n = inflater.inflate(buffer)
+                if (n == 0) {
+                    if (inflater.needsInput() || inflater.needsDictionary()) throw IOException("Truncated compressed metadata")
+                    break
+                }
+                total += n
+                require(total <= MAX_METADATA_BYTES) { "Storage metadata exceeds supported size" }
+                out.write(buffer, 0, n)
+            }
+            if (inflater.remaining != 0) throw IOException("Trailing bytes in compressed metadata")
+            out.toByteArray()
+        } catch (error: java.util.zip.DataFormatException) {
+            throw IOException("Damaged compressed metadata", error)
+        } finally {
+            inflater.end()
+        }
+    }
     private fun envelope(kind: String) = JSONObject().put("format", 3).put("minReader", 3).put("minWriter", 3).put("kind", kind)
     private fun canonical(value: Any?): String = when (value) {
         null, JSONObject.NULL -> "null"
@@ -225,8 +281,10 @@ internal class ImmutableNoteStore(
         else -> error("Unsupported storage value")
     }
     private fun putJson(json: JSONObject): String {
-        val bytes = canonical(json).toByteArray(Charsets.UTF_8)
-        require(bytes.size <= MAX_METADATA_BYTES) { "Storage metadata exceeds supported size; previous state has been retained" }
+        val raw = canonical(json).toByteArray(Charsets.UTF_8)
+        require(raw.size <= MAX_METADATA_BYTES) { "Storage metadata exceeds supported size; previous state has been retained" }
+        val threshold = if (json.optString("kind") == "root") ROOT_COMPRESS_THRESHOLD else METADATA_COMPRESS_THRESHOLD
+        val bytes = if (raw.size >= threshold) compressMetadata(raw) else raw
         return put(bytes)
     }
     private fun strings(array: JSONArray) = List(array.length()) { array.getString(it) }
@@ -498,18 +556,117 @@ internal class ImmutableNoteStore(
     private fun uniqueBodies(rows: List<Row>): Map<String, Body> = rows.associate { it.ref.storageId to it.body }.also {
         require(it.size == rows.size) { "Duplicate stroke storage ID" }
     }
+    private class ByteArrayKey(val bytes: ByteArray) {
+        private val hash = bytes.contentHashCode()
+        override fun hashCode(): Int = hash
+        override fun equals(other: Any?): Boolean = other is ByteArrayKey && bytes.contentEquals(other.bytes)
+    }
+
+    private fun inkBrushHeaderLength(bytes: ByteArray): Int {
+        if (bytes.size < 28) return 0
+        val buf = ByteBuffer.wrap(bytes)
+        if (buf.int != INK_HEADER) return 0
+        val version = buf.int
+        val kind = buf.int
+        if (version !in 1..7 || kind !in 1..8) return 0
+        when (kind) {
+            1, 2, 3 -> {}
+            4 -> if (buf.remaining() < 8) return 0 else buf.position(buf.position() + 8)
+            5, 6, 7, 8 -> {
+                if (buf.remaining() < 8) return 0
+                val type = buf.int
+                buf.int // minimumPercent
+                when (type) {
+                    0 -> if (buf.remaining() < 4) return 0 else buf.position(buf.position() + 4)
+                    1 -> if (buf.remaining() < 16) return 0 else buf.position(buf.position() + 16)
+                    2, 3 -> {
+                        if (buf.remaining() < 4) return 0
+                        val count = buf.int
+                        if (count !in 2..101) return 0
+                        val needed = count * 8
+                        if (buf.remaining() < needed) return 0
+                        buf.position(buf.position() + needed)
+                    }
+                    4 -> {
+                        if (buf.remaining() < 4) return 0
+                        val count = buf.int
+                        if (count !in 2..101) return 0
+                        val needed = count * 20
+                        if (buf.remaining() < needed) return 0
+                        buf.position(buf.position() + needed)
+                    }
+                    else -> return 0
+                }
+            }
+        }
+        // color (4) + size (4) + epsilon (4)
+        if (buf.remaining() <= 12) return 0
+        buf.position(buf.position() + 12)
+        return buf.position()
+    }
+
     private fun pack(records: Map<String, ByteArray>): Map<String, Body> {
+        val dictMap = LinkedHashMap<ByteArrayKey, Int>()
+        val dict = mutableListOf<ByteArray>()
+        val recordHeaders = HashMap<String, Pair<Int, Int>>(records.size)
+        var savedBytes = 0L
+        if (records.size >= 2) {
+            for ((id, bytes) in records) {
+                val headerLen = inkBrushHeaderLength(bytes)
+                if (headerLen > 0) {
+                    val key = ByteArrayKey(bytes.copyOf(headerLen))
+                    val existing = dictMap[key]
+                    val index = if (existing != null) {
+                        savedBytes += headerLen - 4
+                        existing
+                    } else {
+                        val next = dict.size
+                        dictMap[key] = next
+                        dict.add(key.bytes)
+                        savedBytes -= 8
+                        next
+                    }
+                    recordHeaders[id] = index to headerLen
+                } else {
+                    savedBytes -= 4
+                }
+            }
+        }
+        val useDictionary = dict.isNotEmpty() && savedBytes > 16L
+
         val temporary = File(objects, ".pack-${UUID.randomUUID()}")
         val id = try {
-        FileOutputStream(temporary).use { raw -> DataOutputStream(raw).also { out ->
-            out.writeInt(PACK_MAGIC); out.writeInt(records.size)
-            records.forEach { (id, bytes) -> uuid(id); require(bytes.size in 1..MAX_RECORD); out.writeUTF(id); out.writeInt(bytes.size); out.write(bytes) }
-            out.flush(); raw.fd.sync()
-        } }
-        val name = "o-${ContentHash.digest(temporary)}"; val target = objectFile(name)
-        if (target.exists()) check(ContentHash.digest(target) == name.removePrefix("o-"))
-        else { Files.move(temporary.toPath(), target.toPath(), ATOMIC_MOVE); syncObjectDirectory() }
-        name
+            FileOutputStream(temporary).use { raw -> DataOutputStream(raw).also { out ->
+                if (useDictionary) {
+                    out.writeInt(PACK_MAGIC_V2)
+                    out.writeInt(dict.size)
+                    dict.forEach { header -> out.writeInt(header.size); out.write(header) }
+                    out.writeInt(records.size)
+                    records.forEach { (recId, bytes) ->
+                        uuid(recId); require(bytes.size in 1..MAX_RECORD)
+                        val split = recordHeaders[recId]
+                        out.writeUTF(recId)
+                        if (split != null) {
+                            val (dictIndex, headerLen) = split
+                            out.writeInt(dictIndex)
+                            out.writeInt(bytes.size - headerLen)
+                            out.write(bytes, headerLen, bytes.size - headerLen)
+                        } else {
+                            out.writeInt(-1)
+                            out.writeInt(bytes.size)
+                            out.write(bytes)
+                        }
+                    }
+                } else {
+                    out.writeInt(PACK_MAGIC); out.writeInt(records.size)
+                    records.forEach { (recId, bytes) -> uuid(recId); require(bytes.size in 1..MAX_RECORD); out.writeUTF(recId); out.writeInt(bytes.size); out.write(bytes) }
+                }
+                out.flush(); raw.fd.sync()
+            } }
+            val name = "o-${ContentHash.digest(temporary)}"; val target = objectFile(name)
+            if (target.exists()) check(ContentHash.digest(target) == name.removePrefix("o-"))
+            else { Files.move(temporary.toPath(), target.toPath(), ATOMIC_MOVE); syncObjectDirectory() }
+            name
         } finally { temporary.delete() }
         return records.mapValues { (_, bytes) -> Body(id, bytes.size, ContentHash.digest(bytes)) }
     }
@@ -554,40 +711,58 @@ internal class ImmutableNoteStore(
             }
         }
 
-        private fun body(size: Int, ref: Body): ByteArray {
-            require(ref.size == size)
-            return ByteArray(size).also {
-                input.readFully(it)
-                require(ContentHash.digest(it) == ref.hash)
+        private fun body(payloadSize: Int, header: ByteArray?, ref: Body): ByteArray {
+            val totalSize = (header?.size ?: 0) + payloadSize
+            require(ref.size == totalSize)
+            return ByteArray(totalSize).also { out ->
+                val offset = if (header != null) {
+                    System.arraycopy(header, 0, out, 0, header.size)
+                    header.size
+                } else 0
+                input.readFully(out, offset, payloadSize)
+                require(ContentHash.digest(out) == ref.hash)
             }
         }
 
         fun scan(requested: Map<String, Body>, result: MutableMap<String, ByteArray>, cacheIndex: Boolean): PackIndex? {
-            require(input.readInt() == PACK_MAGIC)
+            var position = 0L
+            val counting = object : FilterInputStream(input) {
+                override fun read(): Int = super.read().also { if (it >= 0) position++ }
+                override fun read(bytes: ByteArray, offset: Int, length: Int): Int =
+                    super.read(bytes, offset, length).also { if (it > 0) position += it }
+            }
+            if (cacheIndex) input = DataInputStream(counting)
+            val magic = input.readInt()
+            require(magic == PACK_MAGIC || magic == PACK_MAGIC_V2)
+            val headers = if (magic == PACK_MAGIC_V2) {
+                val dictCount = input.readInt()
+                require(dictCount in 0..65536)
+                List(dictCount) {
+                    val headerSize = input.readInt()
+                    require(headerSize in 1..MAX_BRUSH_HEADER_BYTES)
+                    ByteArray(headerSize).also(input::readFully)
+                }
+            } else emptyList()
             val count = input.readInt()
             require(count in 1..1_000_000)
             val records = if (cacheIndex && count <= PACK_INDEX_MAX_RECORDS && requested.size <= count / PACK_INDEX_SKIP_FACTOR)
                 HashMap<String, PackRecord>() else null
             val seen = if (records == null) HashSet<String>() else null
-            var position = 2L * Int.SIZE_BYTES
-            if (records != null) input = DataInputStream(object : FilterInputStream(input) {
-                override fun read(): Int = super.read().also { if (it >= 0) position++ }
-                override fun read(bytes: ByteArray, offset: Int, length: Int): Int =
-                    super.read(bytes, offset, length).also { if (it > 0) position += it }
-            })
             repeat(count) {
                 checkpoint()
                 val id = input.readUTF()
                 require(UUID.fromString(id).toString() == id)
-                val size = input.readInt()
-                require(size in 1..MAX_RECORD)
-                if (records != null) require(records.put(id, PackRecord(position, size)) == null)
+                val headerIndex = if (magic == PACK_MAGIC_V2) input.readInt().also { require(it in -1 until headers.size) } else -1
+                val payloadSize = input.readInt()
+                require(payloadSize in 1..MAX_RECORD)
+                if (records != null) require(records.put(id, PackRecord(position, payloadSize, headerIndex)) == null)
                 else require(checkNotNull(seen).add(id))
                 val ref = requested[id]
-                if (ref != null) result[id] = body(size, ref) else consume(size.toLong())
+                if (ref != null) result[id] = body(payloadSize, if (headerIndex >= 0) headers[headerIndex] else null, ref)
+                else consume(payloadSize.toLong())
             }
             require(input.read() == -1)
-            return records?.let { PackIndex(position, it) }
+            return records?.let { PackIndex(position, it, headers) }
         }
 
         fun read(index: PackIndex, requested: Map<String, Body>, result: MutableMap<String, ByteArray>) {
@@ -595,8 +770,9 @@ internal class ImmutableNoteStore(
             var position = 0L
             ordered.forEach { (id, record) ->
                 consume(record.offset - position)
-                result[id] = body(record.size, requested.getValue(id))
-                position = record.offset + record.size
+                val header = if (record.headerIndex >= 0) index.headers[record.headerIndex] else null
+                result[id] = body(record.payloadSize, header, requested.getValue(id))
+                position = record.offset + record.payloadSize
             }
             consume(index.length - position)
             require(input.read() == -1)
@@ -872,8 +1048,13 @@ internal class ImmutableNoteStore(
     /** Immutable dependency graph; there is deliberately no physical garbage collection. */
     fun dependencies(id: String): Set<String> {
         val file = objectFile(id)
-        file.inputStream().use { if (it.read() != '{'.code) return emptySet() }
-        val value = JSONObject(String(objectBytes(id), Charsets.UTF_8))
+        val header = ByteArray(4)
+        val readCount = file.inputStream().use { it.read(header) }
+        if (readCount <= 0) return emptySet()
+        val isJson = header[0] == '{'.code.toByte()
+        val isCompressed = readCount == 4 && ByteBuffer.wrap(header).int == METADATA_MAGIC
+        if (!isJson && !isCompressed) return emptySet()
+        val value = decodeMetadataJson(objectBytes(id))
         require(value.getInt("format") == 3 && value.getInt("minReader") == 3 && value.getInt("minWriter") == 3)
         return when (value.getString("kind")) {
             "root" -> decodeRoot(id, value).let { root -> root.pages.map { it.objectId }.toSet() + listOfNotNull(root.history, root.thumbnail) }
@@ -919,6 +1100,12 @@ internal class ImmutableNoteStore(
     companion object {
         internal const val PREVIEW_LIMIT = 1000f
         private const val PACK_MAGIC = 0x4D535033
+        private const val PACK_MAGIC_V2 = 0x4D535034
+        private const val METADATA_MAGIC = 0x4D534A5A // MSJZ
+        private const val METADATA_COMPRESS_THRESHOLD = 512
+        private const val ROOT_COMPRESS_THRESHOLD = 2048
+        private const val INK_HEADER = 0x484E5331 // HNS1
+        private const val MAX_BRUSH_HEADER_BYTES = 64 * 1024
         private const val PACK_INDEX_MAX_RECORDS = 4096
         private const val PACK_INDEX_SKIP_FACTOR = 4
         private const val MAX_RECORD = 128 * 1024 * 1024
