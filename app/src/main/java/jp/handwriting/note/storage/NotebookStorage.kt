@@ -415,6 +415,9 @@ internal class NotebookStorage(private val context: Context, private val directo
                         blockedByRemoteChange = true
                     }
                 }
+                if (!blockedByRemoteChange) {
+                    runCatching { transport.pruneObsolete() }
+                }
             }
         }
         clearPending(captured)

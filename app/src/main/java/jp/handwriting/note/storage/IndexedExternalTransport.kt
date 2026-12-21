@@ -28,6 +28,7 @@ internal class IndexedExternalTransport(
     private val store: ImmutableNoteStore,
     private val root: RemoteDirectory,
     private val stagingDirectory: File = File(store.directory, ".sync-staging"),
+    private val compactPackThreshold: Int = DEFAULT_COMPACT_PACK_THRESHOLD,
 ) {
     internal data class PackRef(val name: String, val address: IndexedDeltaPack.Address)
     internal data class Receipt(
@@ -106,27 +107,50 @@ internal class IndexedExternalTransport(
 
         val closure = store.closure(root, acknowledged)
         val missing = closure.filter { it !in acknowledged }
-        val newPacks = mutableListOf<PackRef>()
-        if (missing.isNotEmpty()) {
-            val entries = missing.map { id ->
+        val shouldCompact = compactPackThreshold > 0 && activePacks.size >= compactPackThreshold
+        val allPacks: List<PackRef> = if (shouldCompact) {
+            val live = store.closure(root)
+            val entries = live.map { id ->
                 val size = Math.toIntExact(File(store.directory, "objects/$id").length())
                 IndexedDeltaPack.Entry(id, size)
             }.sortedBy(IndexedDeltaPack.Entry::id)
+            val compacted = LinkedHashMap<String, PackRef>()
+            var previousAddress: IndexedDeltaPack.Address? = null
             for (batch in chunkEntries(entries)) {
                 checkpoint()
-                val uploaded = uploadPack(batch, previous = activePacks.values.lastOrNull()?.address, checkpoint)
-                newPacks.add(uploaded.first)
+                val uploaded = uploadPack(batch, previous = previousAddress, checkpoint)
+                previousAddress = uploaded.first.address
                 packIndexes[uploaded.first.name] = uploaded.second
                 for (entry in uploaded.second.entries) {
                     objectLocation[entry.id] = uploaded.first
                     acknowledged.add(entry.id)
                 }
-                activePacks[uploaded.first.name] = uploaded.first
+                compacted[uploaded.first.name] = uploaded.first
             }
+            activePacks.clear()
+            activePacks.putAll(compacted)
+            compacted.values.toList()
+        } else {
+            if (missing.isNotEmpty()) {
+                val entries = missing.map { id ->
+                    val size = Math.toIntExact(File(store.directory, "objects/$id").length())
+                    IndexedDeltaPack.Entry(id, size)
+                }.sortedBy(IndexedDeltaPack.Entry::id)
+                for (batch in chunkEntries(entries)) {
+                    checkpoint()
+                    val uploaded = uploadPack(batch, previous = activePacks.values.lastOrNull()?.address, checkpoint)
+                    packIndexes[uploaded.first.name] = uploaded.second
+                    for (entry in uploaded.second.entries) {
+                        objectLocation[entry.id] = uploaded.first
+                        acknowledged.add(entry.id)
+                    }
+                    activePacks[uploaded.first.name] = uploaded.first
+                }
+            }
+            activePacks.values.toList()
         }
 
         val rootBytes = store.objectBytes(root.id)
-        val allPacks = activePacks.values.toList()
         val receiptBytes = encodeReceipt(root.id, rootBytes, allPacks)
         val receiptName = "commit-${root.id.removePrefix("o-")}-${UUID.randomUUID()}"
         val noteFiles = notesDir.directory(noteId).files()
@@ -138,6 +162,68 @@ internal class IndexedExternalTransport(
         noteReceipts.computeIfAbsent(noteId) { ConcurrentHashMap() }[receiptName] = receipt
         notePublishedRoot[noteId] = root.id
         acknowledged.addAll(closure)
+        }
+    }
+
+    /**
+     * Safely removes obsolete ancestor receipts and unreferenced packs without ever listing `packs/`.
+     * Divergent notes (multiple heads) are never pruned.
+     */
+    fun pruneObsolete() = syncLock.withLock {
+        val allNoteIds = noteIds()
+        val candidateObsoletePacks = LinkedHashMap<String, PackRef>()
+        val keptPacks = HashSet<String>()
+
+        for (noteId in allNoteIds) {
+            loadNoteReceipts(noteId)
+            val receipts = noteReceipts[noteId].orEmpty()
+            if (receipts.isEmpty()) continue
+            if (receipts.size == 1) {
+                receipts.values.single().packs.forEach { keptPacks.add(it.name) }
+                continue
+            }
+
+            val tipHeads = runCatching { heads(noteId) }.getOrNull()
+            if (tipHeads == null || tipHeads.size != 1) {
+                receipts.values.forEach { r -> r.packs.forEach { keptPacks.add(it.name) } }
+                continue
+            }
+            val headId = tipHeads.single().id
+            val headReceipts = receipts.values.filter { it.rootId == headId }
+            val keeper = headReceipts.firstOrNull { hasAllPacks(it) }
+            if (keeper == null) {
+                receipts.values.forEach { r -> r.packs.forEach { keptPacks.add(it.name) } }
+                continue
+            }
+
+            keeper.packs.forEach { keptPacks.add(it.name) }
+            val noteFiles = notesDir.directory(noteId).files()
+            val cached = noteReceipts[noteId]
+            for (obsolete in receipts.values) {
+                if (obsolete.fileName == keeper.fileName) continue
+                runCatching {
+                    noteFiles.delete(obsolete.fileName)
+                    cached?.remove(obsolete.fileName)
+                    obsolete.packs.forEach { candidateObsoletePacks.putIfAbsent(it.name, it) }
+                }
+            }
+            noteActivePacks[noteId] = LinkedHashMap<String, PackRef>().apply {
+                keeper.packs.forEach { put(it.name, it) }
+            }
+        }
+
+        for ((packName, packRef) in candidateObsoletePacks) {
+            if (packName in keptPacks) continue
+            runCatching {
+                packShard(packRef).delete(packName)
+                val removedIndex = packIndexes.remove(packName)
+                removedIndex?.entries?.forEach { entry ->
+                    if (objectLocation[entry.id]?.name == packName) {
+                        objectLocation.remove(entry.id)
+                        acknowledged.remove(entry.id)
+                    }
+                }
+            }
         }
     }
 
@@ -367,6 +453,7 @@ internal class IndexedExternalTransport(
 
     companion object {
         internal const val DIRECTORY_NAME = "misq-v4"
+        private const val DEFAULT_COMPACT_PACK_THRESHOLD = 8
         private const val RECEIPT_MAGIC = 0x4D535234 // MSR4
         private const val RECEIPT_VERSION = 1
         private const val DIGEST_BYTES = 32

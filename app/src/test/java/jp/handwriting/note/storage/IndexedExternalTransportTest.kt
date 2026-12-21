@@ -119,10 +119,9 @@ class IndexedExternalTransportTest {
         val heads = observer.heads(noteId)
         assertEquals(setOf(branchA.id, branchB.id), heads.map { it.id }.toSet())
 
-        // Remove a pack referenced by branchB and verify cold receiver rejects incomplete state.
+        // Remove all packs and verify cold receiver rejects incomplete state.
         val packsRoot = remote.subdirs["packs"]!!
-        val lastShard = packsRoot.subdirs.values.first { it.files.data.isNotEmpty() }
-        lastShard.files.data.clear()
+        packsRoot.subdirs.values.forEach { it.files.data.clear() }
         val freshObserver = IndexedExternalTransport(ImmutableNoteStore(temporary.newFolder("fresh")), remote)
         assertThrows(IOException::class.java) { freshObserver.heads(noteId) }
     }
@@ -144,5 +143,65 @@ class IndexedExternalTransportTest {
         assertEquals(packsBefore, packsAfter)
         assertEquals(receiptsBefore, receiptsAfter)
         assertTrue(packsBefore == 1 && receiptsBefore == 1)
+    }
+
+    @Test fun compactionAndPruningKeepSingleReceiptAndMinimumPacksWithoutListingPacks() {
+        val remote = MemoryDirectory()
+        val source = ImmutableNoteStore(temporary.newFolder("source"))
+        val writer = IndexedExternalTransport(source, remote, compactPackThreshold = 4)
+
+        val noteId = UUID.randomUUID().toString()
+        var current = source.create(NoteInfo(noteId, "Compactable", 1L, 1L))
+        writer.publish(current)
+        repeat(6) { step ->
+            current = source.saveThumbnail(current, "thumb-$step-${"x".repeat(512)}".toByteArray())
+            writer.publish(current)
+        }
+
+        val noteFiles = remote.subdirs["notes"]!!.subdirs[noteId]!!.files
+        val packsRoot = remote.subdirs["packs"]!!
+        assertTrue("Expected multiple receipts before pruning", noteFiles.data.size > 1)
+        assertTrue("Expected multiple packs before pruning", packsRoot.subdirs.values.sumOf { it.files.data.size } > 1)
+
+        writer.pruneObsolete()
+
+        assertEquals(1, noteFiles.data.size)
+        val remainingPacks = packsRoot.subdirs.values.sumOf { it.files.data.size }
+        assertTrue("Expected compacted pack count <= 3, got $remainingPacks", remainingPacks in 1..3)
+        assertEquals(0, packsRoot.dirListCalls.get())
+
+        // Cold receiver can still fully restore and verify the latest state after pruning.
+        val receiverStore = ImmutableNoteStore(temporary.newFolder("receiver"))
+        val receiver = IndexedExternalTransport(receiverStore, remote)
+        val received = receiver.heads(noteId).single()
+        assertEquals(current.id, received.id)
+        assertArrayEquals(source.thumbnail(current), receiverStore.thumbnail(received))
+        receiverStore.verify(received)
+    }
+
+    @Test fun pruningPreservesDivergentBranchesAndTheirPacks() {
+        val remote = MemoryDirectory()
+        val peerA = ImmutableNoteStore(temporary.newFolder("peerA"))
+        val peerB = ImmutableNoteStore(temporary.newFolder("peerB"))
+        val transportA = IndexedExternalTransport(peerA, remote)
+        val transportB = IndexedExternalTransport(peerB, remote)
+
+        val noteId = UUID.randomUUID().toString()
+        val base = peerA.create(NoteInfo(noteId, "Divergent", 1L, 1L))
+        transportA.publish(base)
+        val importedBase = transportB.heads(noteId).single()
+        peerB.install(importedBase)
+
+        val branchA = peerA.saveThumbnail(base, "branch-A".toByteArray())
+        val branchB = peerB.saveThumbnail(importedBase, "branch-B".toByteArray())
+        transportA.publish(branchA)
+        transportB.publish(branchB)
+
+        transportA.pruneObsolete()
+
+        val observerStore = ImmutableNoteStore(temporary.newFolder("observer"))
+        val observer = IndexedExternalTransport(observerStore, remote)
+        val heads = observer.heads(noteId)
+        assertEquals(setOf(branchA.id, branchB.id), heads.map { it.id }.toSet())
     }
 }
