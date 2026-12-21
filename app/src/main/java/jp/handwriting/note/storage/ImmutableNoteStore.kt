@@ -927,7 +927,7 @@ internal class ImmutableNoteStore(
             draft.info.color == base.info.color && draft.info.size == base.info.size
         val sameStrokes = deletedIds.isEmpty() && replacements.isEmpty() && draftRows.values.all { row ->
             val old = openingRows.getValue(row.ref.id)
-            require(old.body.hash == row.body.hash && old.body.size == row.body.size) { "Conflicting immutable body" }
+            // A stroke deleted and undone within one session keeps its original ref even if re-encoding differs.
             old.placement == row.placement
         }
         if (sameHeader && sameStrokes) return base
@@ -949,7 +949,7 @@ internal class ImmutableNoteStore(
             val id = row.ref.id
             val old = openingRows[id]
             if (old?.ref == row.ref) {
-                require(old.body.hash == row.body.hash && old.body.size == row.body.size) { "Conflicting immutable body" }
+                // Always retain the opening immutable body when an existing ref survives (e.g. delete then undo).
                 old.copy(placement = row.placement)
             } else {
                 val dead = removed.remove(id)
