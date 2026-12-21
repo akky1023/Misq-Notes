@@ -130,6 +130,42 @@ class IndexedDeltaPackTest {
         }
     }
 
+    @Test fun compressedPackReducesMetadataAndRejectsTampering() {
+        val json = """{"format":3,"kind":"page","rows":[""" +
+            (1..200).joinToString(",") { """{"id":$it,"storage":"00000000-0000-0000-0000-000000000000","object":"o-${"a".repeat(64)}","size":123}""" } + "]}"
+        val rawBytes = json.toByteArray(Charsets.UTF_8)
+        val entry = IndexedDeltaPack.Entry(objectId(rawBytes), rawBytes.size)
+        val index = IndexedDeltaPack.Index(null, listOf(entry))
+
+        val plainOut = ByteArrayOutputStream()
+        IndexedDeltaPack.write(plainOut, index, { rawBytes.inputStream() }, compressed = false)
+        val compressedOut = ByteArrayOutputStream()
+        val written = IndexedDeltaPack.write(compressedOut, index, { rawBytes.inputStream() }, compressed = true)
+        val compressedPack = compressedOut.toByteArray()
+
+        assert(compressedPack.size < plainOut.size() / 3) {
+            "Expected compressed pack (${compressedPack.size}) to be much smaller than plain (${plainOut.size()})"
+        }
+        assertEquals(written.index, IndexedDeltaPack.readIndex(compressedPack.inputStream(), written.address.indexDigest))
+
+        val extracted = ByteArrayOutputStream()
+        assertEquals(written.index, IndexedDeltaPack.read(compressedPack.inputStream(), written.address, { extracted }))
+        assertArrayEquals(rawBytes, extracted.toByteArray())
+
+        assertThrows(IOException::class.java) {
+            IndexedDeltaPack.read(compressedPack.copyOf(compressedPack.size - 1).inputStream(), written.address)
+        }
+        assertThrows(IOException::class.java) {
+            IndexedDeltaPack.read((compressedPack + 0.toByte()).inputStream(), written.address)
+        }
+        assertThrows(IOException::class.java) {
+            IndexedDeltaPack.read(
+                compressedPack.copyOf().also { it[it.lastIndex] = (it[it.lastIndex].toInt() xor 0xFF).toByte() }.inputStream(),
+                written.address,
+            )
+        }
+    }
+
     private fun objectId(bytes: ByteArray) = "o-${ContentHash.digest(bytes)}"
 
     private class GeneratedInput(private val size: Int) : InputStream() {

@@ -24,7 +24,7 @@ class Format3OnlyStorageTest {
             val local = storage.noteFiles().create("Local note")
             val peer = ImmutableNoteStore(File(folder, "peer"))
             val incoming = peer.create(NoteInfo(UUID.randomUUID().toString(), "Peer note", 0, 0))
-            ImmutableNoteTransport(peer, PackedDocumentFiles(context.contentResolver, tree, "misq-v3")).publish(incoming)
+            IndexedExternalTransport(peer, PackedDocumentDirectory(context.contentResolver, tree, IndexedExternalTransport.DIRECTORY_NAME)).publish(incoming)
             val settings = LibraryPreferencesFile(File(folder, "library.hwp"))
             val grid = !settings.read().grid
             var flushes = 0
@@ -41,7 +41,7 @@ class Format3OnlyStorageTest {
             try {
                 storage.change(tree)
                 assertTrue(storage.awaitSync())
-                assertEquals(2, count("read"))
+                assertEquals(0, count("read"))
                 assertEquals(1, flushes)
                 assertEquals(1, updates)
                 assertEquals(grid, settings.read().grid)
@@ -83,9 +83,13 @@ class Format3OnlyStorageTest {
             val local = storage.noteFiles().create("Local note")
             val peer = ImmutableNoteStore(File(folder, "peer"))
             val incoming = peer.create(NoteInfo(UUID.randomUUID().toString(), "Incomplete note", 0, 0))
-            val remote = PackedDocumentFiles(context.contentResolver, tree, "misq-v3")
-            ImmutableNoteTransport(peer, remote).publish(incoming)
-            remote.delete(remote.names().single { it.startsWith("seal-${incoming.id.removePrefix("o-")}-") })
+            val remoteRoot = PackedDocumentDirectory(context.contentResolver, tree, IndexedExternalTransport.DIRECTORY_NAME)
+            IndexedExternalTransport(peer, remoteRoot).publish(incoming)
+            val packsDir = remoteRoot.directory("packs")
+            packsDir.childDirectories().forEach { shard ->
+                val shardFiles = packsDir.directory(shard).files()
+                shardFiles.names().forEach(shardFiles::delete)
+            }
             var updates = 0
             storage.onRemoteUpdate = { updates++ }
 
@@ -95,7 +99,7 @@ class Format3OnlyStorageTest {
             assertFalse(File(folder, ".notes-pending").exists())
             assertFalse(storage.contains(incoming.info.id))
             assertFalse(storage.awaitSync())
-            assertTrue(remote.names().any { it.startsWith("commit-${local.info.id}-") })
+            assertTrue(remoteRoot.directory("notes").directory(local.info.id).files().names().any { it.startsWith("commit-") })
         }
     }
 
@@ -106,8 +110,8 @@ class Format3OnlyStorageTest {
             val initial = storage.noteFiles().create("Initial note")
             val peer = ImmutableNoteStore(File(folder, "peer"))
             val incoming = peer.create(NoteInfo(UUID.randomUUID().toString(), "Peer note", 0, 0))
-            val remote = PackedDocumentFiles(context.contentResolver, tree, "misq-v3")
-            ImmutableNoteTransport(peer, remote).publish(incoming)
+            val remoteRoot = PackedDocumentDirectory(context.contentResolver, tree, IndexedExternalTransport.DIRECTORY_NAME)
+            IndexedExternalTransport(peer, remoteRoot).publish(incoming)
             fun holdReads(hold: Boolean) = context.contentResolver.call(provider, "test-hold-reads", null,
                 android.os.Bundle().apply { putBoolean("hold", hold) })
             holdReads(true)
@@ -121,7 +125,7 @@ class Format3OnlyStorageTest {
                 withTimeout(30000) { selection.await() }
                 assertTrue(storage.awaitSync())
                 assertEquals(setOf(initial.info.id, concurrent.info.id, incoming.info.id), storage.noteFiles().list().map { it.id }.toSet())
-                assertTrue(remote.names().any { it.startsWith("commit-${concurrent.info.id}-") })
+                assertTrue(remoteRoot.directory("notes").directory(concurrent.info.id).files().names().any { it.startsWith("commit-") })
                 assertFalse(File(folder, ".notes-pending").exists())
             } finally {
                 holdReads(false)
@@ -162,7 +166,7 @@ class Format3OnlyStorageTest {
             storage.change(tree); assertTrue(storage.awaitSync())
             val store = storage.noteFiles().format3.store
             val incoming = store.create(NoteInfo(UUID.randomUUID().toString(), "remote note", 2, 2))
-            ImmutableNoteTransport(store, PackedDocumentFiles(context.contentResolver, tree, "misq-v3")).publish(incoming)
+            IndexedExternalTransport(store, PackedDocumentDirectory(context.contentResolver, tree, IndexedExternalTransport.DIRECTORY_NAME)).publish(incoming)
             control("test-hold-reads", true)
             val started = android.os.SystemClock.elapsedRealtime()
             val editor = withContext(Dispatchers.Main) {
@@ -409,7 +413,7 @@ class Format3OnlyStorageTest {
                 catch (_: IllegalStateException) { }
                 assertNull(storage.uri)
                 assertArrayEquals(byteArrayOf(1, 2, 3), old.read(name))
-                assertTrue(PackedDocumentFiles(context.contentResolver, tree, "misq-v3").names().isEmpty())
+                assertTrue(PackedDocumentDirectory(context.contentResolver, tree, IndexedExternalTransport.DIRECTORY_NAME).childDirectories().isEmpty())
             } finally {
                 DocumentsContract.deleteDocument(context.contentResolver, DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree)))
                 // Deleting the disposable tree may already revoke its persisted grant.

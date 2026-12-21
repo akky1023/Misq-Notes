@@ -19,3 +19,11 @@ internal interface PackedFiles {
     fun delete(name: String)
 }
 
+/** Hierarchical view over a remote storage root without flat directory listings. */
+internal interface RemoteDirectory {
+    fun childDirectories(): Set<String>
+    fun hasChildDirectory(name: String): Boolean = name in childDirectories()
+    fun directory(name: String): RemoteDirectory
+    fun files(): PackedFiles
+}
+

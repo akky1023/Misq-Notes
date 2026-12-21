@@ -507,8 +507,8 @@ class Format3IntegrationTest {
             val library = files.format3!!
             val store = library.store
             val opening = checkNotNull(store.current(id))
-            val observer = ImmutableNoteTransport(ImmutableNoteStore(File(folder, "remote-observer")),
-                PackedDocumentFiles(context.contentResolver, checkNotNull(storage.uri), "misq-v3"))
+            val observer = IndexedExternalTransport(ImmutableNoteStore(File(folder, "remote-observer")),
+                PackedDocumentDirectory(context.contentResolver, checkNotNull(storage.uri), IndexedExternalTransport.DIRECTORY_NAME))
             val repository = NoteRepository(files)
             fun edit(y: Float, title: String) {
                 val changed = OrderedEdits.Entry(1L, entries[0].value.translated(0f, y))
@@ -582,8 +582,8 @@ class Format3IntegrationTest {
     @Test fun externalEditorKeepsNewNoteUnadvertisedUntilClosePublishesInk() = runBlocking {
         fixture(external = true) { folder, storage, _, _ ->
             assertTrue(storage.awaitSync())
-            val remote = PackedDocumentFiles(context.contentResolver, checkNotNull(storage.uri), "misq-v3")
-            val observer = ImmutableNoteTransport(ImmutableNoteStore(File(folder, "remote-observer")), remote)
+            val remoteRoot = PackedDocumentDirectory(context.contentResolver, checkNotNull(storage.uri), IndexedExternalTransport.DIRECTORY_NAME)
+            val observer = IndexedExternalTransport(ImmutableNoteStore(File(folder, "remote-observer")), remoteRoot)
             val settingsBefore = observer.heads(Format3Library.SETTINGS_ID).single().id
             val models = ViewModelStore()
             val model = withContext(Dispatchers.Main) {
@@ -628,7 +628,7 @@ class Format3IntegrationTest {
                     }
                     emptyList()
                 }
-                assertEquals("Close publishes one advertised commit", 1, remote.names().count { it.startsWith("commit-$id-") })
+                assertEquals("Close publishes one advertised commit", 1, remoteRoot.directory("notes").directory(id).files().names().count { it.startsWith("commit-") })
                 assertEquals("The advertised commit contains ink", 1, published.single().count)
             } finally {
                 val job = model.viewModelScope.coroutineContext[Job]!!
@@ -644,8 +644,8 @@ class Format3IntegrationTest {
             val id = manifest.info.id
             val files = storage.noteFiles()
             val opening = checkNotNull(files.format3!!.store.current(id))
-            val observer = ImmutableNoteTransport(ImmutableNoteStore(File(folder, "remote-observer")),
-                PackedDocumentFiles(context.contentResolver, checkNotNull(storage.uri), "misq-v3"))
+            val observer = IndexedExternalTransport(ImmutableNoteStore(File(folder, "remote-observer")),
+                PackedDocumentDirectory(context.contentResolver, checkNotNull(storage.uri), IndexedExternalTransport.DIRECTORY_NAME))
             val changed = OrderedEdits.Entry(1L, entries[0].value.translated(0f, 900f))
             val refs = manifest.strokes.map { ref -> if (ref.id == changed.id) StrokeRef(ref.id, changed.value.storageId) else ref }
             val repository = NoteRepository(files)
@@ -689,7 +689,7 @@ class Format3IntegrationTest {
             json.put("folders.hwp", java.util.Base64.getEncoder().encodeToString(LibraryJson.envelope(NotebookFolders.encode(remoteFolders))))
             val foreign = other.saveThumbnail(other.root(base.id), json.toString().toByteArray(Charsets.UTF_8))
             other.install(foreign, validate = false)
-            val transport = ImmutableNoteTransport(other, PackedDocumentFiles(context.contentResolver, storage.uri!!, "misq-v3"))
+            val transport = IndexedExternalTransport(other, PackedDocumentDirectory(context.contentResolver, storage.uri!!, IndexedExternalTransport.DIRECTORY_NAME))
             transport.publish(foreign)
             storage.write {
                 val preferences = LibraryPreferencesFile(File(folder, "library.hwp")); preferences.write(preferences.read().added("this device", null))
@@ -757,7 +757,7 @@ class Format3IntegrationTest {
             val foreign = other.edit(other.root(base.id), base.info, 5, emptySet(), listOf(
                 StrokeRef(4, appended.value.storageId) to (appended.value.placement to NoteRepository.encodeStroke(appended.value))))
             other.install(foreign, validate = false)
-            val transport = ImmutableNoteTransport(other, PackedDocumentFiles(context.contentResolver, storage.uri!!, "misq-v3"))
+            val transport = IndexedExternalTransport(other, PackedDocumentDirectory(context.contentResolver, storage.uri!!, IndexedExternalTransport.DIRECTORY_NAME))
             transport.publish(foreign)
             storage.write { store.install(store.edit(base, base.info.copy(color = 0xff445566.toInt()), base.nextId, emptySet(), emptyList()), validate = false) }
             assertTrue(storage.awaitSync()); storage.retryPending(); assertTrue(storage.awaitSync())
