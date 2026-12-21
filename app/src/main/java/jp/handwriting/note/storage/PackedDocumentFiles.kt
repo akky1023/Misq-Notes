@@ -21,8 +21,8 @@ internal class PackedDocumentFiles(
     // A known ID only proves this name is unambiguous on a file-system-backed provider.
     private val uniqueSiblingNames: Boolean = tree.authority == "com.android.externalstorage.documents",
     private val retryDelayMillis: Long = 250L,
-    private val directLookup: Boolean = false,
 ) : PackedFiles {
+    internal var directLookup: Boolean = false
     private val root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
     @Volatile private var folder: Uri? = null
     private data class Document(val name: String, val id: String)
@@ -257,8 +257,7 @@ internal class PackedDocumentDirectory(
             directoryName = directoryName,
             uniqueSiblingNames = uniqueSiblingNames,
             retryDelayMillis = retryDelayMillis,
-            directLookup = true,
-        )
+        ).apply { directLookup = true }
     }
 
     override fun childDirectories(): Set<String> = packed.childDirectoryNames()

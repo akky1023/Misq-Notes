@@ -294,7 +294,7 @@ internal class IndexedExternalTransport(
             for (head in tipHeads) {
                 val receiptsForHead = byRootId[head.id].orEmpty()
                 val usableReceipt = receiptsForHead.firstOrNull { receipt ->
-                    indexPacksForReceipt(receipt)
+                    if (!indexPacksForReceipt(receipt)) return@firstOrNull false
                     val closure = store.closureFromVerifiedRoots(head, verified)
                     closure.all { id -> File(store.directory, "objects/$id").isFile || objectLocation.containsKey(id) }
                 } ?: throw IOException("Incomplete incoming state; previous state has been retained")
@@ -336,15 +336,16 @@ internal class IndexedExternalTransport(
         packIndexes.containsKey(pack.name) || runCatching { readPackIndex(pack) }.isSuccess
     }
 
-    private fun indexPacksForReceipt(receipt: Receipt) {
+    private fun indexPacksForReceipt(receipt: Receipt): Boolean {
         for (pack in receipt.packs) {
-            val index = packIndexes[pack.name] ?: runCatching { readPackIndex(pack) }.getOrNull() ?: continue
+            val index = packIndexes[pack.name] ?: runCatching { readPackIndex(pack) }.getOrNull() ?: return false
             packIndexes[pack.name] = index
             for (entry in index.entries) {
                 objectLocation[entry.id] = pack
                 acknowledged.add(entry.id)
             }
         }
+        return true
     }
 
     private fun packShard(pack: PackRef): PackedFiles =
@@ -388,31 +389,49 @@ internal class IndexedExternalTransport(
     private fun openLogical(id: String): InputStream {
         val pack = objectLocation[id]
             ?: throw IOException("Uncommitted or missing external object: $id")
-        // Stream the pack once and import every missing object in that pack into the local store.
-        val stagedFiles = mutableMapOf<String, File>()
-        check(stagingDirectory.isDirectory || stagingDirectory.mkdirs())
-        try {
-            packShard(pack).openRead(pack.name).buffered().use { input ->
-                IndexedDeltaPack.read(input, pack.address, stagingOutput = { entry ->
-                    if (File(store.directory, "objects/${entry.id}").isFile) null
-                    else {
-                        val temp = File(stagingDirectory, "extract-${UUID.randomUUID()}.tmp")
-                        stagedFiles[entry.id] = temp
-                        FileOutputStream(temp).buffered()
+        val raw = packShard(pack).openRead(pack.name)
+        // Defer pack extraction until the caller's first read() so cancellation checkpoints
+        // in ImmutableNoteStore.importObject can abort before writing any local object.
+        return object : InputStream() {
+            private var delegate: InputStream? = null
+            private var stagedFile: File? = null
+
+            private fun ensureOpened(): InputStream {
+                delegate?.let { return it }
+                check(stagingDirectory.isDirectory || stagingDirectory.mkdirs())
+                val temp = File(stagingDirectory, "extract-${UUID.randomUUID()}.tmp")
+                stagedFile = temp
+                var found = false
+                try {
+                    raw.buffered().use { input ->
+                        IndexedDeltaPack.read(input, pack.address, stagingOutput = { entry ->
+                            if (entry.id != id) null
+                            else {
+                                found = true
+                                FileOutputStream(temp).buffered()
+                            }
+                        })
                     }
-                })
-            }
-            store.batchObjectNames {
-                for ((objectId, file) in stagedFiles) {
-                    file.inputStream().use { store.importObject(objectId, it) }
+                    if (!found) throw IOException("Missing object in verified external pack: $id")
+                    return temp.inputStream().buffered().also { delegate = it }
+                } catch (error: Throwable) {
+                    temp.delete()
+                    throw error
                 }
             }
-        } finally {
-            stagedFiles.values.forEach { it.delete() }
+
+            override fun read(): Int = ensureOpened().read()
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int = ensureOpened().read(b, off, len)
+
+            override fun close() {
+                try {
+                    delegate?.close() ?: raw.close()
+                } finally {
+                    stagedFile?.delete()
+                }
+            }
         }
-        val local = File(store.directory, "objects/$id")
-        if (!local.isFile) throw IOException("Missing object in verified external pack: $id")
-        return local.inputStream()
     }
 
     private fun chunkEntries(entries: List<IndexedDeltaPack.Entry>): List<List<IndexedDeltaPack.Entry>> {
