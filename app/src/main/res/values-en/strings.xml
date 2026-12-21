@@ -111,6 +111,8 @@
     <string name="width_slot">"Width preset %1$s: %2$s"</string>
     <string name="edit_width_preset" formatted="false">"Edit width preset"</string>
     <string name="duplicate_selection" formatted="false">"Duplicate selected items"</string>
+    <string name="copy_selection" formatted="false">"Copy selected items"</string>
+    <string name="copied_selection" formatted="false">"Copied selected items"</string>
     <string name="cut_selection" formatted="false">"Cut selected items"</string>
     <string name="paste_selection" formatted="false">"Paste strokes"</string>
     <string name="paste" formatted="false">"Paste"</string>

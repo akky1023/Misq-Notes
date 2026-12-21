@@ -111,6 +111,8 @@
     <string name="width_slot">"太さの保存枠%1$s：%2$s"</string>
     <string name="edit_width_preset" formatted="false">"太さのテンプレートを編集"</string>
     <string name="duplicate_selection" formatted="false">"選択した要素を複製"</string>
+    <string name="copy_selection" formatted="false">"選択した要素をコピー"</string>
+    <string name="copied_selection" formatted="false">"選択した要素をコピーしました"</string>
     <string name="cut_selection" formatted="false">"選択した要素を切り取る"</string>
     <string name="paste_selection" formatted="false">"筆跡を貼り付ける"</string>
     <string name="paste" formatted="false">"貼り付け"</string>

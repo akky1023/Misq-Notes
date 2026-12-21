@@ -1220,6 +1220,9 @@ class EditorViewModel : ViewModel() {
         updateSelectionOverlay()
         onCanvasChange?.invoke()
     }
+    internal val hasSelection get() = selection.isNotEmpty()
+    internal fun hitsSelection(x: Float, y: Float, extraPadding: Float = 0f): Boolean =
+        SelectionHitTest.contains(selectionBounds, selectionOffset, x, y, viewport.scale, extraPadding)
     /** Resolve before routing DOWN, so an outside contact also starts drawing or panning. */
     internal fun beginCanvasContact(x: Float, y: Float): Boolean {
         if (SelectionHitTest.contains(selectionBounds, selectionOffset, x, y, viewport.scale)) return true
@@ -1409,6 +1412,28 @@ class EditorViewModel : ViewModel() {
     internal fun selectedStrokes(): List<EditorStroke> {
         check(!mutableUi.value.busy) { AppMessages.text(R.string.wait_stroke_action) }
         return selection.toSortedMap().values.toList()
+    }
+    internal fun copySelection(onCopied: () -> Unit = {}) {
+        val clipboard = strokeClipboard ?: return
+        val noteId = mutableWorkspace.value.current?.id ?: return
+        if (mutableWorkspace.value.working || mutableUi.value.busy || selection.isEmpty()) return
+        val strokes = selectedStrokes()
+        selectionWorking = true
+        publish()
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { clipboard.write(strokes) }
+                mutableClipboardAvailable.value = true
+                if (mutableWorkspace.value.current?.id != noteId) return@launch
+                clearSelection()
+                onCopied()
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { fail(e) }
+            finally {
+                selectionWorking = false
+                publish()
+            }
+        }
     }
     internal fun cutSelection() {
         val clipboard = strokeClipboard ?: return
@@ -1789,6 +1814,7 @@ class EditorViewModel : ViewModel() {
             }
         }
     fun resetButton() { penButton.reset(); publish() }
+    internal val isEraserActive get() = penButton.held || mutableUi.value.tool == EditorTool.ERASER
     fun effectiveTool() = when {
         selectionBounds != null -> EditorTool.LASSO
         penButton.held -> EditorTool.ERASER

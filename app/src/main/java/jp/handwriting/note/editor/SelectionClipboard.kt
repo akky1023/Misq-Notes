@@ -51,8 +51,13 @@ internal fun SelectionClipboard(model: EditorViewModel, selection: SelectionOver
         }
     }
     Box(Modifier.fillMaxSize()) {
-        SelectionActionsOverlay(selection?.copy(enabled = selection.enabled && !busy), model::deleteSelection, model::clearSelection,
-            onCopy = model::duplicateSelection, onCut = model::cutSelection, onCapture = ::capture)
+        SelectionActionsOverlay(
+            selection?.copy(enabled = selection.enabled && !busy),
+            onClear = model::clearSelection,
+            onCopy = { model.copySelection { notify(AppMessages.text(R.string.copied_selection)) } },
+            onCut = model::cutSelection,
+            onCapture = ::capture,
+        )
         val threshold = with(LocalDensity.current) { 40.dp.toPx() }
         SnackbarHost(host, Modifier.align(Alignment.TopEnd).padding(12.dp).widthIn(max = 420.dp).fillMaxWidth()) { data ->
             var offset by remember(data) { mutableFloatStateOf(0f) }

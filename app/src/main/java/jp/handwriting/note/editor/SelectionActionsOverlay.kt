@@ -27,7 +27,6 @@ import kotlin.math.roundToInt
 @Composable
 internal fun SelectionActionsOverlay(
     selection: SelectionOverlay?,
-    onDelete: () -> Unit,
     onClear: () -> Unit,
     onCopy: () -> Unit = {},
     onCut: () -> Unit = {},
@@ -73,11 +72,10 @@ internal fun SelectionActionsOverlay(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    ToolAction(AppMessages.text(R.string.duplicate_selection), ToolbarIcons.Copy, selection.enabled, onClick = onCopy)
+                    ToolAction(AppMessages.text(R.string.copy_selection), ToolbarIcons.Copy, selection.enabled, onClick = onCopy)
                     ToolAction(AppMessages.text(R.string.cut_selection), ToolbarIcons.Cut, selection.enabled, onClick = onCut)
                     if (selection.canCapture) ToolAction(AppMessages.text(R.string.capture_selection), ToolbarIcons.Capture, selection.enabled, onClick = onCapture)
                     VerticalDivider(Modifier.height(20.dp).padding(horizontal = 2.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
-                    ToolAction(AppMessages.text(R.string.delete_selection), ToolbarIcons.Delete, selection.enabled, onClick = onDelete)
                     ToolAction(AppMessages.text(R.string.clear_selection), ToolbarIcons.Close, selection.enabled, onClick = onClear)
                 }
             }
