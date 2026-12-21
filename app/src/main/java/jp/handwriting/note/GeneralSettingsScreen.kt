@@ -41,6 +41,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import jp.handwriting.note.editor.*
 import jp.handwriting.note.storage.AppThemeMode
+import jp.handwriting.note.storage.GRID_COLUMNS_RANGE
 
 @Composable
 internal fun GeneralSettingsScreen(model: EditorViewModel, onBack: () -> Unit) {
@@ -131,6 +132,31 @@ internal fun GeneralSettingsScreen(model: EditorViewModel, onBack: () -> Unit) {
                                             Text("AMOLED", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
                                             Switch(library.value.amoled, onCheckedChange = null)
                                         }
+                                    }
+                                }
+                                Column(Modifier.fillMaxWidth().padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(
+                                        AppMessages.text(R.string.grid_max_columns),
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    )
+                                    SettingsCard {
+                                        GridColumnsSettingRow(
+                                            label = AppMessages.text(R.string.grid_max_columns_portrait),
+                                            current = library.value.gridColumnsPortrait,
+                                            onSelect = model::gridColumnsPortrait,
+                                        )
+                                        SettingsDivider()
+                                        GridColumnsSettingRow(
+                                            label = AppMessages.text(R.string.grid_max_columns_landscape),
+                                            current = library.value.gridColumnsLandscape,
+                                            onSelect = model::gridColumnsLandscape,
+                                        )
+                                        Text(
+                                            AppMessages.text(R.string.grid_max_columns_help),
+                                            Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     }
                                 }
                             }
@@ -400,6 +426,30 @@ internal fun SettingsDropdownChip(
                 Modifier.size(16.dp),
                 tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
             )
+        }
+    }
+}
+
+@Composable
+private fun GridColumnsSettingRow(label: String, current: Int, onSelect: (Int) -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        Box {
+            SettingsDropdownChip(
+                text = AppMessages.text(R.string.grid_columns_count, current),
+                description = label,
+                onClick = { menu = true },
+            )
+            DropdownMenu(menu, { menu = false }, shape = RoundedCornerShape(14.dp), containerColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                GRID_COLUMNS_RANGE.forEach { count ->
+                    DropdownMenuItem(
+                        text = { Text(AppMessages.text(R.string.grid_columns_count, count)) },
+                        onClick = { menu = false; onSelect(count) },
+                        trailingIcon = { if (current == count) Icon(ToolbarIcons.Check, null, tint = MaterialTheme.colorScheme.primary) },
+                    )
+                }
+            }
         }
     }
 }

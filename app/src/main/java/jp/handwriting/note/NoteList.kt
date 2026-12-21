@@ -3,6 +3,7 @@ package jp.handwriting.note
 import jp.handwriting.note.AppMessages
 import jp.handwriting.note.R
 
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
@@ -31,12 +32,15 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupProperties
@@ -49,6 +53,37 @@ import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
 
 private val noteDate = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+
+internal fun calculateGridColumnCount(
+    availableSizePx: Int,
+    spacingPx: Int,
+    maxColumns: Int,
+    minCellWidthPx: Int,
+): Int {
+    val safeMax = maxColumns.coerceAtLeast(1)
+    val safeMinWidth = minCellWidthPx.coerceAtLeast(1)
+    val safeSpacing = spacingPx.coerceAtLeast(0)
+    val fit = ((availableSizePx + safeSpacing) / (safeMinWidth + safeSpacing)).coerceAtLeast(1)
+    return minOf(safeMax, fit)
+}
+
+private class MaxColumnsGridCells(
+    private val maxColumns: Int,
+    private val minCellWidth: Dp = 96.dp,
+) : GridCells {
+    override fun Density.calculateCrossAxisCellSizes(availableSize: Int, spacing: Int): List<Int> {
+        val count = calculateGridColumnCount(availableSize, spacing, maxColumns, minCellWidth.roundToPx())
+        val gridSizeWithoutSpacing = (availableSize - spacing * (count - 1)).coerceAtLeast(0)
+        val slotSize = gridSizeWithoutSpacing / count
+        val remainder = gridSizeWithoutSpacing % count
+        return List(count) { index -> slotSize + if (index < remainder) 1 else 0 }
+    }
+
+    override fun equals(other: Any?): Boolean =
+        other is MaxColumnsGridCells && maxColumns == other.maxColumns && minCellWidth == other.minCellWidth
+
+    override fun hashCode(): Int = 31 * maxColumns + minCellWidth.hashCode()
+}
 
 @Stable
 private class NoteDrag {
@@ -245,8 +280,10 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
                     }
                 }
             }
+            val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+            val maxGridColumns = if (isLandscape) data.gridColumnsLandscape else data.gridColumnsPortrait
             Box(Modifier.weight(1f).fillMaxWidth().onGloballyPositioned { gridBounds = it.boundsInRoot() }, contentAlignment = Alignment.TopCenter) {
-                LazyVerticalGrid(columns = if (data.grid) GridCells.Adaptive(240.dp) else GridCells.Fixed(1), state = state,
+                LazyVerticalGrid(columns = if (data.grid) MaxColumnsGridCells(maxGridColumns) else GridCells.Fixed(1), state = state,
                     userScrollEnabled = drag.note == null,
                     modifier = Modifier.widthIn(max = if (data.grid) 1600.dp else 840.dp).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -465,6 +502,7 @@ private fun Timestamp(time: Long, icon: ImageVector, label: String) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

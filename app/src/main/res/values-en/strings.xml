@@ -297,4 +297,9 @@
     <string name="draw_shapes">Draw shapes</string>
     <string name="snap_shapes">Enable snapping</string>
     <string name="storage_legacy_unsupported">Legacy storage cannot be opened directly. The original data has not been changed.</string>
+    <string name="grid_max_columns">Maximum grid columns</string>
+    <string name="grid_max_columns_help">Adjusts automatically up to the selected number of columns based on screen width.</string>
+    <string name="grid_max_columns_portrait">Portrait max columns</string>
+    <string name="grid_max_columns_landscape">Landscape max columns</string>
+    <string name="grid_columns_count">%1$s</string>
 </resources>

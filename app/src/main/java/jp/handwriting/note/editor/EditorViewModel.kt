@@ -1126,6 +1126,10 @@ class EditorViewModel : ViewModel() {
     internal fun defaultPaper(paper: NotePaper) = updateLibrary(mutableLibrary.value.value.copy(paper = paper))
     internal fun suppressPenGestures(enabled: Boolean) = updateLibrary(mutableLibrary.value.value.copy(suppressPenGestures = enabled))
     internal fun listGrid(grid: Boolean) = updateLibrary(mutableLibrary.value.value.copy(grid = grid))
+    internal fun gridColumnsPortrait(columns: Int) =
+        updateLibrary(mutableLibrary.value.value.copy(gridColumnsPortrait = columns.coerceIn(GRID_COLUMNS_RANGE)))
+    internal fun gridColumnsLandscape(columns: Int) =
+        updateLibrary(mutableLibrary.value.value.copy(gridColumnsLandscape = columns.coerceIn(GRID_COLUMNS_RANGE)))
     internal fun previewOnRight(right: Boolean) = updateLibrary(mutableLibrary.value.value.copy(previewOnRight = right))
     internal fun previewLayout(widthDp: Float, position: Float) {
         val before = mutableLibrary.value.value

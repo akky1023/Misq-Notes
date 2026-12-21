@@ -297,4 +297,9 @@
     <string name="draw_shapes">図形の描画</string>
     <string name="snap_shapes">スナップ機能の有効化</string>
     <string name="storage_legacy_unsupported">旧形式の保存先は直接使用できません。元データは変更していません。</string>
+    <string name="grid_max_columns">グリッド表示の最大列数</string>
+    <string name="grid_max_columns_help">画面幅に合わせて、指定した列数以下で自動調整されます。</string>
+    <string name="grid_max_columns_portrait">縦画面の最大列数</string>
+    <string name="grid_max_columns_landscape">横画面の最大列数</string>
+    <string name="grid_columns_count">%1$s列</string>
 </resources>
