@@ -153,9 +153,9 @@
     <string name="ascending" formatted="false">"昇順"</string>
     <string name="list_view" formatted="false">"リスト表示"</string>
     <string name="grid_view" formatted="false">"グリッド表示"</string>
-    <string name="empty_library" formatted="false">"右下の＋からノートを作成できます。長押しでフォルダを作成できます。"</string>
+    <string name="empty_library" formatted="false">"右下のボタンからノートやフォルダを作成できます。"</string>
     <string name="create_folder" formatted="false">"フォルダを作成"</string>
-    <string name="create_note_description" formatted="false">"新しいノート。長押しでフォルダを作成"</string>
+    <string name="create_note_description" formatted="false">"新しいノート"</string>
     <string name="dragging_note" formatted="false">"ドラッグ中のノート"</string>
     <string name="new_note" formatted="false">"新しいノート"</string>
     <string name="rename_note" formatted="false">"ノート名変更"</string>

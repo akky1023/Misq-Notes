@@ -111,7 +111,6 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
     var colorFolder by remember { mutableStateOf<NoteFolder?>(null) }
     var delete by remember { mutableStateOf<NoteSummary?>(null) }
     var exportId by rememberSaveable { mutableStateOf<String?>(null) }
-    var createMenu by remember { mutableStateOf(false) }
     var sortMenu by remember { mutableStateOf(false) }
     var actionNote by remember(folder) { mutableStateOf<String?>(null) }
     val current = data.folders.firstOrNull { it.id == folder }
@@ -287,7 +286,7 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
                     userScrollEnabled = drag.note == null,
                     modifier = Modifier.widthIn(max = if (data.grid) 1600.dp else 840.dp).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(top = 16.dp, bottom = 96.dp, end = 8.dp)) {
+                    contentPadding = PaddingValues(top = 16.dp, bottom = 152.dp, end = 8.dp)) {
                     items(folders, key = { "folder:${it.id}" }) { entry ->
                         DisposableEffect(entry.id) { onDispose { folderBounds.remove(entry.id) } }
                         FolderTile(entry, data.grid, working, drag.destination == entry.id,
@@ -329,23 +328,34 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
                 GridScrollIndicator(state, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(4.dp))
             }
         }
-        Box(Modifier.align(Alignment.BottomEnd).padding(24.dp)) {
+        Column(
+            Modifier.align(Alignment.BottomEnd).padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            val folderFabShape = RoundedCornerShape(14.dp)
+            Surface(
+                Modifier.size(44.dp).shadow(6.dp, folderFabShape, clip = false).clip(folderFabShape).clickable(
+                    enabled = !working,
+                    onClick = { create = "folder" },
+                ).semantics { contentDescription = AppMessages.text(R.string.create_folder) },
+                shape = folderFabShape,
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            ) {
+                Box(contentAlignment = Alignment.Center) { Icon(ToolbarIcons.CreateFolder, null, Modifier.size(22.dp)) }
+            }
             val fabShape = RoundedCornerShape(18.dp)
             Surface(
-                Modifier.size(60.dp).shadow(8.dp, fabShape, clip = false).clip(fabShape).combinedClickable(
+                Modifier.size(60.dp).shadow(8.dp, fabShape, clip = false).clip(fabShape).clickable(
                     enabled = !working,
                     onClick = { create = "note" },
-                    onLongClickLabel = AppMessages.text(R.string.create_folder),
-                    onLongClick = { createMenu = true },
                 ).semantics { contentDescription = AppMessages.text(R.string.create_note_description) },
                 shape = fabShape,
                 color = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
             ) {
                 Box(contentAlignment = Alignment.Center) { Icon(ToolbarIcons.Add, null, Modifier.size(26.dp)) }
-            }
-            DropdownMenu(createMenu, { createMenu = false }, shape = RoundedCornerShape(14.dp), containerColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                DropdownMenuItem({ Text(AppMessages.text(R.string.new_folder)) }, { createMenu = false; create = "folder" }, leadingIcon = { Icon(ToolbarIcons.Folder, null, tint = MaterialTheme.colorScheme.primary) })
             }
         }
         drag.note?.takeIf { drag.moved }?.let { note ->

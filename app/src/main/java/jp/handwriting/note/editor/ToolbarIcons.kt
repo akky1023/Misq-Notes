@@ -119,6 +119,10 @@ internal object ToolbarIcons {
     val Capture by icon("Capture") { moveTo(3f, 7f); lineTo(7f, 7f); lineTo(9f, 4f); lineTo(15f, 4f); lineTo(17f, 7f); lineTo(21f, 7f); lineTo(21f, 20f); lineTo(3f, 20f); close(); moveTo(16f, 13f); curveTo(16f, 18.3f, 8f, 18.3f, 8f, 13f); curveTo(8f, 7.7f, 16f, 7.7f, 16f, 13f) }
     val Share by icon("Share") { moveTo(12f, 16f); lineTo(12f, 3f); moveTo(7f, 8f); lineTo(12f, 3f); lineTo(17f, 8f); moveTo(5f, 12f); lineTo(5f, 21f); lineTo(19f, 21f); lineTo(19f, 12f) }
     val Folder by icon("Folder") { moveTo(3f, 6f); lineTo(10f, 6f); lineTo(12f, 9f); lineTo(21f, 9f); lineTo(21f, 20f); lineTo(3f, 20f); close() }
+    val CreateFolder by icon("CreateFolder") {
+        moveTo(3f, 6f); lineTo(10f, 6f); lineTo(12f, 9f); lineTo(21f, 9f); lineTo(21f, 20f); lineTo(3f, 20f); close()
+        moveTo(12f, 12f); lineTo(12f, 17f); moveTo(9.5f, 14.5f); lineTo(14.5f, 14.5f)
+    }
     val Grid by icon("Grid") { for (x in listOf(4f, 14f)) for (y in listOf(4f, 14f)) { moveTo(x, y); lineTo(x + 6, y); lineTo(x + 6, y + 6); lineTo(x, y + 6); close() } }
     val List by icon("List") { for (y in listOf(5f, 12f, 19f)) { moveTo(4f, y); lineTo(6f, y); moveTo(10f, y); lineTo(21f, y) } }
     val Created by icon("Created") { moveTo(3f, 5f); lineTo(21f, 5f); lineTo(21f, 21f); lineTo(3f, 21f); close(); moveTo(7f, 3f); lineTo(7f, 8f); moveTo(17f, 3f); lineTo(17f, 8f); moveTo(8f, 14f); lineTo(16f, 14f); moveTo(12f, 10f); lineTo(12f, 18f) }

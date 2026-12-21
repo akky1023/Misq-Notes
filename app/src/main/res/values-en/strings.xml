@@ -153,9 +153,9 @@
     <string name="ascending" formatted="false">"Ascending"</string>
     <string name="list_view" formatted="false">"List view"</string>
     <string name="grid_view" formatted="false">"Grid view"</string>
-    <string name="empty_library" formatted="false">"Tap + at the bottom right to create a note. Press and hold to create a folder."</string>
+    <string name="empty_library" formatted="false">"Use the buttons at the bottom right to create a note or folder."</string>
     <string name="create_folder" formatted="false">"Create folder"</string>
-    <string name="create_note_description" formatted="false">"New note. Press and hold to create a folder."</string>
+    <string name="create_note_description" formatted="false">"New note"</string>
     <string name="dragging_note" formatted="false">"Note being dragged"</string>
     <string name="new_note" formatted="false">"New note"</string>
     <string name="rename_note" formatted="false">"Rename note"</string>
