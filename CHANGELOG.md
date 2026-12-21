@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.10.0](https://github.com/akky1023/Misq-Notes/compare/v0.9.0...v0.10.0) (2026-12-21)
+
+
+### 機能追加
+
+* ノート一覧・設定画面・エディタ操作系UIのデザインを統一リファイン ([5bad5b9](https://github.com/akky1023/Misq-Notes/commit/5bad5b908f69ea456004389bababfe12d81f456e))
+* ノート一覧グリッドの最大列数を縦画面・横画面ごとに設定できるようにする ([a8b87be](https://github.com/akky1023/Misq-Notes/commit/a8b87becfc738940470cf26a6e6906185ab56f47))
+* ノート一覧の追加ボタン上にフォルダ追加ボタンを追加し長押し作成を廃止 ([8890f28](https://github.com/akky1023/Misq-Notes/commit/8890f282d0a539f3e80d3cea4238d579ac2f2cdd))
+* 外部同期の古いレシート整理とパックのコンパクション・未参照回収を追加 ([9c8344c](https://github.com/akky1023/Misq-Notes/commit/9c8344c40c36e8faf318b962f4e9cb09480368b0))
+* 選択アクションをコピーへ変更しカットアイコン修正と消しゴムによる一括削除に対応 ([6307a4d](https://github.com/akky1023/Misq-Notes/commit/6307a4d5dacfedb4ed95c67c010c8db75861d409))
+* 長押しメニューのデザインと出現アニメーションを刷新し貼り付けを統合 ([5fe9eb2](https://github.com/akky1023/Misq-Notes/commit/5fe9eb20c28e3c12bfd1bd1496493514fb3b1e5f))
+
+
+### 修正
+
+* misq-v4受信の未着パック厳格検証とキャンセル時の中断対応を強化 ([3208090](https://github.com/akky1023/Misq-Notes/commit/3208090afdd8b5d91fa9167f81aed9995d1b5fe0))
+* 削除後のUndoで再エンコード差異があってもセッション確定できるようにする ([40bc5f0](https://github.com/akky1023/Misq-Notes/commit/40bc5f0fcd7bdcf337cbd717b43414ee014a4073))
+* 外部同期を分割パック形式(misq-v4)へ移行しExternalStorageProviderのOOMを防ぐ ([da72060](https://github.com/akky1023/Misq-Notes/commit/da72060ebfdbe1deb7d37cc6ff97fd915c853119))
+
+
+### 性能改善
+
+* Format 3のメタデータdeflate圧縮と筆跡パック内ブラシヘッダー辞書化を追加 ([0849ee0](https://github.com/akky1023/Misq-Notes/commit/0849ee0aafaaf291ce20ce0ad2835b033928ee7a))
+
 ## [0.9.0](https://github.com/akky1023/Misq-Notes/compare/v0.8.0...v0.9.0) (2026-12-17)
 
 
