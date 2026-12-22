@@ -985,7 +985,25 @@ internal class ImmutableNoteStore(
         for ((objectId, members) in rows.groupBy { it.body.objectId }) {
             val requested = uniqueBodies(members)
             val count = DataInputStream(openObject(objectId)).use { input ->
-                require(input.readInt() == PACK_MAGIC)
+                val magic = input.readInt()
+                require(magic == PACK_MAGIC || magic == PACK_MAGIC_V2)
+                if (magic == PACK_MAGIC_V2) {
+                    val dictCount = input.readInt()
+                    require(dictCount in 0..65536)
+                    repeat(dictCount) {
+                        val headerSize = input.readInt()
+                        require(headerSize in 1..MAX_BRUSH_HEADER_BYTES)
+                        var remaining = headerSize.toLong()
+                        while (remaining > 0L) {
+                            val skipped = input.skip(remaining)
+                            if (skipped > 0L) remaining -= skipped
+                            else {
+                                if (input.read() < 0) throw EOFException("Truncated stroke pack")
+                                remaining--
+                            }
+                        }
+                    }
+                }
                 input.readInt().also { require(it in requested.size..1_000_000) }
             }
             if (count == requested.size) {
