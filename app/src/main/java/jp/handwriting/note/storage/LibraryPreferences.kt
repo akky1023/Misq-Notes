@@ -31,7 +31,8 @@ internal data class LibraryPreferences(val folders: List<NoteFolder> = emptyList
     val strokeCache: StrokeCacheMode = StrokeCacheMode.NEARBY,
     val previewOnRight: Boolean = false, val previewWidthDp: Float = 0f, val previewHandlePosition: Float = 0.5f,
     val gridColumnsPortrait: Int = DEFAULT_GRID_COLUMNS_PORTRAIT,
-    val gridColumnsLandscape: Int = DEFAULT_GRID_COLUMNS_LANDSCAPE) {
+    val gridColumnsLandscape: Int = DEFAULT_GRID_COLUMNS_LANDSCAPE,
+    val compactGrid: Boolean = false) {
     private val foldersById: Map<String, NoteFolder>
 
     init {
@@ -64,16 +65,18 @@ internal data class LibraryPreferences(val folders: List<NoteFolder> = emptyList
         require(orders.values.sumOf { it.size.toLong() } <= 100000)
         orders.forEach { (_, notes) -> require(notes.distinct().size == notes.size); notes.forEach { require(UUID.fromString(it).toString() == it) } }
     }
-    fun path(id: String): String {
-        val names = ArrayList<String>()
+    fun breadcrumb(id: String?): List<NoteFolder> {
+        if (id == null) return emptyList()
+        val chain = ArrayList<NoteFolder>()
         var current: String? = id
         while (current != null) {
-            val folder = foldersById.getValue(current)
-            names.add(folder.name)
+            val folder = foldersById[current] ?: break
+            chain.add(folder)
             current = folder.parent
         }
-        return names.asReversed().joinToString(" / ")
+        return chain.asReversed()
     }
+    fun path(id: String): String = breadcrumb(id).joinToString(" / ") { it.name }
     fun added(name: String, parent: String?): LibraryPreferences = copy(folders = folders + NoteFolder(UUID.randomUUID().toString(), NoteFiles.validTitle(name), parent))
     fun sortFor(folder: String?) = sorts[folder.orEmpty()] ?: NoteSort.UPDATED_DESC
     fun sorted(notes: List<NoteSummary>, folder: String?): List<NoteSummary> {
@@ -118,7 +121,7 @@ internal class LibraryPreferencesFile(private val file: File) {
     fun write(value: LibraryPreferences) {
         check(file.parentFile!!.isDirectory || file.parentFile!!.mkdirs())
         val bytes = ByteArrayOutputStream().also { b -> DataOutputStream(b).use { out ->
-            out.writeInt(13); out.writeBoolean(value.grid)
+            out.writeInt(14); out.writeBoolean(value.grid)
             out.writeInt(value.paper.color); out.writeInt(value.paper.pattern.ordinal); out.writeInt(value.paper.lineColor); out.writeInt(value.paper.spacing)
             out.writeFloat(value.paper.lineWidth); out.writeBoolean(value.suppressPenGestures)
             out.writeInt(value.folders.size)
@@ -136,13 +139,14 @@ internal class LibraryPreferencesFile(private val file: File) {
             out.writeFloat(value.previewHandlePosition)
             out.writeInt(value.gridColumnsPortrait)
             out.writeInt(value.gridColumnsLandscape)
+            out.writeBoolean(value.compactGrid)
         } }.toByteArray()
         NoteFiles.atomicWrite(file, bytes, skipUnchanged = true)
         LibraryJson.write(File(file.parentFile, "library.json"), value)
     }
     private fun decode(bytes: ByteArray): LibraryPreferences = DataInputStream(ByteArrayInputStream(bytes)).use { input ->
         try {
-            val version = input.readInt(); require(version in 1..13); val grid = input.readBoolean()
+            val version = input.readInt(); require(version in 1..14); val grid = input.readBoolean()
             var paper = NotePaper(input.readInt(), PaperPattern.entries[input.readInt()], input.readInt(), input.readInt(), if (version >= 2) input.readFloat() else 1f)
             val suppress = version >= 2 && input.readBoolean()
             val count = input.readInt(); require(count in 0..10000)
@@ -174,9 +178,10 @@ internal class LibraryPreferencesFile(private val file: File) {
             val previewHandlePosition = if (version >= 12) input.readFloat() else 0.5f
             val gridColumnsPortrait = if (version >= 13) input.readInt() else DEFAULT_GRID_COLUMNS_PORTRAIT
             val gridColumnsLandscape = if (version >= 13) input.readInt() else DEFAULT_GRID_COLUMNS_LANDSCAPE
+            val compactGrid = version >= 14 && input.readBoolean()
             require(input.available() == 0)
             LibraryPreferences(folders, pairs.toMap(), grid, paper, suppress, sorts, orders, theme, amoled, strokeCache, previewOnRight,
-                previewWidth, previewHandlePosition, gridColumnsPortrait, gridColumnsLandscape)
+                previewWidth, previewHandlePosition, gridColumnsPortrait, gridColumnsLandscape, compactGrid)
         } catch (e: RuntimeException) { throw IOException("Invalid library settings", e) }
     }
 }

@@ -10,6 +10,9 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -22,6 +25,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.ui.graphics.asImageBitmap
@@ -42,7 +46,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import jp.handwriting.note.editor.*
@@ -53,6 +59,17 @@ import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
 
 private val noteDate = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+
+internal const val LIST_TWO_PANE_MIN_WIDTH_DP = 700f
+
+internal fun shouldUseTwoPaneList(
+    isGrid: Boolean,
+    availableWidthDp: Float,
+    hasFolders: Boolean,
+): Boolean = !isGrid && hasFolders && availableWidthDp >= LIST_TWO_PANE_MIN_WIDTH_DP
+
+internal fun calculateFolderPaneWidthDp(availableWidthDp: Float): Float =
+    (availableWidthDp * 0.32f).coerceIn(220f, 320f)
 
 internal fun calculateGridColumnCount(
     availableSizePx: Int,
@@ -112,6 +129,7 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
     var delete by remember { mutableStateOf<NoteSummary?>(null) }
     var exportId by rememberSaveable { mutableStateOf<String?>(null) }
     var sortMenu by remember { mutableStateOf(false) }
+    var viewMenu by remember { mutableStateOf(false) }
     var actionNote by remember(folder) { mutableStateOf<String?>(null) }
     val current = data.folders.firstOrNull { it.id == folder }
     LaunchedEffect(data.folders, working, folder) { if (!working && folder != null && current == null) onFolder(null) }
@@ -134,13 +152,22 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
     val folderBounds = remember(folder) { mutableMapOf<String, Rect>() }
     var rootPosition by remember { mutableStateOf(Offset.Zero) }
     var gridBounds by remember { mutableStateOf(Rect.Zero) }
+    var folderPaneBounds by remember { mutableStateOf(Rect.Zero) }
+    var notePaneBounds by remember { mutableStateOf(Rect.Zero) }
     val state = rememberLazyGridState()
+    val folderListState = rememberLazyListState()
+    val noteListState = rememberLazyListState()
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val scrollEdge = with(density) { 64.dp.toPx() }
     val touchSlop = androidx.compose.ui.platform.LocalViewConfiguration.current.touchSlop
     val latestWorking by rememberUpdatedState(working)
-    LaunchedEffect(folder) { state.scrollToItem(0) }
+    var useTwoPaneListActive by remember { mutableStateOf(false) }
+    LaunchedEffect(folder) {
+        state.scrollToItem(0)
+        folderListState.scrollToItem(0)
+        noteListState.scrollToItem(0)
+    }
     LaunchedEffect(drag.note) {
         if (drag.note == null) return@LaunchedEffect
         var previousFrame = withFrameNanos { it }
@@ -148,14 +175,28 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
             val frame = withFrameNanos { it }
             val seconds = ((frame - previousFrame) / 1_000_000_000f).coerceAtMost(0.05f)
             previousFrame = frame
+            val x = drag.position.x + rootPosition.x
             val y = drag.position.y + rootPosition.y
-            val amount = when {
-                !drag.moved -> 0f
-                y < gridBounds.top + scrollEdge -> -((gridBounds.top + scrollEdge - y) / scrollEdge).coerceIn(0f, 1f)
-                y > gridBounds.bottom - scrollEdge -> ((y - gridBounds.bottom + scrollEdge) / scrollEdge).coerceIn(0f, 1f)
-                else -> 0f
+            if (useTwoPaneListActive) {
+                val targetBounds = if (folderPaneBounds.contains(Offset(x, y))) folderPaneBounds else notePaneBounds
+                val amount = when {
+                    !drag.moved -> 0f
+                    y < targetBounds.top + scrollEdge -> -((targetBounds.top + scrollEdge - y) / scrollEdge).coerceIn(0f, 1f)
+                    y > targetBounds.bottom - scrollEdge -> ((y - targetBounds.bottom + scrollEdge) / scrollEdge).coerceIn(0f, 1f)
+                    else -> 0f
+                }
+                val deltaPx = amount * 900f * density.density * seconds
+                if (targetBounds == folderPaneBounds) folderListState.scrollBy(deltaPx)
+                else noteListState.scrollBy(deltaPx)
+            } else {
+                val amount = when {
+                    !drag.moved -> 0f
+                    y < gridBounds.top + scrollEdge -> -((gridBounds.top + scrollEdge - y) / scrollEdge).coerceIn(0f, 1f)
+                    y > gridBounds.bottom - scrollEdge -> ((y - gridBounds.bottom + scrollEdge) / scrollEdge).coerceIn(0f, 1f)
+                    else -> 0f
+                }
+                state.scrollBy(amount * 900f * density.density * seconds)
             }
-            state.scrollBy(amount * 900f * density.density * seconds)
         }
     }
     fun finishDrag() {
@@ -221,15 +262,6 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (current != null) {
-                        Text(
-                            data.path(current.id),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
                 }
                 if (workspace.syncing) CircularProgressIndicator(Modifier.padding(horizontal = 4.dp).size(20.dp)
                     .semantics { contentDescription = AppMessages.text(R.string.operation_loading_library) }, strokeWidth = 2.dp)
@@ -261,12 +293,45 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
                                 }
                             }
                         }
-                        ToolAction(if (data.grid) AppMessages.text(R.string.list_view) else AppMessages.text(R.string.grid_view), if (data.grid) ToolbarIcons.List else ToolbarIcons.Grid, !working) { model.listGrid(!data.grid) }
+                        Box {
+                            val viewIcon = when {
+                                !data.grid -> ToolbarIcons.List
+                                data.compactGrid -> ToolbarIcons.CompactGrid
+                                else -> ToolbarIcons.Grid
+                            }
+                            ToolAction(AppMessages.text(R.string.view_mode), viewIcon, !working) { viewMenu = true }
+                            DropdownMenu(viewMenu, { viewMenu = false }, shape = RoundedCornerShape(14.dp), containerColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                                DropdownMenuItem(
+                                    text = { Text(AppMessages.text(R.string.grid_view)) },
+                                    onClick = { viewMenu = false; model.listViewMode(grid = true, compactGrid = false) },
+                                    leadingIcon = { Icon(ToolbarIcons.Grid, null) },
+                                    trailingIcon = { if (data.grid && !data.compactGrid) Icon(ToolbarIcons.Check, null, tint = MaterialTheme.colorScheme.primary) },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(AppMessages.text(R.string.compact_grid_view)) },
+                                    onClick = { viewMenu = false; model.listViewMode(grid = true, compactGrid = true) },
+                                    leadingIcon = { Icon(ToolbarIcons.CompactGrid, null) },
+                                    trailingIcon = { if (data.grid && data.compactGrid) Icon(ToolbarIcons.Check, null, tint = MaterialTheme.colorScheme.primary) },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(AppMessages.text(R.string.list_view)) },
+                                    onClick = { viewMenu = false; model.listViewMode(grid = false) },
+                                    leadingIcon = { Icon(ToolbarIcons.List, null) },
+                                    trailingIcon = { if (!data.grid) Icon(ToolbarIcons.Check, null, tint = MaterialTheme.colorScheme.primary) },
+                                )
+                            }
+                        }
                         ToolAction(AppMessages.text(R.string.settings), ToolbarIcons.Settings, !working, onClick = onSettings)
                         ConflictsButton(model, enabled = !working)
                     }
                 }
             }
+            FolderBreadcrumbBar(
+                chain = remember(data.folders, folder) { data.breadcrumb(folder) },
+                enabled = !working,
+                onSelect = onFolder,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            )
             library.error?.let {
                 Surface(
                     Modifier.fillMaxWidth().padding(top = 12.dp),
@@ -281,51 +346,129 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
             }
             val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
             val maxGridColumns = if (isLandscape) data.gridColumnsLandscape else data.gridColumnsPortrait
-            Box(Modifier.weight(1f).fillMaxWidth().onGloballyPositioned { gridBounds = it.boundsInRoot() }, contentAlignment = Alignment.TopCenter) {
-                LazyVerticalGrid(columns = if (data.grid) MaxColumnsGridCells(maxGridColumns) else GridCells.Fixed(1), state = state,
-                    userScrollEnabled = drag.note == null,
-                    modifier = Modifier.widthIn(max = if (data.grid) 1600.dp else 840.dp).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(top = 16.dp, bottom = 152.dp, end = 8.dp)) {
-                    items(folders, key = { "folder:${it.id}" }) { entry ->
-                        DisposableEffect(entry.id) { onDispose { folderBounds.remove(entry.id) } }
-                        FolderTile(entry, data.grid, working, drag.destination == entry.id,
-                            Modifier.onGloballyPositioned { folderBounds[entry.id] = it.boundsInRoot() },
-                            onOpen = { onFolder(entry.id) }, onRename = { renameFolder = entry }, onColor = { colorFolder = entry },
-                            onDelete = { model.deleteFolder(entry.id) }, canDelete = data.folders.none { it.parent == entry.id } && entry.id !in data.locations.values)
-                    }
-                    items(visible, key = { it.id }) { note ->
-                        DisposableEffect(note.id) { onDispose { noteBounds.remove(note.id) } }
-                        NoteTile(note, data.grid, working, model,
-                            Modifier.onGloballyPositioned { noteBounds[note.id] = it.boundsInRoot() }
-                                .graphicsLayer { alpha = if (drag.moved && drag.note?.id == note.id) 0.25f else 1f },
-                            menu = actionNote == note.id, onMenu = { actionNote = note.id }, onDismissMenu = { actionNote = null },
-                            onRename = { rename = note }, onDelete = { delete = note }, onExport = { exportId = note.id })
-                    }
-                    if (folders.isEmpty() && visible.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
-                        Column(
-                            Modifier.fillMaxWidth().padding(vertical = 64.dp, horizontal = 24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+            val sectionDividerColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+            BoxWithConstraints(
+                Modifier.weight(1f).fillMaxWidth().onGloballyPositioned { gridBounds = it.boundsInRoot() },
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                val twoPaneList = shouldUseTwoPaneList(
+                    isGrid = data.grid,
+                    availableWidthDp = maxWidth.value,
+                    hasFolders = folders.isNotEmpty(),
+                )
+                SideEffect { useTwoPaneListActive = twoPaneList }
+                if (twoPaneList) {
+                    val paneContainerWidth = minOf(maxWidth.value, 1280f)
+                    val folderPaneWidth = calculateFolderPaneWidthDp(paneContainerWidth).dp
+                    Row(
+                        Modifier.widthIn(max = 1280.dp).fillMaxSize(),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        Box(
+                            Modifier.width(folderPaneWidth).fillMaxHeight()
+                                .onGloballyPositioned { folderPaneBounds = it.boundsInRoot() },
                         ) {
-                            Surface(
-                                Modifier.size(56.dp),
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                            LazyColumn(
+                                state = folderListState,
+                                userScrollEnabled = drag.note == null,
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                contentPadding = PaddingValues(top = 14.dp, bottom = 152.dp, end = 8.dp),
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(ToolbarIcons.Paper, null, Modifier.size(26.dp), tint = MaterialTheme.colorScheme.primary)
+                                items(folders, key = { "folder:${it.id}" }) { entry ->
+                                    DisposableEffect(entry.id) { onDispose { folderBounds.remove(entry.id) } }
+                                    FolderTile(entry, grid = false, working = working, drop = drag.destination == entry.id,
+                                        modifier = Modifier.onGloballyPositioned { folderBounds[entry.id] = it.boundsInRoot() },
+                                        onOpen = { onFolder(entry.id) }, onRename = { renameFolder = entry }, onColor = { colorFolder = entry },
+                                        onDelete = { model.deleteFolder(entry.id) }, canDelete = data.folders.none { it.parent == entry.id } && entry.id !in data.locations.values)
                                 }
                             }
-                            Text(
-                                AppMessages.text(R.string.empty_library),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            ListScrollIndicator(folderListState, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(4.dp))
+                        }
+                        VerticalDivider(
+                            modifier = Modifier.fillMaxHeight().padding(top = 14.dp, bottom = 24.dp),
+                            thickness = 1.5.dp,
+                            color = sectionDividerColor,
+                        )
+                        Box(
+                            Modifier.weight(1f).fillMaxHeight()
+                                .onGloballyPositioned { notePaneBounds = it.boundsInRoot() },
+                        ) {
+                            LazyColumn(
+                                state = noteListState,
+                                userScrollEnabled = drag.note == null,
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                contentPadding = PaddingValues(top = 14.dp, bottom = 152.dp, end = 8.dp),
+                            ) {
+                                items(visible, key = { it.id }) { note ->
+                                    DisposableEffect(note.id) { onDispose { noteBounds.remove(note.id) } }
+                                    NoteTile(note, grid = false, compactGrid = false, working = working, model = model,
+                                        modifier = Modifier.onGloballyPositioned { noteBounds[note.id] = it.boundsInRoot() }
+                                            .graphicsLayer { alpha = if (drag.moved && drag.note?.id == note.id) 0.25f else 1f },
+                                        menu = actionNote == note.id, onMenu = { actionNote = note.id }, onDismissMenu = { actionNote = null },
+                                        onRename = { rename = note }, onDelete = { delete = note }, onExport = { exportId = note.id })
+                                }
+                            }
+                            ListScrollIndicator(noteListState, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(4.dp))
                         }
                     }
+                } else {
+                    LazyVerticalGrid(columns = if (data.grid) MaxColumnsGridCells(maxGridColumns) else GridCells.Fixed(1), state = state,
+                        userScrollEnabled = drag.note == null,
+                        modifier = Modifier.widthIn(max = if (data.grid) 1600.dp else 840.dp).fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(if (data.grid) 10.dp else 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(top = 14.dp, bottom = 152.dp, end = 8.dp)) {
+                        items(folders, key = { "folder:${it.id}" }) { entry ->
+                            DisposableEffect(entry.id) { onDispose { folderBounds.remove(entry.id) } }
+                            FolderTile(entry, data.grid, working, drag.destination == entry.id,
+                                Modifier.onGloballyPositioned { folderBounds[entry.id] = it.boundsInRoot() },
+                                onOpen = { onFolder(entry.id) }, onRename = { renameFolder = entry }, onColor = { colorFolder = entry },
+                                onDelete = { model.deleteFolder(entry.id) }, canDelete = data.folders.none { it.parent == entry.id } && entry.id !in data.locations.values)
+                        }
+                        if (folders.isNotEmpty() && visible.isNotEmpty()) {
+                            item(key = "folder_note_divider", span = { GridItemSpan(maxLineSpan) }) {
+                                HorizontalDivider(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                    thickness = 1.5.dp,
+                                    color = sectionDividerColor,
+                                )
+                            }
+                        }
+                        items(visible, key = { it.id }) { note ->
+                            DisposableEffect(note.id) { onDispose { noteBounds.remove(note.id) } }
+                            NoteTile(note, data.grid, data.compactGrid, working, model,
+                                Modifier.onGloballyPositioned { noteBounds[note.id] = it.boundsInRoot() }
+                                    .graphicsLayer { alpha = if (drag.moved && drag.note?.id == note.id) 0.25f else 1f },
+                                menu = actionNote == note.id, onMenu = { actionNote = note.id }, onDismissMenu = { actionNote = null },
+                                onRename = { rename = note }, onDelete = { delete = note }, onExport = { exportId = note.id })
+                        }
+                        if (folders.isEmpty() && visible.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+                            Column(
+                                Modifier.fillMaxWidth().padding(vertical = 64.dp, horizontal = 24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Surface(
+                                    Modifier.size(56.dp),
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(ToolbarIcons.Paper, null, Modifier.size(26.dp), tint = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
+                                Text(
+                                    AppMessages.text(R.string.empty_library),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    GridScrollIndicator(state, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(4.dp))
                 }
-                GridScrollIndicator(state, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(4.dp))
             }
         }
         Column(
@@ -368,8 +511,40 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
                 border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
                 shadowElevation = 14.dp,
             ) {
-                if (data.grid) Column { Thumbnail(note, model, Modifier.fillMaxWidth().aspectRatio(1f)); Text(note.title, Modifier.padding(12.dp), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium), maxLines = 2, overflow = TextOverflow.Ellipsis) }
-                else Row(verticalAlignment = Alignment.CenterVertically) { Thumbnail(note, model, Modifier.size(112.dp)); Text(note.title, Modifier.padding(12.dp), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium), maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                when {
+                    data.grid && data.compactGrid -> Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
+                        Thumbnail(note, model, Modifier.fillMaxSize())
+                        CompactThumbnailScrim(Modifier.align(Alignment.BottomCenter))
+                        Text(
+                            note.title,
+                            Modifier.align(Alignment.BottomStart).padding(horizontal = 10.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold),
+                            color = Color.White,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    data.grid -> Column {
+                        Thumbnail(note, model, Modifier.fillMaxWidth().aspectRatio(1f))
+                        Text(
+                            note.title,
+                            Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    else -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        Thumbnail(note, model, Modifier.size(84.dp))
+                        Text(
+                            note.title,
+                            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
         }
     }
@@ -385,6 +560,58 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
         text = { Text(AppMessages.text(R.string.delete_note_help)) },
         confirmButton = { TextButton(onClick = { delete = null; model.deleteNote(note.id) }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(AppMessages.text(R.string.delete)) } },
         dismissButton = { TextButton(onClick = { delete = null }) { Text(AppMessages.text(R.string.discard)) } }) }
+}
+
+@Composable
+private fun FolderBreadcrumbBar(
+    chain: List<NoteFolder>,
+    enabled: Boolean,
+    onSelect: (String?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scroll = rememberScrollState()
+    val segments: List<Pair<String?, String>> = remember(chain) {
+        buildList {
+            add(null to "root")
+            chain.forEach { add(it.id to it.name) }
+        }
+    }
+    LaunchedEffect(chain) { scroll.scrollTo(scroll.maxValue) }
+    Row(
+        modifier = modifier.horizontalScroll(scroll),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.5.sp, lineHeight = 21.sp)
+        segments.forEachIndexed { index, (targetId, label) ->
+            val isCurrent = index == segments.lastIndex
+            Text(
+                text = "/",
+                style = textStyle,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 2.dp),
+            )
+            if (isCurrent) {
+                Text(
+                    text = label,
+                    style = textStyle.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 4.dp),
+                )
+            } else {
+                Text(
+                    text = label,
+                    style = textStyle.copy(fontWeight = FontWeight.Medium),
+                    color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = enabled) { onSelect(targetId) }
+                        .padding(horizontal = 5.dp, vertical = 4.dp),
+                )
+            }
+        }
+    }
 }
 
 private val folderShape = GenericShape { size, _ ->
@@ -440,9 +667,9 @@ private fun FolderTile(entry: NoteFolder, grid: Boolean, working: Boolean, drop:
                 Text(entry.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold), maxLines = 2, overflow = TextOverflow.Ellipsis); Menu()
             }
             if (drop) Text(AppMessages.text(R.string.move_here), Modifier.align(Alignment.Center), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
-        } else Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Surface(Modifier.size(42.dp), shape = RoundedCornerShape(12.dp), color = color.copy(alpha = 0.16f)) {
-                Box(contentAlignment = Alignment.Center) { Icon(ToolbarIcons.Folder, null, Modifier.size(24.dp), tint = color) }
+        } else Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Surface(Modifier.size(36.dp), shape = RoundedCornerShape(10.dp), color = color.copy(alpha = 0.16f)) {
+                Box(contentAlignment = Alignment.Center) { Icon(ToolbarIcons.Folder, null, Modifier.size(20.dp), tint = color) }
             }
             Text(entry.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis); Menu()
         }
@@ -450,7 +677,26 @@ private fun FolderTile(entry: NoteFolder, grid: Boolean, working: Boolean, drop:
 }
 
 @Composable
-private fun NoteTile(note: NoteSummary, grid: Boolean, working: Boolean, model: EditorViewModel, modifier: Modifier,
+private fun CompactThumbnailScrim(modifier: Modifier = Modifier) {
+    Box(
+        modifier
+            .fillMaxWidth()
+            .fillMaxHeight(0.66f)
+            .background(
+                Brush.verticalGradient(
+                    colorStops = arrayOf(
+                        0.0f to Color.Transparent,
+                        0.30f to Color.Black.copy(alpha = 0.34f),
+                        0.68f to Color.Black.copy(alpha = 0.72f),
+                        1.0f to Color.Black.copy(alpha = 0.88f),
+                    ),
+                ),
+            ),
+    )
+}
+
+@Composable
+private fun NoteTile(note: NoteSummary, grid: Boolean, compactGrid: Boolean, working: Boolean, model: EditorViewModel, modifier: Modifier,
     menu: Boolean, onMenu: () -> Unit, onDismissMenu: () -> Unit,
     onRename: () -> Unit, onDelete: () -> Unit, onExport: () -> Unit) {
     Surface(
@@ -464,53 +710,125 @@ private fun NoteTile(note: NoteSummary, grid: Boolean, working: Boolean, model: 
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
         shadowElevation = 1.dp,
     ) {
-        @Composable fun Details(modifier: Modifier) {
-            Column(modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        @Composable fun NoteMenu() {
+            Box {
+                // Keep the held pointer in the grid so it can continue into a drag.
+                DropdownMenu(menu && !working, onDismissMenu, properties = PopupProperties(focusable = false), shape = RoundedCornerShape(14.dp), containerColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                    DropdownMenuItem({ Text(AppMessages.text(R.string.rename)) }, { onDismissMenu(); onRename() }, enabled = note.problem == null)
+                    DropdownMenuItem({ Text(AppMessages.text(R.string.export)) }, { onDismissMenu(); onExport() }, enabled = note.problem == null)
+                    DropdownMenuItem({ Text(AppMessages.text(R.string.delete), color = MaterialTheme.colorScheme.error) }, { onDismissMenu(); onDelete() })
+                }
+            }
+        }
+        @Composable fun Details(modifier: Modifier, overThumbnail: Boolean) {
+            val titleColor = if (overThumbnail) Color.White else MaterialTheme.colorScheme.onSurface
+            val metaColor = if (overThumbnail) Color.White.copy(alpha = 0.86f) else MaterialTheme.colorScheme.onSurfaceVariant
+            val errorColor = if (overThumbnail) Color(0xFFFFB4AB) else MaterialTheme.colorScheme.error
+            val titleSize = when {
+                overThumbnail -> 17.sp
+                grid -> 17.sp
+                else -> 18.sp
+            }
+            val titleLineHeight = when {
+                overThumbnail -> 20.sp
+                grid -> 21.sp
+                else -> 22.sp
+            }
+            val metaFontSize = if (overThumbnail) 10.sp else 10.5.sp
+            val metaLineHeight = if (overThumbnail) 12.5.sp else 13.sp
+            val horizontalPad = if (grid) 10.dp else 12.dp
+            val verticalPad = if (overThumbnail) 8.dp else 7.dp
+            Column(
+                modifier.padding(horizontal = horizontalPad, vertical = verticalPad),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         note.title,
                         Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = titleSize,
+                            lineHeight = titleLineHeight,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = titleColor,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Box {
-                        // Keep the held pointer in the grid so it can continue into a drag.
-                        DropdownMenu(menu && !working, onDismissMenu, properties = PopupProperties(focusable = false), shape = RoundedCornerShape(14.dp), containerColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                            DropdownMenuItem({ Text(AppMessages.text(R.string.rename)) }, { onDismissMenu(); onRename() }, enabled = note.problem == null)
-                            DropdownMenuItem({ Text(AppMessages.text(R.string.export)) }, { onDismissMenu(); onExport() }, enabled = note.problem == null)
-                            DropdownMenuItem({ Text(AppMessages.text(R.string.delete), color = MaterialTheme.colorScheme.error) }, { onDismissMenu(); onDelete() })
+                    NoteMenu()
+                }
+                if (note.provisional) {
+                    if (overThumbnail) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
+                        ) {
+                            Text(
+                                AppMessages.text(R.string.note_provisional),
+                                Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp, lineHeight = 12.sp),
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
                         }
+                    } else {
+                        Text(
+                            AppMessages.text(R.string.note_provisional),
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 13.sp),
+                            color = MaterialTheme.colorScheme.primary,
+                        )
                     }
                 }
-                if (note.provisional) Text(AppMessages.text(R.string.note_provisional), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.height(2.dp))
-                Timestamp(note.createdAt, ToolbarIcons.Created, AppMessages.text(R.string.created_time))
-                Timestamp(note.updatedAt, ToolbarIcons.Updated, AppMessages.text(R.string.updated_time))
-                note.problem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Timestamp(note.createdAt, ToolbarIcons.Created, AppMessages.text(R.string.created_time), metaColor, metaFontSize, metaLineHeight)
+                    Timestamp(note.updatedAt, ToolbarIcons.Updated, AppMessages.text(R.string.updated_time), metaColor, metaFontSize, metaLineHeight)
+                }
+                note.problem?.let {
+                    Text(
+                        it,
+                        color = errorColor,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = metaFontSize, lineHeight = metaLineHeight),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
-        if (grid) Column {
-            Thumbnail(note, model, Modifier.fillMaxWidth().aspectRatio(1f))
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-            Details(Modifier.fillMaxWidth())
-        } else Row(Modifier.height(IntrinsicSize.Min), verticalAlignment = Alignment.CenterVertically) {
-            Thumbnail(note, model, Modifier.size(112.dp))
-            VerticalDivider(Modifier.fillMaxHeight(), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-            Details(Modifier.weight(1f))
+        when {
+            grid && compactGrid -> Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
+                Thumbnail(note, model, Modifier.fillMaxSize())
+                CompactThumbnailScrim(Modifier.align(Alignment.BottomCenter))
+                Details(Modifier.align(Alignment.BottomStart).fillMaxWidth(), overThumbnail = true)
+            }
+            grid -> Column {
+                Thumbnail(note, model, Modifier.fillMaxWidth().aspectRatio(1f))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                Details(Modifier.fillMaxWidth(), overThumbnail = false)
+            }
+            else -> Row(Modifier.height(IntrinsicSize.Min), verticalAlignment = Alignment.CenterVertically) {
+                Thumbnail(note, model, Modifier.size(84.dp))
+                VerticalDivider(Modifier.fillMaxHeight(), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                Details(Modifier.weight(1f), overThumbnail = false)
+            }
         }
     }
 }
 
 @Composable
-private fun Timestamp(time: Long, icon: ImageVector, label: String) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
+private fun Timestamp(
+    time: Long,
+    icon: ImageVector,
+    label: String,
+    color: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    fontSize: TextUnit = 10.5.sp,
+    lineHeight: TextUnit = 13.sp,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp),
         modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = label }) {
-        Icon(icon, null, Modifier.size(13.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f))
+        Icon(icon, null, Modifier.size(11.dp), tint = color.copy(alpha = color.alpha * 0.85f))
         Text(
             noteDate.format(Instant.ofEpochMilli(time).atZone(ZoneId.systemDefault())),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = fontSize, lineHeight = lineHeight),
+            color = color,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

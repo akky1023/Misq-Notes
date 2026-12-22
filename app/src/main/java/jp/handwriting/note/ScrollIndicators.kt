@@ -2,6 +2,7 @@ package jp.handwriting.note
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -33,6 +34,19 @@ internal fun GridScrollIndicator(state: LazyGridState, modifier: Modifier) {
     val scrollable = state.canScrollForward || state.canScrollBackward
     val fraction = if (!scrollable || total == 0) 1f else (visible.size.toFloat() / total).coerceAtMost(0.9f)
     val progress = if (!state.canScrollForward && state.canScrollBackward) 1f else if (total <= visible.size) 0f else state.firstVisibleItemIndex.toFloat() / (total - visible.size)
+        fraction to progress
+    }, modifier)
+}
+
+@Composable
+internal fun ListScrollIndicator(state: LazyListState, modifier: Modifier) {
+    ScrollIndicator({
+        val info = state.layoutInfo
+        val visible = info.visibleItemsInfo
+        val total = info.totalItemsCount
+        val scrollable = state.canScrollForward || state.canScrollBackward
+        val fraction = if (!scrollable || total == 0) 1f else (visible.size.toFloat() / total).coerceAtMost(0.9f)
+        val progress = if (!state.canScrollForward && state.canScrollBackward) 1f else if (total <= visible.size) 0f else state.firstVisibleItemIndex.toFloat() / (total - visible.size)
         fraction to progress
     }, modifier)
 }

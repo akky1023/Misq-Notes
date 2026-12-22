@@ -153,6 +153,8 @@
     <string name="ascending" formatted="false">"昇順"</string>
     <string name="list_view" formatted="false">"リスト表示"</string>
     <string name="grid_view" formatted="false">"グリッド表示"</string>
+    <string name="compact_grid_view" formatted="false">"コンパクト表示"</string>
+    <string name="view_mode" formatted="false">"表示形式"</string>
     <string name="empty_library" formatted="false">"右下のボタンからノートやフォルダを作成できます。"</string>
     <string name="create_folder" formatted="false">"フォルダを作成"</string>
     <string name="create_note_description" formatted="false">"新しいノート"</string>
