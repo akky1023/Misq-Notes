@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.11.0](https://github.com/akky1023/Misq-Notes/compare/v0.10.0...v0.11.0) (2026-12-22)
+
+
+### 機能追加
+
+* ノート一覧の2ペインリスト・コンパクト表示・フォルダ階層パンくずリストを追加し省スペース化 ([ab966dd](https://github.com/akky1023/Misq-Notes/commit/ab966dd0b814c79e4c2f290376f760fd0fb55a96))
+
+
+### 修正
+
+* ブラシヘッダー辞書化パック(V2)を含む編集セッション確定時のエラーを修正 ([d24eb44](https://github.com/akky1023/Misq-Notes/commit/d24eb44b19173c1fbcf77b39bcd410b14b9cb6ef))
+
 ## [0.10.0](https://github.com/akky1023/Misq-Notes/compare/v0.9.0...v0.10.0) (2026-12-21)
 
 
