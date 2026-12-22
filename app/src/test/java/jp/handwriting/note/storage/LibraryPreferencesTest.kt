@@ -16,12 +16,29 @@ class LibraryPreferencesTest {
         val reversed = folders.asReversed()
         val value = LibraryPreferences(folders = reversed)
         assertEquals(folders.joinToString(" / ") { it.name }, value.path(folders.last().id))
+        assertEquals(emptyList<NoteFolder>(), value.breadcrumb(null))
+        assertEquals(listOf(folders.first()), value.breadcrumb(folders.first().id))
+        assertEquals(folders.take(2), value.breadcrumb(folders[1].id))
         assertThrows(IllegalArgumentException::class.java) {
             LibraryPreferences(folders = reversed.dropLast(1) + folders.first().copy(parent = folders.last().id))
         }
         assertThrows(IllegalArgumentException::class.java) {
             LibraryPreferences(folders = reversed.dropLast(1))
         }
+    }
+
+    @Test fun compactGridSurvivesRestartAndVersionThirteenDefaultsToStandard() {
+        val file = File(temp.newFolder(), "library.hwp")
+        assertFalse(LibraryPreferencesFile(file).read().compactGrid)
+        for (compact in listOf(false, true)) {
+            val value = LibraryPreferences(grid = true, compactGrid = compact)
+            LibraryPreferencesFile(file).write(value)
+            assertEquals(value, LibraryPreferencesFile(file).read())
+        }
+        val old = NoteFiles.readEnvelope(file).dropLast(1).toByteArray()
+        java.nio.ByteBuffer.wrap(old).putInt(13)
+        NoteFiles.atomicWrite(file, old)
+        assertEquals(LibraryPreferences(), LibraryPreferencesFile(file).read())
     }
 
     @Test fun gridColumnsSurviveRestartAndVersionTwelveUsesDefaults() {
@@ -33,7 +50,7 @@ class LibraryPreferencesTest {
                 assertEquals(value, LibraryPreferencesFile(file).read())
             }
         }
-        val old = NoteFiles.readEnvelope(file).dropLast(8).toByteArray()
+        val old = NoteFiles.readEnvelope(file).dropLast(9).toByteArray()
         java.nio.ByteBuffer.wrap(old).putInt(12)
         NoteFiles.atomicWrite(file, old)
         assertEquals(LibraryPreferences(), LibraryPreferencesFile(file).read())
@@ -55,7 +72,7 @@ class LibraryPreferencesTest {
                 assertEquals(value, LibraryPreferencesFile(file).read())
             }
         }
-        val old = NoteFiles.readEnvelope(file).dropLast(16).toByteArray()
+        val old = NoteFiles.readEnvelope(file).dropLast(17).toByteArray()
         java.nio.ByteBuffer.wrap(old).putInt(11)
         NoteFiles.atomicWrite(file, old)
         assertEquals(LibraryPreferences(previewOnRight = true), LibraryPreferencesFile(file).read())
@@ -78,7 +95,7 @@ class LibraryPreferencesTest {
             LibraryPreferencesFile(file).write(value)
             assertEquals(value, LibraryPreferencesFile(file).read())
         }
-        val old = NoteFiles.readEnvelope(file).dropLast(17).toByteArray()
+        val old = NoteFiles.readEnvelope(file).dropLast(18).toByteArray()
         java.nio.ByteBuffer.wrap(old).putInt(10)
         NoteFiles.atomicWrite(file, old)
         assertEquals(LibraryPreferences(), LibraryPreferencesFile(file).read())
@@ -89,16 +106,16 @@ class LibraryPreferencesTest {
         for (left in listOf(false, true)) {
             LibraryPreferencesFile(file).write(value)
             val bytes = NoteFiles.readEnvelope(file)
-            bytes[bytes.lastIndex - 17] = if (left) 1 else 0
+            bytes[bytes.lastIndex - 18] = if (left) 1 else 0
             NoteFiles.atomicWrite(file, bytes)
             assertEquals(value, LibraryPreferencesFile(file).read())
-            val versionTen = bytes.dropLast(17).toByteArray()
+            val versionTen = bytes.dropLast(18).toByteArray()
             java.nio.ByteBuffer.wrap(versionTen).putInt(10)
             NoteFiles.atomicWrite(file, versionTen)
             assertEquals(LibraryPreferences(), LibraryPreferencesFile(file).read())
         }
         LibraryPreferencesFile(file).write(value)
-        val old = NoteFiles.readEnvelope(file).dropLast(18).toByteArray()
+        val old = NoteFiles.readEnvelope(file).dropLast(19).toByteArray()
         java.nio.ByteBuffer.wrap(old).putInt(9)
         NoteFiles.atomicWrite(file, old)
         assertEquals(LibraryPreferences(), LibraryPreferencesFile(file).read())
@@ -109,7 +126,7 @@ class LibraryPreferencesTest {
         val current = LibraryPreferences(theme = AppThemeMode.DARK, amoled = true)
         LibraryPreferencesFile(file).write(current)
         assertEquals(current, LibraryPreferencesFile(file).read())
-        val currentBytes = NoteFiles.readEnvelope(file).dropLast(34).toByteArray()
+        val currentBytes = NoteFiles.readEnvelope(file).dropLast(35).toByteArray()
         for (oldChoice in listOf(0, 1)) {
             val versionSix = (currentBytes + byteArrayOf(oldChoice.toByte())).also { java.nio.ByteBuffer.wrap(it).putInt(6) }
             NoteFiles.atomicWrite(file, versionSix)
@@ -123,7 +140,7 @@ class LibraryPreferencesTest {
             LibraryPreferencesFile(file).write(value)
             assertEquals(value, LibraryPreferencesFile(file).read())
         }
-        val old = NoteFiles.readEnvelope(file).dropLast(34).toByteArray()
+        val old = NoteFiles.readEnvelope(file).dropLast(35).toByteArray()
         java.nio.ByteBuffer.wrap(old).putInt(7)
         NoteFiles.atomicWrite(file, old)
         assertEquals(jp.handwriting.note.editor.StrokeCacheMode.NEARBY, LibraryPreferencesFile(file).read().strokeCache)
@@ -295,7 +312,7 @@ class LibraryPreferencesTest {
         val value = LibraryPreferences(paper = NotePaper(pattern = PaperPattern.GRID),
             strokeCache = jp.handwriting.note.editor.StrokeCacheMode.entries.last())
         LibraryPreferencesFile(file).write(value)
-        val bytes = NoteFiles.readEnvelope(file).dropLast(30).toByteArray()
+        val bytes = NoteFiles.readEnvelope(file).dropLast(31).toByteArray()
         java.nio.ByteBuffer.wrap(bytes).putInt(8)
         NoteFiles.atomicWrite(file, bytes)
         assertEquals(value, LibraryPreferencesFile(file).read())

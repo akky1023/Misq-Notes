@@ -124,6 +124,12 @@ internal object ToolbarIcons {
         moveTo(12f, 12f); lineTo(12f, 17f); moveTo(9.5f, 14.5f); lineTo(14.5f, 14.5f)
     }
     val Grid by icon("Grid") { for (x in listOf(4f, 14f)) for (y in listOf(4f, 14f)) { moveTo(x, y); lineTo(x + 6, y); lineTo(x + 6, y + 6); lineTo(x, y + 6); close() } }
+    val CompactGrid by icon("CompactGrid") {
+        for (x in listOf(4f, 14f)) for (y in listOf(4f, 14f)) {
+            moveTo(x, y); lineTo(x + 6, y); lineTo(x + 6, y + 6); lineTo(x, y + 6); close()
+            moveTo(x + 1.5f, y + 4.3f); lineTo(x + 4.5f, y + 4.3f)
+        }
+    }
     val List by icon("List") { for (y in listOf(5f, 12f, 19f)) { moveTo(4f, y); lineTo(6f, y); moveTo(10f, y); lineTo(21f, y) } }
     val Created by icon("Created") { moveTo(3f, 5f); lineTo(21f, 5f); lineTo(21f, 21f); lineTo(3f, 21f); close(); moveTo(7f, 3f); lineTo(7f, 8f); moveTo(17f, 3f); lineTo(17f, 8f); moveTo(8f, 14f); lineTo(16f, 14f); moveTo(12f, 10f); lineTo(12f, 18f) }
     val Updated by icon("Updated") { moveTo(21f, 12f); curveTo(21f, 24f, 3f, 24f, 3f, 12f); curveTo(3f, 0f, 21f, 0f, 21f, 12f); moveTo(12f, 7f); lineTo(12f, 12f); lineTo(16f, 15f) }

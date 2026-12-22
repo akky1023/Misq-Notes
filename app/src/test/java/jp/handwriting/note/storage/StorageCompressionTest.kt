@@ -88,4 +88,46 @@ class StorageCompressionTest {
         reloaded.verify(updated)
         assertTrue(reloaded.dependencies(pageId).contains(packObjectId))
     }
+
+    @Test fun squashesEditSessionContainingDictionaryEncodedStrokePacks() {
+        val store = ImmutableNoteStore(temporary.newFolder("squash-store"))
+        val base = store.create(NoteInfo(UUID.randomUUID().toString(), "Squash V2 Test", 1L, 1L))
+        val expected = LinkedHashMap<StrokeRef, ByteArray>()
+        val entries = (1..6).map { i ->
+            val ref = StrokeRef(i.toLong(), UUID.randomUUID().toString())
+            val payload = ByteArray(120) { j -> ((i * 19 + j * 13) and 0xFF).toByte() }
+            val bytes = fakeInkStroke(brushSeed = 1, payloadBytes = payload)
+            expected[ref] = bytes
+            val y = i * 5f
+            ref to (StrokePlacement(y, y, y + 4f) to bytes)
+        }
+
+        // All strokes in the V2 pack survive -> squash reuses the V2 pack directly.
+        val draftAll = store.edit(base, base.info, 7L, emptySet(), entries)
+        val packId = store.rows(draftAll.pages.first()).first().body.objectId
+        val magic = File(store.directory, "objects/$packId").inputStream().use { input ->
+            ByteBuffer.wrap(ByteArray(4).also { check(input.read(it) == 4) }).int
+        }
+        assertEquals(0x4D535034, magic)
+
+        val squashedAll = store.squashEditSession(base, draftAll)
+        store.verify(squashedAll)
+        val restoredAll = store.read(squashedAll, expected.keys.toList()).toMap()
+        assertEquals(expected.size, restoredAll.size)
+        for ((ref, bytes) in expected) {
+            assertArrayEquals(bytes, restoredAll.getValue(ref))
+        }
+
+        // Some strokes in the V2 pack are deleted in the same session -> squash repacks survivors.
+        val deletedIds = setOf(1L, 2L)
+        val draftSubset = store.edit(draftAll, draftAll.info, 7L, deletedIds, emptyList())
+        val squashedSubset = store.squashEditSession(base, draftSubset)
+        store.verify(squashedSubset)
+        val surviving = expected.filterKeys { it.id !in deletedIds }
+        val restoredSubset = store.read(squashedSubset, surviving.keys.toList()).toMap()
+        assertEquals(surviving.size, restoredSubset.size)
+        for ((ref, bytes) in surviving) {
+            assertArrayEquals(bytes, restoredSubset.getValue(ref))
+        }
+    }
 }
