@@ -71,6 +71,57 @@ internal fun shouldUseTwoPaneList(
 internal fun calculateFolderPaneWidthDp(availableWidthDp: Float): Float =
     (availableWidthDp * 0.32f).coerceIn(220f, 320f)
 
+internal enum class FolderDragAction { NONE, MOVE_INTO, REORDER }
+
+internal fun resolveFolderDragAction(
+    point: Offset,
+    targetBounds: Rect,
+    grid: Boolean,
+    fromIndex: Int,
+    toIndex: Int,
+): FolderDragAction {
+    if (!targetBounds.contains(point) || fromIndex < 0 || toIndex < 0 || fromIndex == toIndex) {
+        return FolderDragAction.NONE
+    }
+    val movingForward = fromIndex < toIndex
+    return if (grid) {
+        val marginX = targetBounds.width * 0.22f
+        val marginY = targetBounds.height * 0.22f
+        val inReorderEdge = if (movingForward) {
+            point.x >= targetBounds.right - marginX || point.y >= targetBounds.bottom - marginY
+        } else {
+            point.x <= targetBounds.left + marginX || point.y <= targetBounds.top + marginY
+        }
+        val inApproachEdge = if (movingForward) {
+            point.x <= targetBounds.left + marginX || point.y <= targetBounds.top + marginY
+        } else {
+            point.x >= targetBounds.right - marginX || point.y >= targetBounds.bottom - marginY
+        }
+        when {
+            inReorderEdge -> FolderDragAction.REORDER
+            !inApproachEdge -> FolderDragAction.MOVE_INTO
+            else -> FolderDragAction.NONE
+        }
+    } else {
+        val marginY = targetBounds.height * 0.25f
+        val inReorderEdge = if (movingForward) {
+            point.y >= targetBounds.bottom - marginY
+        } else {
+            point.y <= targetBounds.top + marginY
+        }
+        val inApproachEdge = if (movingForward) {
+            point.y <= targetBounds.top + marginY
+        } else {
+            point.y >= targetBounds.bottom - marginY
+        }
+        when {
+            inReorderEdge -> FolderDragAction.REORDER
+            !inApproachEdge -> FolderDragAction.MOVE_INTO
+            else -> FolderDragAction.NONE
+        }
+    }
+}
+
 internal fun calculateGridColumnCount(
     availableSizePx: Int,
     spacingPx: Int,
@@ -105,15 +156,23 @@ private class MaxColumnsGridCells(
 @Stable
 private class NoteDrag {
     var note by mutableStateOf<NoteSummary?>(null)
+    var folder by mutableStateOf<NoteFolder?>(null)
     var position by mutableStateOf(Offset.Zero)
     var grab by mutableStateOf(Offset.Zero)
     var width by mutableFloatStateOf(0f)
     var order by mutableStateOf<List<String>?>(null)
+    var folderOrder by mutableStateOf<List<String>?>(null)
     var destination by mutableStateOf<String?>(null)
+    var parentDrop by mutableStateOf(false)
     var initialOrder = emptyList<String>()
+    var initialFolderOrder = emptyList<String>()
     var movement = Offset.Zero
     var moved = false
-    fun clear() { note = null; order = null; destination = null; movement = Offset.Zero; moved = false }
+    val active get() = note != null || folder != null
+    fun clear() {
+        note = null; folder = null; order = null; folderOrder = null
+        destination = null; parentDrop = false; movement = Offset.Zero; moved = false
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -131,15 +190,23 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
     var sortMenu by remember { mutableStateOf(false) }
     var viewMenu by remember { mutableStateOf(false) }
     var actionNote by remember(folder) { mutableStateOf<String?>(null) }
+    var actionFolder by remember(folder) { mutableStateOf<String?>(null) }
     val current = data.folders.firstOrNull { it.id == folder }
     LaunchedEffect(data.folders, working, folder) { if (!working && folder != null && current == null) onFolder(null) }
     BackHandler(folder != null) { onFolder(current?.parent) }
-    BackHandler(actionNote != null) { actionNote = null }
-    val folders = remember(data.folders, folder) { data.folders.filter { it.parent == folder }.sortedBy { it.name } }
+    BackHandler(actionNote != null || actionFolder != null) { actionNote = null; actionFolder = null }
+    val savedFolders = remember(data.folders, folder) { data.foldersIn(folder) }
     val sorted = remember(data.locations, data.sortFor(folder), data.orders[folder.orEmpty()], notes, folder) {
         data.sorted(notes, folder)
     }
     val drag = remember(folder) { NoteDrag() }
+    val dragFolderOrder = drag.folderOrder
+    val folders = remember(dragFolderOrder, savedFolders) {
+        dragFolderOrder?.let { order ->
+            val ranks = order.withIndex().associate { it.value to it.index }
+            savedFolders.sortedBy { ranks[it.id] ?: Int.MAX_VALUE }
+        } ?: savedFolders
+    }
     val dragOrder = drag.order
     val visible = remember(dragOrder, sorted) {
         dragOrder?.let { order ->
@@ -147,9 +214,13 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
             sorted.sortedBy { ranks[it.id] ?: Int.MAX_VALUE }
         } ?: sorted
     }
+    val latestFolders by rememberUpdatedState(folders)
     val latestVisible by rememberUpdatedState(visible)
+    val latestParent by rememberUpdatedState(current?.parent)
+    val latestGrid by rememberUpdatedState(data.grid)
     val noteBounds = remember(folder) { mutableMapOf<String, Rect>() }
     val folderBounds = remember(folder) { mutableMapOf<String, Rect>() }
+    var parentBounds by remember(folder) { mutableStateOf<Rect?>(null) }
     var rootPosition by remember { mutableStateOf(Offset.Zero) }
     var gridBounds by remember { mutableStateOf(Rect.Zero) }
     var folderPaneBounds by remember { mutableStateOf(Rect.Zero) }
@@ -168,17 +239,17 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
         folderListState.scrollToItem(0)
         noteListState.scrollToItem(0)
     }
-    LaunchedEffect(drag.note) {
-        if (drag.note == null) return@LaunchedEffect
+    LaunchedEffect(drag.note, drag.folder) {
+        if (!drag.active) return@LaunchedEffect
         var previousFrame = withFrameNanos { it }
-        while (drag.note != null) {
+        while (drag.active) {
             val frame = withFrameNanos { it }
             val seconds = ((frame - previousFrame) / 1_000_000_000f).coerceAtMost(0.05f)
             previousFrame = frame
             val x = drag.position.x + rootPosition.x
             val y = drag.position.y + rootPosition.y
             if (useTwoPaneListActive) {
-                val targetBounds = if (folderPaneBounds.contains(Offset(x, y))) folderPaneBounds else notePaneBounds
+                val targetBounds = if (drag.folder != null || folderPaneBounds.contains(Offset(x, y))) folderPaneBounds else notePaneBounds
                 val amount = when {
                     !drag.moved -> 0f
                     y < targetBounds.top + scrollEdge -> -((targetBounds.top + scrollEdge - y) / scrollEdge).coerceIn(0f, 1f)
@@ -201,10 +272,23 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
     }
     fun finishDrag() {
         val note = drag.note
+        val draggedFolder = drag.folder
+        val point = drag.position + rootPosition
+        val onParent = folder != null && parentBounds?.contains(point) == true
         if (note != null && drag.moved && !latestWorking) {
-            val destination = folderBounds.entries.firstOrNull { it.value.contains(drag.position + rootPosition) }?.key
-            if (destination != null) model.moveNote(note.id, destination.ifEmpty { null })
-            else if (drag.order != drag.initialOrder) drag.order?.let { model.reorderNotes(folder, it) }
+            val destination = folderBounds.entries.firstOrNull { it.value.contains(point) }?.key
+            when {
+                onParent -> model.moveNote(note.id, latestParent)
+                destination != null -> model.moveNote(note.id, destination)
+                drag.order != drag.initialOrder -> drag.order?.let { model.reorderNotes(folder, it) }
+            }
+        } else if (draggedFolder != null && drag.moved && !latestWorking) {
+            val destination = drag.destination?.takeIf { it != draggedFolder.id }
+            when {
+                onParent -> model.moveFolder(draggedFolder.id, latestParent)
+                destination != null -> model.moveFolder(draggedFolder.id, destination)
+                drag.folderOrder != drag.initialFolderOrder -> drag.folderOrder?.let { model.reorderFolders(folder, it) }
+            }
         }
         drag.clear()
     }
@@ -213,44 +297,78 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
             detectDragGesturesAfterLongPress(
                 onDragStart = { point ->
                     if (!latestWorking) {
-                        val hit = noteBounds.entries.firstOrNull { it.value.contains(point + rootPosition) }
+                        val rootPoint = point + rootPosition
+                        val hit = noteBounds.entries.firstOrNull { it.value.contains(rootPoint) }
                         val note = latestVisible.firstOrNull { it.id == hit?.key }
                         if (note != null && hit != null) {
-                            drag.note = note; drag.position = point; drag.grab = point + rootPosition - hit.value.topLeft
+                            drag.note = note; drag.position = point; drag.grab = rootPoint - hit.value.topLeft
                             drag.width = hit.value.width; drag.initialOrder = latestVisible.map { it.id }; drag.order = drag.initialOrder
-                            actionNote = note.id
+                            actionFolder = null; actionNote = note.id
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        } else {
+                            val folderHit = folderBounds.entries.firstOrNull { it.value.contains(rootPoint) }
+                            val targetFolder = latestFolders.firstOrNull { it.id == folderHit?.key }
+                            if (targetFolder != null && folderHit != null) {
+                                drag.folder = targetFolder; drag.position = point; drag.grab = rootPoint - folderHit.value.topLeft
+                                drag.width = folderHit.value.width; drag.initialFolderOrder = latestFolders.map { it.id }; drag.folderOrder = drag.initialFolderOrder
+                                actionNote = null; actionFolder = targetFolder.id
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            }
                         }
                     }
-                }, onDragEnd = ::finishDrag, onDragCancel = { drag.clear(); actionNote = null },
+                }, onDragEnd = ::finishDrag, onDragCancel = { drag.clear(); actionNote = null; actionFolder = null },
             ) { change, delta ->
-                if (drag.note == null) return@detectDragGesturesAfterLongPress
+                if (!drag.active) return@detectDragGesturesAfterLongPress
                 change.consume(); drag.position += delta
                 drag.movement += delta
                 if (!drag.moved && drag.movement.getDistance() > touchSlop) {
-                    drag.moved = true; actionNote = null
+                    drag.moved = true; actionNote = null; actionFolder = null
                 }
                 if (!drag.moved) return@detectDragGesturesAfterLongPress
                 val point = drag.position + rootPosition
-                drag.destination = folderBounds.entries.firstOrNull { it.value.contains(point) }?.key
-                if (drag.destination == null) {
-                    val target = noteBounds.entries.firstOrNull { it.key != drag.note!!.id && it.value.contains(point) }?.key
-                    val order = drag.order.orEmpty().toMutableList()
-                    val from = order.indexOf(drag.note!!.id); val to = order.indexOf(target)
-                    if (from >= 0 && to >= 0 && from != to) { order.add(to, order.removeAt(from)); drag.order = order }
+                drag.parentDrop = folder != null && parentBounds?.contains(point) == true
+                if (drag.note != null) {
+                    drag.destination = if (drag.parentDrop) null else folderBounds.entries.firstOrNull { it.value.contains(point) }?.key
+                    if (!drag.parentDrop && drag.destination == null) {
+                        val target = noteBounds.entries.firstOrNull { it.key != drag.note!!.id && it.value.contains(point) }?.key
+                        val order = drag.order.orEmpty().toMutableList()
+                        val from = order.indexOf(drag.note!!.id); val to = order.indexOf(target)
+                        if (from >= 0 && to >= 0 && from != to) { order.add(to, order.removeAt(from)); drag.order = order }
+                    }
+                } else if (drag.folder != null) {
+                    if (drag.parentDrop) {
+                        drag.destination = null
+                    } else {
+                        val hit = folderBounds.entries.firstOrNull { it.key != drag.folder!!.id && it.value.contains(point) }
+                        if (hit == null) {
+                            drag.destination = null
+                        } else {
+                            val order = drag.folderOrder.orEmpty().toMutableList()
+                            val from = order.indexOf(drag.folder!!.id)
+                            val to = order.indexOf(hit.key)
+                            when (resolveFolderDragAction(point, hit.value, latestGrid, from, to)) {
+                                FolderDragAction.MOVE_INTO -> drag.destination = hit.key
+                                FolderDragAction.REORDER -> {
+                                    drag.destination = null
+                                    order.add(to, order.removeAt(from))
+                                    drag.folderOrder = order
+                                }
+                                FolderDragAction.NONE -> drag.destination = null
+                            }
+                        }
+                    }
                 }
             }
         }) {
         Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (folder != null) {
-                    val parent = current?.parent.orEmpty()
-                    DisposableEffect(parent) { onDispose { folderBounds.remove(parent) } }
+                    DisposableEffect(folder) { onDispose { parentBounds = null } }
                     Surface(
-                        Modifier.onGloballyPositioned { folderBounds[parent] = it.boundsInRoot() },
+                        Modifier.onGloballyPositioned { parentBounds = it.boundsInRoot() },
                         shape = CircleShape,
-                        color = if (drag.destination == parent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLowest,
-                        border = BorderStroke(1.dp, if (drag.destination == parent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+                        color = if (drag.parentDrop) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLowest,
+                        border = BorderStroke(if (drag.parentDrop) 2.5.dp else 1.dp, if (drag.parentDrop) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
                     ) {
                         ToolAction(AppMessages.text(R.string.parent_folder_drop), ToolbarIcons.Back, !working) { onFolder(current?.parent) }
                     }
@@ -370,7 +488,7 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
                         ) {
                             LazyColumn(
                                 state = folderListState,
-                                userScrollEnabled = drag.note == null,
+                                userScrollEnabled = !drag.active,
                                 modifier = Modifier.fillMaxSize(),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                                 contentPadding = PaddingValues(top = 14.dp, bottom = 152.dp, end = 8.dp),
@@ -378,7 +496,9 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
                                 items(folders, key = { "folder:${it.id}" }) { entry ->
                                     DisposableEffect(entry.id) { onDispose { folderBounds.remove(entry.id) } }
                                     FolderTile(entry, grid = false, working = working, drop = drag.destination == entry.id,
-                                        modifier = Modifier.onGloballyPositioned { folderBounds[entry.id] = it.boundsInRoot() },
+                                        modifier = Modifier.onGloballyPositioned { folderBounds[entry.id] = it.boundsInRoot() }
+                                            .graphicsLayer { alpha = if (drag.moved && drag.folder?.id == entry.id) 0.25f else 1f },
+                                        menu = actionFolder == entry.id, onMenu = { actionNote = null; actionFolder = entry.id }, onDismissMenu = { actionFolder = null },
                                         onOpen = { onFolder(entry.id) }, onRename = { renameFolder = entry }, onColor = { colorFolder = entry },
                                         onDelete = { model.deleteFolder(entry.id) }, canDelete = data.folders.none { it.parent == entry.id } && entry.id !in data.locations.values)
                                 }
@@ -396,7 +516,7 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
                         ) {
                             LazyColumn(
                                 state = noteListState,
-                                userScrollEnabled = drag.note == null,
+                                userScrollEnabled = !drag.active,
                                 modifier = Modifier.fillMaxSize(),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                                 contentPadding = PaddingValues(top = 14.dp, bottom = 152.dp, end = 8.dp),
@@ -406,7 +526,7 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
                                     NoteTile(note, grid = false, compactGrid = false, working = working, model = model,
                                         modifier = Modifier.onGloballyPositioned { noteBounds[note.id] = it.boundsInRoot() }
                                             .graphicsLayer { alpha = if (drag.moved && drag.note?.id == note.id) 0.25f else 1f },
-                                        menu = actionNote == note.id, onMenu = { actionNote = note.id }, onDismissMenu = { actionNote = null },
+                                        menu = actionNote == note.id, onMenu = { actionFolder = null; actionNote = note.id }, onDismissMenu = { actionNote = null },
                                         onRename = { rename = note }, onDelete = { delete = note }, onExport = { exportId = note.id })
                                 }
                             }
@@ -415,7 +535,7 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
                     }
                 } else {
                     LazyVerticalGrid(columns = if (data.grid) MaxColumnsGridCells(maxGridColumns) else GridCells.Fixed(1), state = state,
-                        userScrollEnabled = drag.note == null,
+                        userScrollEnabled = !drag.active,
                         modifier = Modifier.widthIn(max = if (data.grid) 1600.dp else 840.dp).fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(if (data.grid) 10.dp else 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -423,7 +543,9 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
                         items(folders, key = { "folder:${it.id}" }) { entry ->
                             DisposableEffect(entry.id) { onDispose { folderBounds.remove(entry.id) } }
                             FolderTile(entry, data.grid, working, drag.destination == entry.id,
-                                Modifier.onGloballyPositioned { folderBounds[entry.id] = it.boundsInRoot() },
+                                Modifier.onGloballyPositioned { folderBounds[entry.id] = it.boundsInRoot() }
+                                    .graphicsLayer { alpha = if (drag.moved && drag.folder?.id == entry.id) 0.25f else 1f },
+                                menu = actionFolder == entry.id, onMenu = { actionNote = null; actionFolder = entry.id }, onDismissMenu = { actionFolder = null },
                                 onOpen = { onFolder(entry.id) }, onRename = { renameFolder = entry }, onColor = { colorFolder = entry },
                                 onDelete = { model.deleteFolder(entry.id) }, canDelete = data.folders.none { it.parent == entry.id } && entry.id !in data.locations.values)
                         }
@@ -441,7 +563,7 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
                             NoteTile(note, data.grid, data.compactGrid, working, model,
                                 Modifier.onGloballyPositioned { noteBounds[note.id] = it.boundsInRoot() }
                                     .graphicsLayer { alpha = if (drag.moved && drag.note?.id == note.id) 0.25f else 1f },
-                                menu = actionNote == note.id, onMenu = { actionNote = note.id }, onDismissMenu = { actionNote = null },
+                                menu = actionNote == note.id, onMenu = { actionFolder = null; actionNote = note.id }, onDismissMenu = { actionNote = null },
                                 onRename = { rename = note }, onDelete = { delete = note }, onExport = { exportId = note.id })
                         }
                         if (folders.isEmpty() && visible.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
@@ -547,6 +669,34 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
                 }
             }
         }
+        drag.folder?.takeIf { drag.moved }?.let { entry ->
+            val width = with(density) { drag.width.toDp() }
+            val color = Color(entry.color)
+            val text = if (((entry.color ushr 16) and 255) * 299 + ((entry.color ushr 8) and 255) * 587 + (entry.color and 255) * 114 > 150000) Color(0xFF202B33) else Color.White
+            Surface(
+                Modifier.offset { IntOffset((drag.position.x - drag.grab.x).roundToInt(), (drag.position.y - drag.grab.y).roundToInt()) }
+                    .width(width).then(if (data.grid) Modifier.aspectRatio(1.15f) else Modifier)
+                    .semantics { contentDescription = AppMessages.text(R.string.dragging_folder) }
+                    .graphicsLayer { alpha = 0.45f; scaleX = 1.02f; scaleY = 1.02f },
+                shape = if (data.grid) folderShape else RoundedCornerShape(16.dp),
+                color = if (data.grid) color else MaterialTheme.colorScheme.surfaceContainerLowest,
+                contentColor = if (data.grid) text else MaterialTheme.colorScheme.onSurface,
+                border = null,
+                shadowElevation = 4.dp,
+            ) {
+                if (data.grid) Box {
+                    Box(Modifier.fillMaxWidth().fillMaxHeight(0.65f).align(Alignment.BottomCenter).background(text.copy(alpha = 0.07f), RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)))
+                    Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(entry.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                } else Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Surface(Modifier.size(36.dp), shape = RoundedCornerShape(10.dp), color = color.copy(alpha = 0.16f)) {
+                        Box(contentAlignment = Alignment.Center) { Icon(ToolbarIcons.Folder, null, Modifier.size(20.dp), tint = color) }
+                    }
+                    Text(entry.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
     }
     create?.let { kind -> NameDialog(if (kind == "folder") AppMessages.text(R.string.new_folder) else AppMessages.text(R.string.new_note), "", folder = kind == "folder", onDismiss = { create = null }) {
         create = null; if (kind == "folder") model.createFolder(it, folder) else model.createNote(it, folder)
@@ -624,25 +774,28 @@ private val folderShape = GenericShape { size, _ ->
     lineTo(0f, h * 0.06f + r); quadraticTo(0f, h * 0.06f, r, h * 0.06f); close()
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FolderTile(entry: NoteFolder, grid: Boolean, working: Boolean, drop: Boolean, modifier: Modifier,
+    menu: Boolean, onMenu: () -> Unit, onDismissMenu: () -> Unit,
     onOpen: () -> Unit, onRename: () -> Unit, onColor: () -> Unit, onDelete: () -> Unit, canDelete: Boolean) {
-    var menu by remember { mutableStateOf(false) }
     val color = Color(entry.color)
     val text = if (((entry.color ushr 16) and 255) * 299 + ((entry.color ushr 8) and 255) * 587 + (entry.color and 255) * 114 > 150000) Color(0xFF202B33) else Color.White
     Surface(
-        modifier = modifier.fillMaxWidth().combinedClickable(
-            enabled = !working,
-            onClick = onOpen,
-            onLongClickLabel = AppMessages.text(R.string.folder_actions),
-            onLongClick = { menu = true },
-        ).semantics { contentDescription = AppMessages.text(R.string.folder_description, entry.name) }.then(if (grid) Modifier.aspectRatio(1.15f) else Modifier),
+        onClick = onOpen,
+        enabled = !working,
+        modifier = modifier.fillMaxWidth().semantics {
+            contentDescription = AppMessages.text(R.string.folder_description, entry.name)
+            if (!working) onLongClick(AppMessages.text(R.string.folder_actions)) { onMenu(); true }
+        }.then(if (grid) Modifier.aspectRatio(1.15f) else Modifier),
         shape = if (grid) folderShape else RoundedCornerShape(16.dp),
-        color = if (grid) color else MaterialTheme.colorScheme.surfaceContainerLowest,
+        color = when {
+            grid -> color
+            drop -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+            else -> MaterialTheme.colorScheme.surfaceContainerLowest
+        },
         contentColor = if (grid) text else MaterialTheme.colorScheme.onSurface,
         border = when {
-            drop -> BorderStroke(2.5.dp, MaterialTheme.colorScheme.primary)
+            drop -> BorderStroke(3.dp, MaterialTheme.colorScheme.primary)
             !grid -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
             else -> null
         },
@@ -650,12 +803,13 @@ private fun FolderTile(entry: NoteFolder, grid: Boolean, working: Boolean, drop:
     ) {
         @Composable fun Menu() {
             Box {
-                DropdownMenu(menu && !working, { menu = false }, shape = RoundedCornerShape(14.dp), containerColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                    DropdownMenuItem({ Text(AppMessages.text(R.string.rename)) }, { menu = false; onRename() })
-                    DropdownMenuItem({ Text(AppMessages.text(R.string.change_color)) }, { menu = false; onColor() })
+                // Keep the held pointer in the grid so it can continue into a drag.
+                DropdownMenu(menu && !working, onDismissMenu, properties = PopupProperties(focusable = false), shape = RoundedCornerShape(14.dp), containerColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                    DropdownMenuItem({ Text(AppMessages.text(R.string.rename)) }, { onDismissMenu(); onRename() })
+                    DropdownMenuItem({ Text(AppMessages.text(R.string.change_color)) }, { onDismissMenu(); onColor() })
                     DropdownMenuItem(
                         { Text(AppMessages.text(R.string.delete), color = if (canDelete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)) },
-                        { menu = false; onDelete() },
+                        { onDismissMenu(); onDelete() },
                         enabled = canDelete,
                     )
                 }
@@ -666,12 +820,17 @@ private fun FolderTile(entry: NoteFolder, grid: Boolean, working: Boolean, drop:
             Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(entry.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold), maxLines = 2, overflow = TextOverflow.Ellipsis); Menu()
             }
-            if (drop) Text(AppMessages.text(R.string.move_here), Modifier.align(Alignment.Center), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
+            if (drop) {
+                Text(AppMessages.text(R.string.move_here), Modifier.align(Alignment.Center), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
+                Box(Modifier.matchParentSize().border(3.dp, MaterialTheme.colorScheme.primary, folderShape))
+            }
         } else Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Surface(Modifier.size(36.dp), shape = RoundedCornerShape(10.dp), color = color.copy(alpha = 0.16f)) {
                 Box(contentAlignment = Alignment.Center) { Icon(ToolbarIcons.Folder, null, Modifier.size(20.dp), tint = color) }
             }
-            Text(entry.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis); Menu()
+            Text(entry.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (drop) Text(AppMessages.text(R.string.move_here), style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold), color = MaterialTheme.colorScheme.primary)
+            Menu()
         }
     }
 }

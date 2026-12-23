@@ -145,7 +145,7 @@
     <string name="language_save_failed" formatted="false">"Could not save the language setting"</string>
     <string name="recovered_notice" formatted="false">"Restored the previous saved version. Please check your notes."</string>
     <string name="retry" formatted="false">"Retry"</string>
-    <string name="parent_folder_drop" formatted="false">"Go to the parent folder. Drop a note here to move it."</string>
+    <string name="parent_folder_drop" formatted="false">"Go to the parent folder. Drop a note or folder here to move it."</string>
     <string name="notes" formatted="false">"Notes"</string>
     <string name="sort_order">"Sort by: %1$s"</string>
     <string name="manual_order" formatted="false">"Custom order"</string>
@@ -159,6 +159,7 @@
     <string name="create_folder" formatted="false">"Create folder"</string>
     <string name="create_note_description" formatted="false">"New note"</string>
     <string name="dragging_note" formatted="false">"Note being dragged"</string>
+    <string name="dragging_folder" formatted="false">"Folder being dragged"</string>
     <string name="new_note" formatted="false">"New note"</string>
     <string name="rename_note" formatted="false">"Rename note"</string>
     <string name="rename_folder" formatted="false">"Rename folder"</string>

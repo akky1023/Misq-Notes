@@ -318,4 +318,56 @@ class LibraryPreferencesTest {
         assertEquals(value, LibraryPreferencesFile(file).read())
     }
 
+    @Test fun folderReorderingPreservesOtherLevelsAndSurvivesRestart() {
+        val a = UUID.randomUUID().toString(); val b = UUID.randomUUID().toString(); val c = UUID.randomUUID().toString()
+        val x = UUID.randomUUID().toString(); val y = UUID.randomUUID().toString()
+        val initial = LibraryPreferences(folders = listOf(
+            NoteFolder(a, "Alpha"), NoteFolder(x, "Child X", a), NoteFolder(b, "Bravo"), NoteFolder(y, "Child Y", a), NoteFolder(c, "Charlie"),
+        ))
+        assertEquals(listOf(a, b, c), initial.foldersIn(null).map { it.id })
+        assertEquals(listOf(x, y), initial.foldersIn(a).map { it.id })
+
+        val reorderedRoot = initial.reorderedFolders(null, listOf(c, a, b))
+        assertEquals(listOf(c, a, b), reorderedRoot.foldersIn(null).map { it.id })
+        assertEquals(listOf(x, y), reorderedRoot.foldersIn(a).map { it.id })
+        assertEquals(initial, initial.reorderedFolders(null, listOf(a, b, c)))
+
+        val reorderedChild = reorderedRoot.reorderedFolders(a, listOf(y, x))
+        assertEquals(listOf(c, a, b), reorderedChild.foldersIn(null).map { it.id })
+        assertEquals(listOf(y, x), reorderedChild.foldersIn(a).map { it.id })
+
+        val file = File(temp.newFolder(), "library.hwp")
+        LibraryPreferencesFile(file).write(reorderedChild)
+        val restored = LibraryPreferencesFile(file).read()
+        assertEquals(listOf(c, a, b), restored.foldersIn(null).map { it.id })
+        assertEquals(listOf(y, x), restored.foldersIn(a).map { it.id })
+        assertEquals(reorderedChild.folders, NotebookFolders.decode(NotebookFolders.encode(reorderedChild)).folders)
+        assertEquals(reorderedChild.folders, LibraryJson.decode(LibraryJson.encode(reorderedChild)).folders)
+
+        assertThrows(IllegalArgumentException::class.java) { initial.reorderedFolders(null, listOf(a, a)) }
+        assertThrows(IllegalArgumentException::class.java) { initial.reorderedFolders(null, listOf(a, x)) }
+        assertThrows(IllegalArgumentException::class.java) { initial.reorderedFolders(UUID.randomUUID().toString(), emptyList()) }
+    }
+
+    @Test fun movingFolderToParentPreservesChildrenNotesAndRejectsCycles() {
+        val a = UUID.randomUUID().toString(); val b = UUID.randomUUID().toString(); val c = UUID.randomUUID().toString()
+        val note = UUID.randomUUID().toString()
+        val initial = LibraryPreferences(
+            folders = listOf(NoteFolder(a, "Root Child"), NoteFolder(b, "Nested", a), NoteFolder(c, "Deep", b)),
+            locations = mapOf(note to c),
+        )
+        assertEquals(initial, initial.movedFolder(b, a))
+        val promoted = initial.movedFolder(b, null)
+        assertEquals(listOf(a, b), promoted.foldersIn(null).map { it.id })
+        assertTrue(promoted.foldersIn(a).isEmpty())
+        assertEquals(listOf(c), promoted.foldersIn(b).map { it.id })
+        assertEquals(c, promoted.locations[note])
+        assertEquals("Nested / Deep", promoted.path(c))
+
+        assertThrows(IllegalArgumentException::class.java) { initial.movedFolder(a, a) }
+        assertThrows(IllegalArgumentException::class.java) { initial.movedFolder(a, c) }
+        assertThrows(IllegalArgumentException::class.java) { initial.movedFolder(UUID.randomUUID().toString(), null) }
+        assertThrows(IllegalArgumentException::class.java) { initial.movedFolder(b, UUID.randomUUID().toString()) }
+    }
+
 }

@@ -1,5 +1,7 @@
 package jp.handwriting.note
 
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -35,5 +37,27 @@ class NoteListGridColumnsTest {
         assertEquals(220f, calculateFolderPaneWidthDp(600f), 0.01f)
         assertEquals(256f, calculateFolderPaneWidthDp(800f), 0.01f)
         assertEquals(320f, calculateFolderPaneWidthDp(1280f), 0.01f)
+    }
+
+    @Test fun folderDragActionDistinguishesMoveIntoAndReorderInGridAndList() {
+        val bounds = Rect(left = 100f, top = 200f, right = 300f, bottom = 300f)
+        // Grid forward (index 0 -> 1): left approach edge is NONE, center is MOVE_INTO, right/bottom edge is REORDER.
+        assertEquals(FolderDragAction.NONE, resolveFolderDragAction(Offset(110f, 250f), bounds, grid = true, fromIndex = 0, toIndex = 1))
+        assertEquals(FolderDragAction.MOVE_INTO, resolveFolderDragAction(Offset(200f, 250f), bounds, grid = true, fromIndex = 0, toIndex = 1))
+        assertEquals(FolderDragAction.REORDER, resolveFolderDragAction(Offset(280f, 250f), bounds, grid = true, fromIndex = 0, toIndex = 1))
+        assertEquals(FolderDragAction.REORDER, resolveFolderDragAction(Offset(200f, 290f), bounds, grid = true, fromIndex = 0, toIndex = 1))
+        // Grid backward (index 1 -> 0): right approach edge is NONE, center is MOVE_INTO, left/top edge is REORDER.
+        assertEquals(FolderDragAction.NONE, resolveFolderDragAction(Offset(290f, 250f), bounds, grid = true, fromIndex = 1, toIndex = 0))
+        assertEquals(FolderDragAction.MOVE_INTO, resolveFolderDragAction(Offset(200f, 250f), bounds, grid = true, fromIndex = 1, toIndex = 0))
+        assertEquals(FolderDragAction.REORDER, resolveFolderDragAction(Offset(110f, 250f), bounds, grid = true, fromIndex = 1, toIndex = 0))
+        assertEquals(FolderDragAction.REORDER, resolveFolderDragAction(Offset(200f, 210f), bounds, grid = true, fromIndex = 1, toIndex = 0))
+        // List forward (index 0 -> 1): top edge is NONE, center is MOVE_INTO, bottom edge is REORDER.
+        assertEquals(FolderDragAction.NONE, resolveFolderDragAction(Offset(200f, 210f), bounds, grid = false, fromIndex = 0, toIndex = 1))
+        assertEquals(FolderDragAction.MOVE_INTO, resolveFolderDragAction(Offset(200f, 250f), bounds, grid = false, fromIndex = 0, toIndex = 1))
+        assertEquals(FolderDragAction.REORDER, resolveFolderDragAction(Offset(200f, 290f), bounds, grid = false, fromIndex = 0, toIndex = 1))
+        // List backward (index 1 -> 0): bottom edge is NONE, center is MOVE_INTO, top edge is REORDER.
+        assertEquals(FolderDragAction.NONE, resolveFolderDragAction(Offset(200f, 290f), bounds, grid = false, fromIndex = 1, toIndex = 0))
+        assertEquals(FolderDragAction.MOVE_INTO, resolveFolderDragAction(Offset(200f, 250f), bounds, grid = false, fromIndex = 1, toIndex = 0))
+        assertEquals(FolderDragAction.REORDER, resolveFolderDragAction(Offset(200f, 210f), bounds, grid = false, fromIndex = 1, toIndex = 0))
     }
 }

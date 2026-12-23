@@ -77,7 +77,31 @@ internal data class LibraryPreferences(val folders: List<NoteFolder> = emptyList
         return chain.asReversed()
     }
     fun path(id: String): String = breadcrumb(id).joinToString(" / ") { it.name }
+    fun foldersIn(parent: String?): List<NoteFolder> = folders.filter { it.parent == parent }
     fun added(name: String, parent: String?): LibraryPreferences = copy(folders = folders + NoteFolder(UUID.randomUUID().toString(), NoteFiles.validTitle(name), parent))
+    fun reorderedFolders(parent: String?, ids: List<String>): LibraryPreferences {
+        require(parent == null || parent in foldersById)
+        require(ids.distinct().size == ids.size)
+        val siblings = folders.filter { it.parent == parent }
+        val siblingById = siblings.associateBy { it.id }
+        require(ids.all { it in siblingById })
+        val included = ids.toSet()
+        val ordered = ids.map { siblingById.getValue(it) } + siblings.filterNot { it.id in included }
+        if (ordered == siblings) return this
+        val iterator = ordered.iterator()
+        return copy(folders = folders.map { if (it.parent == parent) iterator.next() else it })
+    }
+    fun movedFolder(id: String, newParent: String?): LibraryPreferences {
+        val target = requireNotNull(foldersById[id])
+        if (target.parent == newParent) return this
+        require(newParent == null || newParent in foldersById)
+        var cursor = newParent
+        while (cursor != null) {
+            require(cursor != id)
+            cursor = foldersById[cursor]?.parent
+        }
+        return copy(folders = folders.filterNot { it.id == id } + target.copy(parent = newParent))
+    }
     fun sortFor(folder: String?) = sorts[folder.orEmpty()] ?: NoteSort.UPDATED_DESC
     fun sorted(notes: List<NoteSummary>, folder: String?): List<NoteSummary> {
         val visible = notes.filter { locations[it.id] == folder }

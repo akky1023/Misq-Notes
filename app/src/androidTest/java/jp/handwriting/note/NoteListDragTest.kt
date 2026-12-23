@@ -137,4 +137,105 @@ class NoteListDragTest {
             directory.deleteRecursively()
         }
     }
+
+    @Test fun longPressReordersFoldersAndDropsIntoParentInGridAndList() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val automation = instrumentation.uiAutomation
+        val directory = File(instrumentation.targetContext.cacheDir, "library-folder-drag-${UUID.randomUUID()}")
+        NoteFiles.open(File(directory, "notes"))
+        val parent = UUID.randomUUID().toString()
+        val first = UUID.randomUUID().toString()
+        val second = UUID.randomUUID().toString()
+        LibraryPreferencesFile(File(directory, "library.hwp")).write(LibraryPreferences(folders = listOf(
+            NoteFolder(parent, "Parent"),
+            NoteFolder(first, "Folder A", parent),
+            NoteFolder(second, "Folder B", parent),
+        )))
+        val store = ViewModelStore()
+        lateinit var model: EditorViewModel
+        fun waitUntil(label: String, condition: () -> Boolean) {
+            val deadline = SystemClock.uptimeMillis() + 5_000
+            while (!condition() && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(30)
+            assertTrue(label, condition())
+        }
+        fun find(node: AccessibilityNodeInfo?, label: String): Rect? {
+            if (node == null || !node.refresh()) return null
+            if (node.contentDescription?.toString() == label) return Rect().also(node::getBoundsInScreen)
+            return (0 until node.childCount).firstNotNullOfOrNull { find(node.getChild(it), label) }
+        }
+        fun bounds(label: String): Rect {
+            var result: Rect? = null
+            waitUntil(label) {
+                if (Build.VERSION.SDK_INT >= 34) automation.clearCache()
+                result = find(automation.rootInActiveWindow, label)
+                result != null
+            }
+            return result!!
+        }
+        fun drag(from: Rect, toX: Float, toY: Float) {
+            val down = SystemClock.uptimeMillis()
+            fun send(action: Int, x: Float, y: Float) {
+                MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0).also {
+                    it.source = InputDevice.SOURCE_TOUCHSCREEN
+                    try { instrumentation.sendPointerSync(it) } finally { it.recycle() }
+                }
+            }
+            val x = from.exactCenterX(); val y = from.exactCenterY()
+            send(MotionEvent.ACTION_DOWN, x, y)
+            try {
+                SystemClock.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 150)
+                waitUntil("Long press shows folder actions before dragging") {
+                    automation.rootInActiveWindow?.findAccessibilityNodeInfosByText(AppMessages.text(R.string.change_color))?.isNotEmpty() == true
+                }
+                for (step in 1..12) {
+                    send(MotionEvent.ACTION_MOVE, x + (toX - x) * step / 12, y + (toY - y) * step / 12)
+                    SystemClock.sleep(25)
+                }
+                waitUntil("Dragging dismisses folder action menu") {
+                    automation.rootInActiveWindow?.findAccessibilityNodeInfosByText(AppMessages.text(R.string.change_color))?.isEmpty() == true
+                }
+            } finally { send(MotionEvent.ACTION_UP, toX, toY) }
+        }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    model = ViewModelProvider(object : ViewModelStoreOwner { override val viewModelStore = store })[EditorViewModel::class.java]
+                    model.start(directory)
+                    activity.setContent {
+                        val workspace by model.workspace.collectAsState()
+                        MaterialTheme { NoteList(workspace.notes, workspace.working, model, parent, {}, {}) }
+                    }
+                }
+                waitUntil("fixture loaded") { model.library.value.value.foldersIn(parent).size == 2 && !model.workspace.value.working }
+                for (grid in listOf(true, false)) {
+                    scenario.onActivity {
+                        model.moveFolder(first, parent)
+                        model.listGrid(grid)
+                        model.reorderFolders(parent, listOf(first, second))
+                    }
+                    SystemClock.sleep(250)
+                    val from = bounds(AppMessages.text(R.string.folder_description, "Folder A"))
+                    val target = bounds(AppMessages.text(R.string.folder_description, "Folder B"))
+                    val edgeX = if (grid) target.right - target.width() * 0.1f else target.exactCenterX()
+                    val edgeY = if (grid) target.exactCenterY() else target.bottom - target.height() * 0.1f
+                    drag(from, edgeX, edgeY)
+                    waitUntil("folder reorder in grid=$grid") { model.library.value.value.foldersIn(parent).map { it.id } == listOf(second, first) }
+                    SystemClock.sleep(150)
+                    val moveFrom = bounds(AppMessages.text(R.string.folder_description, "Folder A"))
+                    val moveInto = bounds(AppMessages.text(R.string.folder_description, "Folder B"))
+                    drag(moveFrom, moveInto.exactCenterX(), moveInto.exactCenterY())
+                    waitUntil("folder move into sibling in grid=$grid") { model.library.value.value.foldersIn(second).any { it.id == first } }
+                    scenario.onActivity { model.moveFolder(first, parent) }
+                    SystemClock.sleep(150)
+                    val back = bounds(AppMessages.text(R.string.parent_folder_drop))
+                    drag(bounds(AppMessages.text(R.string.folder_description, "Folder A")), back.exactCenterX(), back.exactCenterY())
+                    waitUntil("folder move to parent in grid=$grid") { model.library.value.value.foldersIn(null).any { it.id == first } }
+                }
+                waitUntil("library saved") { LibraryPreferencesFile(File(directory, "library.hwp")).read().foldersIn(null).any { it.id == first } }
+            }
+        } finally {
+            instrumentation.runOnMainSync { store.clear() }
+            directory.deleteRecursively()
+        }
+    }
 }
