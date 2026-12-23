@@ -1185,6 +1185,7 @@ class EditorViewModel : ViewModel() {
         value.copy(folders = value.folders.map { if (it.id == id) it.copy(name = NoteFiles.validTitle(name.trim().ifEmpty { AppMessages.text(R.string.new_folder) })) else it })
     })
     internal fun deleteFolder(id: String) { runCatching { updateLibrary(mutableLibrary.value.value.removedFolder(id)) }.onFailure { fail(it as Exception) } }
+    internal fun sortFolders(parent: String?, sort: jp.handwriting.note.storage.FolderSort) = updateLibrary(mutableLibrary.value.value.let { it.copy(folderSorts = it.folderSorts + (parent.orEmpty() to sort)) })
     internal fun reorderFolders(parent: String?, ids: List<String>) = updateLibrary(mutableLibrary.value.value.reorderedFolders(parent, ids))
     internal fun moveFolder(id: String, newParent: String?) = updateLibrary(mutableLibrary.value.value.movedFolder(id, newParent))
     internal fun moveNote(id: String, folder: String?) = updateLibrary(mutableLibrary.value.value.moved(id, folder))

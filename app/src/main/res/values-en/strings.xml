@@ -148,6 +148,8 @@
     <string name="parent_folder_drop" formatted="false">"Go to the parent folder. Drop a note or folder here to move it."</string>
     <string name="notes" formatted="false">"Notes"</string>
     <string name="sort_order">"Sort by: %1$s"</string>
+    <string name="folder_sort_order">"Sort folders by: %1$s"</string>
+    <string name="note_sort_order">"Sort notes by: %1$s"</string>
     <string name="manual_order" formatted="false">"Custom order"</string>
     <string name="descending" formatted="false">"Descending"</string>
     <string name="ascending" formatted="false">"Ascending"</string>

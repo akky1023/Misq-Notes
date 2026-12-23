@@ -35,7 +35,7 @@ class LibraryPreferencesTest {
             LibraryPreferencesFile(file).write(value)
             assertEquals(value, LibraryPreferencesFile(file).read())
         }
-        val old = NoteFiles.readEnvelope(file).dropLast(1).toByteArray()
+        val old = NoteFiles.readEnvelope(file).dropLast(5).toByteArray()
         java.nio.ByteBuffer.wrap(old).putInt(13)
         NoteFiles.atomicWrite(file, old)
         assertEquals(LibraryPreferences(), LibraryPreferencesFile(file).read())
@@ -50,7 +50,7 @@ class LibraryPreferencesTest {
                 assertEquals(value, LibraryPreferencesFile(file).read())
             }
         }
-        val old = NoteFiles.readEnvelope(file).dropLast(9).toByteArray()
+        val old = NoteFiles.readEnvelope(file).dropLast(13).toByteArray()
         java.nio.ByteBuffer.wrap(old).putInt(12)
         NoteFiles.atomicWrite(file, old)
         assertEquals(LibraryPreferences(), LibraryPreferencesFile(file).read())
@@ -72,7 +72,7 @@ class LibraryPreferencesTest {
                 assertEquals(value, LibraryPreferencesFile(file).read())
             }
         }
-        val old = NoteFiles.readEnvelope(file).dropLast(17).toByteArray()
+        val old = NoteFiles.readEnvelope(file).dropLast(21).toByteArray()
         java.nio.ByteBuffer.wrap(old).putInt(11)
         NoteFiles.atomicWrite(file, old)
         assertEquals(LibraryPreferences(previewOnRight = true), LibraryPreferencesFile(file).read())
@@ -95,7 +95,7 @@ class LibraryPreferencesTest {
             LibraryPreferencesFile(file).write(value)
             assertEquals(value, LibraryPreferencesFile(file).read())
         }
-        val old = NoteFiles.readEnvelope(file).dropLast(18).toByteArray()
+        val old = NoteFiles.readEnvelope(file).dropLast(22).toByteArray()
         java.nio.ByteBuffer.wrap(old).putInt(10)
         NoteFiles.atomicWrite(file, old)
         assertEquals(LibraryPreferences(), LibraryPreferencesFile(file).read())
@@ -106,16 +106,16 @@ class LibraryPreferencesTest {
         for (left in listOf(false, true)) {
             LibraryPreferencesFile(file).write(value)
             val bytes = NoteFiles.readEnvelope(file)
-            bytes[bytes.lastIndex - 18] = if (left) 1 else 0
+            bytes[bytes.lastIndex - 22] = if (left) 1 else 0
             NoteFiles.atomicWrite(file, bytes)
             assertEquals(value, LibraryPreferencesFile(file).read())
-            val versionTen = bytes.dropLast(18).toByteArray()
+            val versionTen = bytes.dropLast(22).toByteArray()
             java.nio.ByteBuffer.wrap(versionTen).putInt(10)
             NoteFiles.atomicWrite(file, versionTen)
             assertEquals(LibraryPreferences(), LibraryPreferencesFile(file).read())
         }
         LibraryPreferencesFile(file).write(value)
-        val old = NoteFiles.readEnvelope(file).dropLast(19).toByteArray()
+        val old = NoteFiles.readEnvelope(file).dropLast(23).toByteArray()
         java.nio.ByteBuffer.wrap(old).putInt(9)
         NoteFiles.atomicWrite(file, old)
         assertEquals(LibraryPreferences(), LibraryPreferencesFile(file).read())
@@ -126,7 +126,7 @@ class LibraryPreferencesTest {
         val current = LibraryPreferences(theme = AppThemeMode.DARK, amoled = true)
         LibraryPreferencesFile(file).write(current)
         assertEquals(current, LibraryPreferencesFile(file).read())
-        val currentBytes = NoteFiles.readEnvelope(file).dropLast(35).toByteArray()
+        val currentBytes = NoteFiles.readEnvelope(file).dropLast(39).toByteArray()
         for (oldChoice in listOf(0, 1)) {
             val versionSix = (currentBytes + byteArrayOf(oldChoice.toByte())).also { java.nio.ByteBuffer.wrap(it).putInt(6) }
             NoteFiles.atomicWrite(file, versionSix)
@@ -140,7 +140,7 @@ class LibraryPreferencesTest {
             LibraryPreferencesFile(file).write(value)
             assertEquals(value, LibraryPreferencesFile(file).read())
         }
-        val old = NoteFiles.readEnvelope(file).dropLast(35).toByteArray()
+        val old = NoteFiles.readEnvelope(file).dropLast(39).toByteArray()
         java.nio.ByteBuffer.wrap(old).putInt(7)
         NoteFiles.atomicWrite(file, old)
         assertEquals(jp.handwriting.note.editor.StrokeCacheMode.NEARBY, LibraryPreferencesFile(file).read().strokeCache)
@@ -312,7 +312,7 @@ class LibraryPreferencesTest {
         val value = LibraryPreferences(paper = NotePaper(pattern = PaperPattern.GRID),
             strokeCache = jp.handwriting.note.editor.StrokeCacheMode.entries.last())
         LibraryPreferencesFile(file).write(value)
-        val bytes = NoteFiles.readEnvelope(file).dropLast(31).toByteArray()
+        val bytes = NoteFiles.readEnvelope(file).dropLast(35).toByteArray()
         java.nio.ByteBuffer.wrap(bytes).putInt(8)
         NoteFiles.atomicWrite(file, bytes)
         assertEquals(value, LibraryPreferencesFile(file).read())
@@ -328,9 +328,11 @@ class LibraryPreferencesTest {
         assertEquals(listOf(x, y), initial.foldersIn(a).map { it.id })
 
         val reorderedRoot = initial.reorderedFolders(null, listOf(c, a, b))
+        assertEquals(FolderSort.MANUAL, reorderedRoot.folderSortFor(null))
+        assertEquals(FolderSort.NAME_ASC, reorderedRoot.folderSortFor(a))
         assertEquals(listOf(c, a, b), reorderedRoot.foldersIn(null).map { it.id })
         assertEquals(listOf(x, y), reorderedRoot.foldersIn(a).map { it.id })
-        assertEquals(initial, initial.reorderedFolders(null, listOf(a, b, c)))
+        assertEquals(reorderedRoot, reorderedRoot.reorderedFolders(null, listOf(c, a, b)))
 
         val reorderedChild = reorderedRoot.reorderedFolders(a, listOf(y, x))
         assertEquals(listOf(c, a, b), reorderedChild.foldersIn(null).map { it.id })
@@ -342,11 +344,43 @@ class LibraryPreferencesTest {
         assertEquals(listOf(c, a, b), restored.foldersIn(null).map { it.id })
         assertEquals(listOf(y, x), restored.foldersIn(a).map { it.id })
         assertEquals(reorderedChild.folders, NotebookFolders.decode(NotebookFolders.encode(reorderedChild)).folders)
+        assertEquals(reorderedChild.folderSorts, NotebookFolders.decode(NotebookFolders.encode(reorderedChild)).folderSorts)
         assertEquals(reorderedChild.folders, LibraryJson.decode(LibraryJson.encode(reorderedChild)).folders)
+        assertEquals(reorderedChild.folderSorts, LibraryJson.decode(LibraryJson.encode(reorderedChild)).folderSorts)
 
         assertThrows(IllegalArgumentException::class.java) { initial.reorderedFolders(null, listOf(a, a)) }
         assertThrows(IllegalArgumentException::class.java) { initial.reorderedFolders(null, listOf(a, x)) }
         assertThrows(IllegalArgumentException::class.java) { initial.reorderedFolders(UUID.randomUUID().toString(), emptyList()) }
+    }
+
+    @Test fun folderSortsAreIndependentPerLevelAndVersionFourteenDefaultsToNameAsc() {
+        val a = UUID.randomUUID().toString(); val b = UUID.randomUUID().toString(); val c = UUID.randomUUID().toString()
+        val x = UUID.randomUUID().toString(); val y = UUID.randomUUID().toString()
+        val base = LibraryPreferences(folders = listOf(
+            NoteFolder(a, "Bravo"), NoteFolder(b, "alpha"), NoteFolder(c, "Charlie"),
+            NoteFolder(x, "Beta", a), NoteFolder(y, "alpha", a),
+        ))
+        assertEquals(listOf(b, a, c), base.foldersIn(null).map { it.id })
+        assertEquals(listOf(y, x), base.foldersIn(a).map { it.id })
+        val custom = base.copy(folderSorts = mapOf("" to FolderSort.NAME_DESC, a to FolderSort.MANUAL))
+        assertEquals(listOf(c, a, b), custom.foldersIn(null).map { it.id })
+        assertEquals(listOf(x, y), custom.foldersIn(a).map { it.id })
+        assertEquals(FolderSort.NAME_ASC, FolderSort.NAME_DESC.direction(false))
+        assertEquals(FolderSort.NAME_DESC, FolderSort.NAME_ASC.direction(true))
+        assertEquals(FolderSort.MANUAL, FolderSort.MANUAL.direction(true))
+
+        val file = File(temp.newFolder(), "library.hwp")
+        LibraryPreferencesFile(file).write(custom)
+        assertEquals(custom, LibraryPreferencesFile(file).read())
+        val empty = LibraryPreferences()
+        LibraryPreferencesFile(file).write(empty)
+        val v14 = NoteFiles.readEnvelope(file).dropLast(4).toByteArray()
+        java.nio.ByteBuffer.wrap(v14).putInt(14)
+        NoteFiles.atomicWrite(file, v14)
+        assertEquals(FolderSort.NAME_ASC, LibraryPreferencesFile(file).read().folderSortFor(null))
+
+        val single = LibraryPreferences(folders = listOf(NoteFolder(c, "Only")), folderSorts = mapOf(c to FolderSort.NAME_DESC))
+        assertTrue(single.removedFolder(c).folderSorts.isEmpty())
     }
 
     @Test fun movingFolderToParentPreservesChildrenNotesAndRejectsCycles() {
@@ -355,6 +389,7 @@ class LibraryPreferencesTest {
         val initial = LibraryPreferences(
             folders = listOf(NoteFolder(a, "Root Child"), NoteFolder(b, "Nested", a), NoteFolder(c, "Deep", b)),
             locations = mapOf(note to c),
+            folderSorts = mapOf("" to FolderSort.MANUAL),
         )
         assertEquals(initial, initial.movedFolder(b, a))
         val promoted = initial.movedFolder(b, null)

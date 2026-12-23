@@ -148,6 +148,8 @@
     <string name="parent_folder_drop" formatted="false">"上のフォルダへ戻る。ノートやフォルダをドロップして移動"</string>
     <string name="notes" formatted="false">"ノート"</string>
     <string name="sort_order">"並び順：%1$s"</string>
+    <string name="folder_sort_order">"フォルダの並び順：%1$s"</string>
+    <string name="note_sort_order">"ノートの並び順：%1$s"</string>
     <string name="manual_order" formatted="false">"任意順"</string>
     <string name="descending" formatted="false">"降順"</string>
     <string name="ascending" formatted="false">"昇順"</string>

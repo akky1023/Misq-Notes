@@ -14,6 +14,7 @@ internal object LibraryJson {
             .put("id", folder.id).put("name", folder.name).put("parent", folder.parent ?: JSONObject.NULL).put("color", folder.color)) } })
         .put("locations", JSONObject(value.locations)).put("sorts", JSONObject(value.sorts.mapValues { it.value.ordinal }))
         .put("orders", JSONObject().also { obj -> value.orders.forEach { (id, order) -> obj.put(id, JSONArray(order)) } })
+        .put("folderSorts", JSONObject(value.folderSorts.mapValues { it.value.ordinal }))
     fun decode(obj: JSONObject, settings: LibraryPreferences = LibraryPreferences()): LibraryPreferences {
         require(obj.getInt("format") == 1)
         val folders = obj.getJSONArray("folders").let { array -> List(array.length()) { i ->
@@ -25,7 +26,8 @@ internal object LibraryJson {
         val orders = obj.getJSONObject("orders").let { obj -> obj.keys().asSequence().associateWith { key ->
             obj.getJSONArray(key).let { array -> List(array.length()) { array.getString(it) } }
         } }
-        return settings.copy(folders = folders, locations = locations, sorts = sorts, orders = orders)
+        val folderSorts = obj.optJSONObject("folderSorts")?.let { map -> map.keys().asSequence().associateWith { FolderSort.entries[map.getInt(it)] } } ?: emptyMap()
+        return settings.copy(folders = folders, locations = locations, sorts = sorts, orders = orders, folderSorts = folderSorts)
     }
     fun write(file: File, value: LibraryPreferences) = writeRaw(file, encode(value).toString(2).toByteArray())
     fun writeRaw(file: File, bytes: ByteArray) {
