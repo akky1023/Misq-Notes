@@ -409,16 +409,27 @@ internal fun NoteList(notes: List<NoteSummary>, working: Boolean, model: EditorV
         }) {
         Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 10.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (folder != null) {
-                    DisposableEffect(folder) { onDispose { parentBounds = null } }
-                    Surface(
-                        Modifier.onGloballyPositioned { parentBounds = it.boundsInRoot() },
-                        shape = CircleShape,
-                        color = if (drag.parentDrop) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLowest,
-                        border = BorderStroke(if (drag.parentDrop) 2.5.dp else 1.dp, if (drag.parentDrop) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-                    ) {
-                        ToolAction(AppMessages.text(R.string.parent_folder_drop), ToolbarIcons.Back, !working) { onFolder(current?.parent) }
-                    }
+                val canGoParent = folder != null
+                val parentDropActive = canGoParent && drag.parentDrop
+                DisposableEffect(Unit) { onDispose { parentBounds = null } }
+                Surface(
+                    Modifier.onGloballyPositioned { parentBounds = it.boundsInRoot() },
+                    shape = CircleShape,
+                    color = when {
+                        parentDropActive -> MaterialTheme.colorScheme.primaryContainer
+                        canGoParent -> MaterialTheme.colorScheme.surfaceContainerLowest
+                        else -> MaterialTheme.colorScheme.surfaceContainerLow
+                    },
+                    border = BorderStroke(
+                        if (parentDropActive) 2.5.dp else 1.dp,
+                        when {
+                            parentDropActive -> MaterialTheme.colorScheme.primary
+                            canGoParent -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+                            else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+                        },
+                    ),
+                ) {
+                    ToolAction(AppMessages.text(R.string.parent_folder_drop), ToolbarIcons.Back, canGoParent && !working) { onFolder(current?.parent) }
                 }
                 FolderBreadcrumbBar(
                     chain = remember(data.folders, folder) { data.breadcrumb(folder) },
