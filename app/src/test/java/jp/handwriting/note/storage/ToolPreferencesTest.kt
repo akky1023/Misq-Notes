@@ -25,8 +25,8 @@ class ToolPreferencesTest {
         ToolPreferencesFile(file).write(value)
         assertEquals(value, ToolPreferencesFile(file).read())
         val current = NoteFiles.readEnvelope(file)
-        // Version 9 omits the lasso mode, media and shape preferences, and history limit.
-        val previous = current.copyOf(current.size - 12)
+        // Version 9 omits the lasso mode, media and shape preferences, history limit, and underline mark flags.
+        val previous = current.copyOf(current.size - 14)
         previous[3] = 9
         NoteFiles.atomicWrite(file, previous)
         val loaded = ToolPreferencesFile(file).read()
@@ -40,7 +40,7 @@ class ToolPreferencesTest {
         ToolPreferencesFile(file).write(value)
         assertEquals(value, ToolPreferencesFile(file).read())
         val current = NoteFiles.readEnvelope(file)
-        val previous = current.copyOf(current.size - 8)
+        val previous = current.copyOf(current.size - 10)
         previous[3] = 10
         NoteFiles.atomicWrite(file, previous)
         assertEquals(value.copy(pinchResizeMedia = true, lassoIncludeMedia = false), ToolPreferencesFile(file).read())
@@ -60,7 +60,7 @@ class ToolPreferencesTest {
         val file = File(temp.newFolder(), "tools.hwp")
         val old = ToolPreferences(pinchResizeMedia = false, lassoIncludeMedia = true, drawShapes = false, snapShapes = false)
         ToolPreferencesFile(file).write(old)
-        val bytes = NoteFiles.readEnvelope(file).let { it.copyOf(it.size - 6) }
+        val bytes = NoteFiles.readEnvelope(file).let { it.copyOf(it.size - 8) }
         bytes[3] = 11
         NoteFiles.atomicWrite(file, bytes)
         assertEquals(old.copy(drawShapes = true, snapShapes = true), ToolPreferencesFile(file).read())
@@ -72,10 +72,38 @@ class ToolPreferencesTest {
             assertEquals(limit, ToolPreferencesFile(file).read().undoRedoHistoryLimit)
         }
         val current = NoteFiles.readEnvelope(file)
-        val previous = current.copyOf(current.size - Int.SIZE_BYTES)
+        val previous = current.copyOf(current.size - (Int.SIZE_BYTES + 2))
         previous[3] = 12
         NoteFiles.atomicWrite(file, previous)
         assertEquals(128, ToolPreferencesFile(file).read().undoRedoHistoryLimit)
+    }
+    @Test fun underlineMarkDefaultsToHighlighterOnlyAndSurvivesRestartIndependently() {
+        val file = File(temp.newFolder(), "tools.hwp")
+        val defaults = ToolPreferencesFile(file).read()
+        assertFalse(defaults.penUnderlineMark)
+        assertTrue(defaults.highlighterUnderlineMark)
+        assertFalse(defaults.underlineMarkFor(EditorTool.PEN))
+        assertTrue(defaults.underlineMarkFor(EditorTool.HIGHLIGHTER))
+        assertFalse(defaults.underlineMarkFor(EditorTool.ERASER))
+        assertFalse(defaults.underlineMarkFor(EditorTool.LASSO))
+
+        for (pen in listOf(false, true)) for (highlighter in listOf(false, true)) {
+            val value = ToolPreferences(penUnderlineMark = pen, highlighterUnderlineMark = highlighter)
+            ToolPreferencesFile(file).write(value)
+            val restored = ToolPreferencesFile(file).read()
+            assertEquals(value, restored)
+            assertEquals(pen, restored.underlineMarkFor(EditorTool.PEN))
+            assertEquals(highlighter, restored.underlineMarkFor(EditorTool.HIGHLIGHTER))
+        }
+
+        val saved = ToolPreferences(penUnderlineMark = true, highlighterUnderlineMark = false)
+        ToolPreferencesFile(file).write(saved)
+        val previous = NoteFiles.readEnvelope(file).let { it.copyOf(it.size - 2) }
+        previous[3] = 13
+        NoteFiles.atomicWrite(file, previous)
+        val migrated = ToolPreferencesFile(file).read()
+        assertFalse(migrated.penUnderlineMark)
+        assertTrue(migrated.highlighterUnderlineMark)
     }
     @Test fun shapeTogglesSurviveRestartIndependently() {
         val file = File(temp.newFolder(), "tools.hwp")

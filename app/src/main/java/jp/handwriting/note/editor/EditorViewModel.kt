@@ -1117,6 +1117,15 @@ class EditorViewModel : ViewModel() {
     }
     internal fun drawShapes(enabled: Boolean) = updatePreferences(mutablePreferences.value.value.copy(drawShapes = enabled))
     internal fun snapShapes(enabled: Boolean) = updatePreferences(mutablePreferences.value.value.copy(snapShapes = enabled))
+    internal fun underlineMark(tool: EditorTool, enabled: Boolean) {
+        val prefs = mutablePreferences.value.value
+        val updated = when (tool) {
+            EditorTool.PEN -> prefs.copy(penUnderlineMark = enabled)
+            EditorTool.HIGHLIGHTER -> prefs.copy(highlighterUnderlineMark = enabled)
+            else -> return
+        }
+        updatePreferences(updated)
+    }
     internal fun toolOrder(order: List<EditorTool>) = updatePreferences(mutablePreferences.value.value.copy(toolOrder = order))
     internal fun notePaper(paper: NotePaper) {
         val info = mutableWorkspace.value.current ?: return
@@ -1185,6 +1194,9 @@ class EditorViewModel : ViewModel() {
         value.copy(folders = value.folders.map { if (it.id == id) it.copy(name = NoteFiles.validTitle(name.trim().ifEmpty { AppMessages.text(R.string.new_folder) })) else it })
     })
     internal fun deleteFolder(id: String) { runCatching { updateLibrary(mutableLibrary.value.value.removedFolder(id)) }.onFailure { fail(it as Exception) } }
+    internal fun sortFolders(parent: String?, sort: jp.handwriting.note.storage.FolderSort) = updateLibrary(mutableLibrary.value.value.let { it.copy(folderSorts = it.folderSorts + (parent.orEmpty() to sort)) })
+    internal fun reorderFolders(parent: String?, ids: List<String>) = updateLibrary(mutableLibrary.value.value.reorderedFolders(parent, ids))
+    internal fun moveFolder(id: String, newParent: String?) = updateLibrary(mutableLibrary.value.value.movedFolder(id, newParent))
     internal fun moveNote(id: String, folder: String?) = updateLibrary(mutableLibrary.value.value.moved(id, folder))
     internal fun sortNotes(folder: String?, sort: jp.handwriting.note.storage.NoteSort) = updateLibrary(mutableLibrary.value.value.let { it.copy(sorts = it.sorts + (folder.orEmpty() to sort)) })
     internal fun reorderNotes(folder: String?, ids: List<String>) = updateLibrary(mutableLibrary.value.value.reordered(folder, ids))
@@ -1550,8 +1562,12 @@ class EditorViewModel : ViewModel() {
         onUnderlineMarked: ((EditorStroke) -> Unit)? = null,
     ): EditorStroke {
         val source = EditorStroke(stroke)
+        val strokeTool = if (stroke.brush.family == InkBrushes.highlighter) EditorTool.HIGHLIGHTER else EditorTool.PEN
         val underlineBounds = source.bounds?.let { StrokeIndex.Bounds(it.xMin, it.yMin, it.xMax, it.yMax) }
-        if (underlineBounds == null || !UnderlineMarkRecognition.isCandidateLine(underlineBounds)) {
+        if (!mutablePreferences.value.value.underlineMarkFor(strokeTool) ||
+            underlineBounds == null ||
+            !UnderlineMarkRecognition.isCandidateLine(underlineBounds)
+        ) {
             edits.resolveStroke(operation, source)
             return source
         }

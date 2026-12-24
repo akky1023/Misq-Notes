@@ -133,7 +133,10 @@ class StarFlashTest {
         }
         try {
             withTimeout(15000) { model.workspace.first { !it.working } }
-            withContext(Dispatchers.Main) { model.createNote("Synthetic underline flash test") }
+            withContext(Dispatchers.Main) {
+                model.createNote("Synthetic underline flash test")
+                model.underlineMark(EditorTool.PEN, true)
+            }
             withTimeout(15000) { model.workspace.first { it.current != null && !it.working } }
             ActivityScenario.launch(PerformanceActivity::class.java).use { scenario ->
                 lateinit var view: InkCanvasView

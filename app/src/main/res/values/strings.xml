@@ -145,9 +145,11 @@
     <string name="language_save_failed" formatted="false">"言語設定を保存できませんでした"</string>
     <string name="recovered_notice" formatted="false">"前回の保存データから復元しました。内容を確認してください。"</string>
     <string name="retry" formatted="false">"再試行"</string>
-    <string name="parent_folder_drop" formatted="false">"上のフォルダへ戻る。ノートをドロップして移動"</string>
+    <string name="parent_folder_drop" formatted="false">"上のフォルダへ戻る。ノートやフォルダをドロップして移動"</string>
     <string name="notes" formatted="false">"ノート"</string>
     <string name="sort_order">"並び順：%1$s"</string>
+    <string name="folder_sort_order">"フォルダの並び順：%1$s"</string>
+    <string name="note_sort_order">"ノートの並び順：%1$s"</string>
     <string name="manual_order" formatted="false">"任意順"</string>
     <string name="descending" formatted="false">"降順"</string>
     <string name="ascending" formatted="false">"昇順"</string>
@@ -159,6 +161,7 @@
     <string name="create_folder" formatted="false">"フォルダを作成"</string>
     <string name="create_note_description" formatted="false">"新しいノート"</string>
     <string name="dragging_note" formatted="false">"ドラッグ中のノート"</string>
+    <string name="dragging_folder" formatted="false">"ドラッグ中のフォルダ"</string>
     <string name="new_note" formatted="false">"新しいノート"</string>
     <string name="rename_note" formatted="false">"ノート名変更"</string>
     <string name="rename_folder" formatted="false">"フォルダ名変更"</string>
@@ -298,6 +301,7 @@
     <string name="operation_changing_storage">保存先を切り替え中</string>
     <string name="draw_shapes">図形の描画</string>
     <string name="snap_shapes">スナップ機能の有効化</string>
+    <string name="underline_mark">下線で印をつける</string>
     <string name="storage_legacy_unsupported">旧形式の保存先は直接使用できません。元データは変更していません。</string>
     <string name="grid_max_columns">グリッド表示の最大列数</string>
     <string name="grid_max_columns_help">画面幅に合わせて、指定した列数以下で自動調整されます。</string>

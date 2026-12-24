@@ -7,6 +7,7 @@ import androidx.ink.strokes.MutableStrokeInputBatch
 import androidx.ink.strokes.Stroke
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import jp.handwriting.note.storage.NoteRepository
+import net.neomenia.misqnotes.drawing.InkBrushes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -23,7 +24,7 @@ class UnderlineMarkTest {
             val heading = listOf(stroke(110f, 190f, 150f), stroke(200f, 270f, 150f), stroke(280f, 370f, 150f))
             val headingIds = heading.map { editor.edits.reserveStroke() }
             val underlineId = editor.edits.reserveStroke()
-            editor.resolveCompletedStroke(underlineId, stroke(100f, 380f, 190f))
+            editor.resolveCompletedStroke(underlineId, stroke(100f, 380f, 190f, highlighter = true))
             headingIds.zip(heading).forEach { (id, ink) -> editor.resolveCompletedStroke(id, ink) }
 
             val entry = editor.edits.snapshot().last()
@@ -38,11 +39,37 @@ class UnderlineMarkTest {
         }
     }
 
+    @Test fun underlineMarkDefaultsToHighlighterOnlyAndRespectsPerPenToggle() = runBlocking {
+        withContext(Dispatchers.Main) {
+            val editor = EditorViewModel()
+            listOf(stroke(110f, 190f, 150f), stroke(200f, 270f, 150f), stroke(280f, 370f, 150f)).forEach { ink ->
+                editor.resolveCompletedStroke(editor.edits.reserveStroke(), ink)
+            }
+
+            // Default: pen is OFF, highlighter is ON.
+            editor.resolveCompletedStroke(editor.edits.reserveStroke(), stroke(100f, 380f, 190f, highlighter = false))
+            assertFalse(editor.edits.snapshot().last().value.underlineMark)
+
+            editor.resolveCompletedStroke(editor.edits.reserveStroke(), stroke(100f, 380f, 190f, highlighter = true))
+            assertTrue(editor.edits.snapshot().last().value.underlineMark)
+
+            // Flip both: pen ON, highlighter OFF.
+            editor.underlineMark(EditorTool.PEN, true)
+            editor.underlineMark(EditorTool.HIGHLIGHTER, false)
+
+            editor.resolveCompletedStroke(editor.edits.reserveStroke(), stroke(100f, 380f, 190f, highlighter = false))
+            assertTrue(editor.edits.snapshot().last().value.underlineMark)
+
+            editor.resolveCompletedStroke(editor.edits.reserveStroke(), stroke(100f, 380f, 190f, highlighter = true))
+            assertFalse(editor.edits.snapshot().last().value.underlineMark)
+        }
+    }
+
     @Test fun addingWritingAboveACompletedLineDoesNotMarkIt() = runBlocking {
         withContext(Dispatchers.Main) {
             val editor = EditorViewModel()
             val underlineId = editor.edits.reserveStroke()
-            editor.resolveCompletedStroke(underlineId, stroke(100f, 380f, 190f))
+            editor.resolveCompletedStroke(underlineId, stroke(100f, 380f, 190f, highlighter = true))
             listOf(stroke(110f, 190f, 150f), stroke(200f, 270f, 150f), stroke(280f, 370f, 150f)).forEach { ink ->
                 editor.resolveCompletedStroke(editor.edits.reserveStroke(), ink)
             }
@@ -50,8 +77,9 @@ class UnderlineMarkTest {
         }
     }
 
-    private fun stroke(left: Float, right: Float, y: Float): Stroke {
-        val brush = Brush.createWithColorIntArgb(StockBrushes.marker(), 0xFF202B33.toInt(), 3f, 0.1f)
+    private fun stroke(left: Float, right: Float, y: Float, highlighter: Boolean = false): Stroke {
+        val family = if (highlighter) InkBrushes.highlighter else StockBrushes.marker()
+        val brush = Brush.createWithColorIntArgb(family, 0xFF202B33.toInt(), 3f, 0.1f)
         val inputs = MutableStrokeInputBatch().add(InputToolType.STYLUS, left, y, 0)
             .add(InputToolType.STYLUS, right, y, 10)
         return Stroke(brush, inputs)
