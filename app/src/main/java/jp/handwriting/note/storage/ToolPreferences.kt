@@ -25,6 +25,8 @@ internal data class ToolPreferences(
     val drawShapes: Boolean = true,
     val snapShapes: Boolean = true,
     val undoRedoHistoryLimit: Int = OrderedEdits.DEFAULT_HISTORY_LIMIT,
+    val penUnderlineMark: Boolean = false,
+    val highlighterUnderlineMark: Boolean = true,
 ) {
     init {
         require(listOf(widths, highlighterWidths, eraserWidths).all { it.size == 3 && it.all { value -> value in 1..50 } })
@@ -38,6 +40,11 @@ internal data class ToolPreferences(
         EditorTool.ERASER -> eraserWidths
         else -> widths
     }
+    fun underlineMarkFor(tool: EditorTool): Boolean = when (tool) {
+        EditorTool.PEN -> penUnderlineMark
+        EditorTool.HIGHLIGHTER -> highlighterUnderlineMark
+        else -> false
+    }
 }
 
 internal class ToolPreferencesFile(private val file: File) {
@@ -50,7 +57,7 @@ internal class ToolPreferencesFile(private val file: File) {
     fun write(value: ToolPreferences) {
         check(file.parentFile!!.isDirectory || file.parentFile!!.mkdirs())
         val bytes = ByteArrayOutputStream().also { buffer -> DataOutputStream(buffer).use { out ->
-            out.writeInt(13); value.widths.forEach(out::writeInt)
+            out.writeInt(14); value.widths.forEach(out::writeInt)
             out.writeInt(value.highlighterColor); out.writeInt(value.highlighterSize)
             value.highlighterWidths.forEach(out::writeInt); value.eraserWidths.forEach(out::writeInt)
             out.writeInt(value.eraserSize)
@@ -63,12 +70,14 @@ internal class ToolPreferencesFile(private val file: File) {
             out.writeBoolean(value.drawShapes)
             out.writeBoolean(value.snapShapes)
             out.writeInt(value.undoRedoHistoryLimit)
+            out.writeBoolean(value.penUnderlineMark)
+            out.writeBoolean(value.highlighterUnderlineMark)
         } }.toByteArray()
         NoteFiles.atomicWrite(file, bytes, skipUnchanged = true)
     }
     private fun decode(bytes: ByteArray): ToolPreferences = DataInputStream(ByteArrayInputStream(bytes)).use { input ->
         try {
-            val version = input.readInt(); require(version in 1..13)
+            val version = input.readInt(); require(version in 1..14)
             val widths = List(3) { input.readInt() }; val color = input.readInt(); val size = input.readInt()
             val result = if (version == 1) {
                 require(widths.all { it in 1..100 } && size in 1..100)
@@ -95,8 +104,12 @@ internal class ToolPreferencesFile(private val file: File) {
             val media = if (version >= 11) shaped.copy(pinchResizeMedia = input.readBoolean(), lassoIncludeMedia = input.readBoolean()) else shaped
             val shapes = if (version >= 12) media.copy(drawShapes = input.readBoolean(), snapShapes = input.readBoolean()) else media
             val history = if (version >= 13) shapes.copy(undoRedoHistoryLimit = input.readInt()) else shapes
+            val underlineMark = if (version >= 14) history.copy(
+                penUnderlineMark = input.readBoolean(),
+                highlighterUnderlineMark = input.readBoolean(),
+            ) else history
             require(input.available() == 0)
-            history
+            underlineMark
         } catch (e: IllegalArgumentException) { throw IOException("Invalid tool preferences", e) }
     }
 }

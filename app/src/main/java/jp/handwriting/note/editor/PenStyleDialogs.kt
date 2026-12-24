@@ -38,7 +38,8 @@ import jp.handwriting.note.LocalNotebookDark
 internal fun PenDetailsDialog(
     ui: EditorUi, preferences: ToolPreferencesUi,
     onSize: (Int) -> Unit, onTransparency: (Int) -> Unit,
-    onRetry: () -> Unit, onDrawShapes: (Boolean) -> Unit, onSnapShapes: (Boolean) -> Unit, onColor: () -> Unit, onDismiss: () -> Unit,
+    onRetry: () -> Unit, onDrawShapes: (Boolean) -> Unit, onSnapShapes: (Boolean) -> Unit,
+    onUnderlineMark: (EditorTool, Boolean) -> Unit, onColor: () -> Unit, onDismiss: () -> Unit,
 ) {
     EditorPopover(
         onDismiss = onDismiss,
@@ -68,6 +69,14 @@ internal fun PenDetailsDialog(
                             Text(AppMessages.text(R.string.snap_shapes), Modifier.weight(1f))
                             Switch(preferences.value.snapShapes, onSnapShapes, enabled = !ui.busy)
                         }
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(AppMessages.text(R.string.underline_mark), Modifier.weight(1f))
+                        Switch(
+                            preferences.value.underlineMarkFor(ui.tool),
+                            { onUnderlineMark(ui.tool, it) },
+                            enabled = !ui.busy,
+                        )
                     }
                 }
                 preferences.error?.let {

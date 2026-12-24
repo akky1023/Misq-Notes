@@ -1117,6 +1117,15 @@ class EditorViewModel : ViewModel() {
     }
     internal fun drawShapes(enabled: Boolean) = updatePreferences(mutablePreferences.value.value.copy(drawShapes = enabled))
     internal fun snapShapes(enabled: Boolean) = updatePreferences(mutablePreferences.value.value.copy(snapShapes = enabled))
+    internal fun underlineMark(tool: EditorTool, enabled: Boolean) {
+        val prefs = mutablePreferences.value.value
+        val updated = when (tool) {
+            EditorTool.PEN -> prefs.copy(penUnderlineMark = enabled)
+            EditorTool.HIGHLIGHTER -> prefs.copy(highlighterUnderlineMark = enabled)
+            else -> return
+        }
+        updatePreferences(updated)
+    }
     internal fun toolOrder(order: List<EditorTool>) = updatePreferences(mutablePreferences.value.value.copy(toolOrder = order))
     internal fun notePaper(paper: NotePaper) {
         val info = mutableWorkspace.value.current ?: return
@@ -1553,8 +1562,12 @@ class EditorViewModel : ViewModel() {
         onUnderlineMarked: ((EditorStroke) -> Unit)? = null,
     ): EditorStroke {
         val source = EditorStroke(stroke)
+        val strokeTool = if (stroke.brush.family == InkBrushes.highlighter) EditorTool.HIGHLIGHTER else EditorTool.PEN
         val underlineBounds = source.bounds?.let { StrokeIndex.Bounds(it.xMin, it.yMin, it.xMax, it.yMax) }
-        if (underlineBounds == null || !UnderlineMarkRecognition.isCandidateLine(underlineBounds)) {
+        if (!mutablePreferences.value.value.underlineMarkFor(strokeTool) ||
+            underlineBounds == null ||
+            !UnderlineMarkRecognition.isCandidateLine(underlineBounds)
+        ) {
             edits.resolveStroke(operation, source)
             return source
         }

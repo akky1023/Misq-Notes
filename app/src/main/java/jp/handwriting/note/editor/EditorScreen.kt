@@ -145,6 +145,7 @@ fun EditorScreen(model: EditorViewModel, onCanvas: (InkCanvasView) -> Unit, onCa
                             onSaveWidth = model::saveWidth,
                             onRetryPreferences = model::retryPreferences,
                             onDrawShapes = model::drawShapes, onSnapShapes = model::snapShapes,
+                            onUnderlineMark = model::underlineMark,
                             onUndo = model.edits::undo,
                             onRedo = model.edits::redo,
                             onToolOrder = model::toolOrder,
