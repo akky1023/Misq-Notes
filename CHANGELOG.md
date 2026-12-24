@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.12.0](https://github.com/akky1023/Misq-Notes/compare/v0.11.0...v0.12.0) (2026-12-24)
+
+
+### 機能追加
+
+* フォルダとノートの並び替えを分離しパンくずD&D移動とホールド遷移を追加 ([fe143aa](https://github.com/akky1023/Misq-Notes/commit/fe143aa49028f6214ad5136c79a6b679059f32ee))
+* フォルダのドラッグ並び替えと親・子フォルダへのドロップ移動を実装 ([7b02f11](https://github.com/akky1023/Misq-Notes/commit/7b02f116f0bd6e468d7a63ce0881860b0cf9c3bf))
+* 下線で印をつける機能を各ペンで切り替え可能にしデフォルトを蛍光ペンのみONに変更 ([63a9ac1](https://github.com/akky1023/Misq-Notes/commit/63a9ac1bdcbc97c20d17a6a72b7952f6f4729628))
+
+
+### 修正
+
+* root表示時もパンくずリストの戻るボタンをグレーアウトで常時表示しレイアウトずれを防止 ([0020e10](https://github.com/akky1023/Misq-Notes/commit/0020e1002982ec6fcc4801bfc926a704d55c5489))
+
 ## [0.11.0](https://github.com/akky1023/Misq-Notes/compare/v0.10.0...v0.11.0) (2026-12-22)
 
 
